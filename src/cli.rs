@@ -66,6 +66,24 @@ pub(crate) fn js_truthy(value: &Value) -> bool {
     }
 }
 
+// JSON objects can shadow Object.prototype.toString with a non-callable
+// value. Arrays stringify each element, but ordinary objects stay opaque.
+pub(crate) fn can_interpolate(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(can_interpolate),
+        Value::Object(fields) => !fields.contains_key("toString"),
+        _ => true,
+    }
+}
+
+pub(crate) fn check_interpolation(value: &Value) -> Result<()> {
+    if can_interpolate(value) {
+        Ok(())
+    } else {
+        Err(Error("UNKNOWN_ERROR", "No default value".into()))
+    }
+}
+
 pub(crate) fn js_join(values: &[Value], separator: &str) -> String {
     values
         .iter()

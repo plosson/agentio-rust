@@ -1,7 +1,7 @@
 //! Optional native profile hooks. Only these two public fields may reach
 //! the dashboard. The host checks lengths and links after running a hook.
 use crate::{
-    cli::{js_field, js_index, js_label, js_truthy},
+    cli::{can_interpolate, js_field, js_index, js_label, js_truthy},
     google::text,
 };
 use serde_json::Value;
@@ -34,17 +34,6 @@ impl Description {
             account: account.into(),
             url: url.into(),
         }
-    }
-}
-
-// Bun drops a description if the hook throws. JSON objects can shadow
-// Object.prototype.toString with a non-callable value. Array conversion
-// recursively stringifies each element, but ordinary objects stay opaque.
-fn can_interpolate(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().all(can_interpolate),
-        Value::Object(fields) => !fields.contains_key("toString"),
-        _ => true,
     }
 }
 

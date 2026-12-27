@@ -237,21 +237,19 @@ pub(super) fn enrich(api: &Api, err: Error) -> Error {
     let list = if devices.is_empty() {
         "  (no devices — open Spotify on a phone, desktop, or web player)".to_owned()
     } else {
-        devices
-            .iter()
-            .map(|d| {
-                format!(
-                    "  {}{}",
-                    data.display(&output::device(d)),
-                    if js_truthy(&d["is_active"]) {
-                        " [active]"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut lines = Vec::with_capacity(devices.len());
+        for d in devices {
+            let Ok(device) = output::device(d) else {
+                return err;
+            };
+            let active = if js_truthy(&d["is_active"]) {
+                " [active]"
+            } else {
+                ""
+            };
+            lines.push(format!("  {}{active}", data.display(&device)));
+        }
+        lines.join("\n")
     };
     Error(
         "NO_ACTIVE_DEVICE",

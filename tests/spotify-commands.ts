@@ -128,6 +128,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const details=path==="/me"?{id:"owner",display_name:"Demo",uri:"spotify:user:owner",external_urls:{spotify:"https://open.spotify.com/user/owner"}}:{devices};
     return Response.json({extra:"x".repeat(32*1024*1024),...details});
   }
+  if(mode==="transfer-name" && path==="/me/player/devices")
+    return Response.json({devices:[{...devices[0],name:{toString:null}}]});
+  if(mode==="invalid-recheck"){
+    if(path==="/me/player/devices")return Response.json({devices:calls.length===1?devices:[{...devices[0],name:{toString:null}}]});
+    return fail(404,"NO_ACTIVE_DEVICE");
+  }
   if(mode.startsWith("device-id:") && path==="/me/player/devices")
     return Response.json({devices:[{...devices[0],id:JSON.parse(mode.slice(10))}]});
   if(mode==="numeric-uris"){
@@ -369,7 +375,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   try{await program.parseAsync(args,{from:"user"})}
   catch(e){
     const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
-    const badShape=(scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
+    const badShape=(scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
     if(!e.code && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
@@ -796,6 +802,47 @@ try{
       {device:{id:0},context:{uri:123},item:{uri:false}},
       {item:{uri:null},context:{uri:false}},
     ])await payload(["player","status",...flags],state);
+  }
+  // JSON can replace an object's toString method with data. A failed
+  // conversion of the target ID must stop before any playback request.
+  const unprintable={toString:null};
+  for(const id of [unprintable,["desk",[unprintable]]]){
+    const target={...devices[0],id};
+    for(const action of [["play"],["play","--device","Café"],["pause"],["next"],["previous"],
+      ["seek","20"],["volume","25"],["repeat","track"],["shuffle","on"],["queue","add",song,song]]){
+      await payload(["player",...action],{devices:[target]});
+    }
+    await payload(["player","pause","--device","cafe"],{devices:[target,{name:"Cafe",id:"next"}]});
+    await payload(["player","play","--position","bad"],{devices:[target]});
+    // Transfer uses a JSON body. There is no query string conversion.
+    await check(["player","transfer","Café"],"device-id:"+JSON.stringify(id));
+  }
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    for(const key of ["id","name","type","volume_percent"]){
+      const target={...devices[0],[key]:unprintable};
+      await payload(["player","devices",...flags],{devices:[devices[1],target]});
+      await payload(["player","status",...flags],{device:target,item:track});
+    }
+  }
+  await check(["player","pause"],"invalid-recheck");
+  await check(["player","transfer","speaker"],"transfer-name");
+  // A playlist ID is interpolated into a path, except for unfollow,
+  // which sends the playlist URI in a query parameter.
+  for(const id of [unprintable,[unprintable]]){
+    for(const action of [["get",list],["items",list],["update",list,"--name","New"],
+        ["add",list,song],["remove",list,song],["reorder",list,"--from","1","--to","2"],
+        ["replace",list,song,"--yes"],["dedupe",list],["cover",list],["export",list]]){
+      await payload(["playlist",...action],{...playlist,id});
+    }
+    await payload(["playlist","delete",list,"--yes"],{...playlist,uri:id});
+    await payload(["playlist","add",list,song,"--position","0"],{...playlist,id});
+    await payload(["playlist","reorder",list,"--from","0","--to","1"],{...playlist,id});
+    await check(["playlist","replace",list,song],"payload:"+JSON.stringify({...playlist,id}),"no\n");
+    await check(["playlist","delete",list],"payload:"+JSON.stringify({...playlist,uri:id}),"no\n");
+    for(const action of [["delete",list],["replace",list,song]]){
+      await check(["playlist",...action],"payload:"+JSON.stringify({...playlist,name:id}),"yes\n");
+    }
+    await payload(["playlist","get","cafe"],{items:[{name:"Café",uri:id},{name:"Cafe"}]});
   }
   for(const id of [null,12,false,["device"]]){
     await payload(["player","pause","--device","cafe"],{devices:[{name:"Café",id},{name:"Cafe",id:"next"}]});

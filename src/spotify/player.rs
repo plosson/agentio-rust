@@ -101,6 +101,9 @@ fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Valu
         ))),
         [one] => Ok(Some(*one)),
         _ => {
+            for d in &matches {
+                check_interpolation(&d["id"])?;
+            }
             let list = matches
                 .iter()
                 .map(|d| {
@@ -266,10 +269,33 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             "Resolved device has no ID".into(),
         ));
     }
+    if action == "play" {
+        if !a.pos.is_empty() {
+            data["uris"] = json!(uris(&a.pos, &["track", "episode"])?)
+        }
+        if let Some(s) = a.get("context").filter(|s| !s.is_empty()) {
+            let (k, id) = reference(s, &["album", "playlist", "artist", "show"])?;
+            data["context_uri"] = format!("spotify:{k}:{id}").into()
+        }
+        if let Some(s) = a.get("offset").filter(|s| !s.is_empty()) {
+            data["offset"] = if s.bytes().all(|b| b.is_ascii_digit()) {
+                json!({"position":wire_integer(page_number(s,"--offset",false)?-1.)})
+            } else {
+                let (k, id) = reference(s, &[])?;
+                json!({"uri":format!("spotify:{k}:{id}")})
+            }
+        }
+        if let Some(s) = a.get("position").filter(|s| !s.is_empty()) {
+            data["position_ms"] = wire_integer(
+                millis(s).ok_or_else(|| invalid(format!("Invalid --position: {s}")))?,
+            )
+        }
+    }
     let component = matches!(action, "pause" | "next" | "previous");
     if let Some(id) = id
         && !transfer
     {
+        check_interpolation(id)?;
         let (label, lossy) = devices.display_with_loss(&js_label(id));
         if component && lossy {
             return Err(Error(
@@ -280,41 +306,15 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         params.push(("device_id", label));
     }
     match action {
-        "play" => {
-            if !a.pos.is_empty() {
-                data["uris"] = json!(uris(&a.pos, &["track", "episode"])?)
-            }
-            if let Some(s) = a.get("context").filter(|s| !s.is_empty()) {
-                let (k, id) = reference(s, &["album", "playlist", "artist", "show"])?;
-                data["context_uri"] = format!("spotify:{k}:{id}").into()
-            }
-            if let Some(s) = a.get("offset").filter(|s| !s.is_empty()) {
-                data["offset"] = if s.bytes().all(|b| b.is_ascii_digit()) {
-                    json!({"position":wire_integer(page_number(s,"--offset",false)?-1.)})
-                } else {
-                    let (k, id) = reference(s, &[])?;
-                    json!({"uri":format!("spotify:{k}:{id}")})
-                }
-            }
-            if let Some(s) = a.get("position").filter(|s| !s.is_empty()) {
-                data["position_ms"] = wire_integer(
-                    millis(s).ok_or_else(|| invalid(format!("Invalid --position: {s}")))?,
-                )
-            }
-        }
         "transfer" => {
-            if id.is_none() {
+            let (Some(device), Some(id)) = (target, id) else {
                 return Err(invalid("Device has no ID"));
-            }
+            };
             let body = devices.render_part(&json!({"device_ids":[id],"play":a.has("play")}), false);
             api.send("PUT", "/me/player", Some(&body), decode::response)
                 .map_err(|err| errors::enrich(api, err))?;
-            eprintln!(
-                "Transferred to {}",
-                target
-                    .map(|d| devices.display(&js_field(d, "name")))
-                    .unwrap_or_default()
-            );
+            check_interpolation(&device["name"])?;
+            eprintln!("Transferred to {}", devices.display(&js_field(device, "name")));
             return Ok(());
         }
         "queue" => {

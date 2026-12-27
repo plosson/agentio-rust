@@ -180,8 +180,11 @@ fn label(k: &str, v: &Value, single: bool) -> String {
     }
     label
 }
-pub(super) fn device(v: &Value) -> String {
-    format!(
+pub(super) fn device(v: &Value) -> Result<String> {
+    for key in ["name", "type", "id"] {
+        check_interpolation(&v[key])?;
+    }
+    Ok(format!(
         "{} ({}) id={}",
         js_field(v, "name"),
         js_field(v, "type"),
@@ -190,7 +193,7 @@ pub(super) fn device(v: &Value) -> String {
         } else {
             js_label(&v["id"])
         }
-    )
+    ))
 }
 // A legacy grant can lack scopes. The text view prints the identity
 // before reading them, while the JSON view preserves the stored fields.
@@ -269,8 +272,8 @@ fn lines(
                     None,
                 );
             }
-            if v["device"].is_object() {
-                emit(format!("Device:   {}", device(&v["device"])), None)
+            if !uris && v["device"].is_object() {
+                emit(format!("Device:   {}", device(&v["device"])?), None)
             }
             emit(
                 format!(
@@ -297,14 +300,20 @@ fn lines(
                 )
             }
             for d in items(v, "devices") {
-                let mut line = device(d);
+                if uris {
+                    check_interpolation(&d["id"])?;
+                    emit(String::new(), present(&d["id"]));
+                    continue;
+                }
+                check_interpolation(&d["volumePercent"])?;
+                let mut line = device(d)?;
                 if d["isActive"] == true {
                     line += " [active]"
                 }
                 if !d["volumePercent"].is_null() {
                     line += &format!(" vol={}", js_label(&d["volumePercent"]))
                 }
-                emit(line, present(&d["id"]))
+                emit(line, None)
             }
         }
         "queue" => {

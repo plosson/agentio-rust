@@ -44,8 +44,8 @@ fn download(url: &str, file: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()> {
-    let route = format!("{path}/images");
+pub(super) fn run(ctx: &Context, api: &Api, source: &JsonDocument, playlist: &Value) -> Result<()> {
+    let route = || collections::playlist_path(source, playlist).map(|path| format!("{path}/images"));
     let a = ctx.args;
     if let Some(file) = a.get("set").filter(|s| !s.is_empty()) {
         writable(ctx)?;
@@ -57,11 +57,12 @@ pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()>
         if bytes.len() as u64 > MAX {
             return Err(invalid("Cover JPEG must be at most 256 KB"));
         }
-        api.call("COVER", &route, STANDARD.encode(bytes).into())?;
-        println!("Cover updated for {uri}");
+        api.call("COVER", &route()?, STANDARD.encode(bytes).into())?;
+        check_interpolation(&playlist["uri"])?;
+        println!("Cover updated for {}", source.display(&js_field(playlist, "uri")));
         return Ok(());
     }
-    let doc = api.document(&route)?;
+    let doc = api.document(&route()?)?;
     let images = &doc.value;
     if let Some(file) = a.get("output").filter(|s| !s.is_empty()) {
         return download(&doc.display(text(&images[0], "url")), file);

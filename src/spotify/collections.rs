@@ -321,6 +321,9 @@ fn playlist_id(api: &Api, doc: &mut JsonDocument, input: &str) -> Result<Value> 
         ))),
         1 => Ok(matches[0].clone()),
         _ => {
+            for playlist in &matches {
+                check_interpolation(&playlist["uri"])?;
+            }
             let list = matches
                 .iter()
                 .map(|p| format!("  {}  {}", js_field(p, "name"), js_field(p, "uri")))
@@ -535,6 +538,15 @@ fn playlist_write(
     Ok(doc.take_projected(response))
 }
 
+// Convert a resolved ID only when the operation needs a path. Unfollow
+// uses the URI instead, and a declined replacement never uses either.
+pub(super) fn playlist_path(doc: &JsonDocument, playlist: &Value) -> Result<String> {
+    check_interpolation(&playlist["id"])?;
+    let id = js_field(playlist, "id");
+    let id = path_id(&id).map_err(|Error(code, msg)| Error(code, doc.display(&msg)))?;
+    Ok(format!("/playlists/{id}"))
+}
+
 pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
@@ -594,11 +606,6 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         return Ok(());
     }
     let pl = playlist_id(api, &mut doc, a.arg(0)?)?;
-    let uri = doc.display(&js_field(&pl, "uri"));
-    let id = js_field(&pl, "id");
-    let id = path_id(&id).map_err(|Error(code, msg)| Error(code, doc.display(&msg)))?;
-    let path = format!("/playlists/{id}");
-    let entries = format!("{path}/items");
     let mut list = if matches!(op, "add" | "replace" | "remove") {
         uris(&a.pos[1..], &["track", "episode"])?
             .into_iter()
@@ -608,6 +615,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         vec![]
     };
     if matches!(op, "replace" | "delete") && !a.has("yes") {
+        check_interpolation(&pl["name"])?;
         let name = doc.display(&js_field(&pl, "name"));
         let question = if op == "replace" {
             format!(
@@ -630,10 +638,13 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     }
     match op {
         "get" => {
+            let path = playlist_path(&doc, &pl)?;
             let full = playlist_metadata(api, &mut doc, &path)?;
             output::document(a, &doc, "playlist", &full)?
         }
         "items" | "export" => {
+            let path = playlist_path(&doc, &pl)?;
+            let entries = format!("{path}/items");
             let (rows, total) = pages(api, a, &entries, "entry", op == "export", &mut doc)?;
             if op == "export" {
                 return export(
@@ -663,12 +674,16 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     body[on] = (!a.has(off)).into()
                 }
             }
+            let path = playlist_path(&doc, &pl)?;
             playlist_write(api, &mut doc, "PUT", &path, &body)?;
-            println!("Updated {uri}")
+            check_interpolation(&pl["uri"])?;
+            println!("Updated {}", doc.display(&js_field(&pl, "uri")))
         }
         "delete" => {
             // Array.join uses empty fields for null and undefined, even
             // though the confirmation prints the original value.
+            check_interpolation(&pl["uri"])?;
+            let uri = doc.display(&js_field(&pl, "uri"));
             let target = if pl["uri"].is_null() {
                 String::new()
             } else {
@@ -679,7 +694,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 "Unfollowed {uri} (Spotify has no real delete — the playlist was removed from your library)"
             )
         }
-        "cover" => return cover::run(ctx, api, &path, &uri),
+        "cover" => return cover::run(ctx, api, &doc, &pl),
         "reorder" => {
             let mut body = json!({
                 "range_start": wire_integer(page_number(a.get("from").unwrap_or(""),"--from",false)? - 1.),
@@ -689,6 +704,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             if let Some(s) = a.get("snapshot").filter(|s| !s.is_empty()) {
                 body["snapshot_id"] = s.into()
             }
+            let entries = format!("{}/items", playlist_path(&doc, &pl)?);
             let v = playlist_write(api, &mut doc, "PUT", &entries, &body)?;
             println!(
                 "Reordered. snapshot_id={}",
@@ -696,7 +712,11 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             )
         }
         "add" | "replace" | "remove" | "dedupe" => {
+            let items_path = |doc: &JsonDocument| {
+                playlist_path(doc, &pl).map(|path| format!("{path}/items"))
+            };
             if op == "dedupe" || a.has("skip-duplicates") {
+                let entries = items_path(&doc)?;
                 let (rows, _) = pages(api, a, &entries, "entry", true, &mut doc)?;
                 let mut seen = HashSet::new();
                 let mut numbers = HashSet::new();
@@ -742,6 +762,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 .get("position")
                 .map(|s| page_number(s, "--position", false).map(|n| n - 1.))
                 .transpose()?;
+            let entries = items_path(&doc)?;
             for (i, chunk) in list.chunks(100).enumerate() {
                 let (method, body) = if matches!(op, "remove" | "dedupe") {
                     let mut b =
