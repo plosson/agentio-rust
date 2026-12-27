@@ -502,9 +502,10 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 - Docker tests compare ChatGPT and Claude account renewal against Bun using simulated token endpoints and a local hub. They check automatic refresh during `status`, manual `profile reauth`, preservation of profile settings and failed exchanges. Claude rejects token redirects. ChatGPT follows redirects and only resends the grant within the original origin.
 - Picsi setup opens a separate Chrome, Chromium or Edge window and prompts for your Picsi session token. Set `AGENTIO_CHROME` to choose a browser. Closing the sign-in window or waiting three minutes cancels the prompt. Agentio removes the temporary browser profile when sign-in ends. Use `agentio picsi profile add --no-browser` or `--token` to enter the token at a hidden prompt without opening a browser. The Rust client requires explicit token entry and does not automatically capture the browser callback as Bun does.
 
-### Remaining differences
+### Known differences and verification limits
 
-- WhatsApp is the only built-in session plugin. External plugins use the declarative SDK as in Bun. Some profile reauthentication and status checks and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
+- The Rust dashboard and its connection guide show the Cargo installation command. Picsi requires manual token entry. Some interactive flows require explicit flags.
+- Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.
 - Slack live downloads and workspace-specific scope errors remain unverified.
 - Spotify live account authorization and device behavior remain unverified. Some validation and error paths differ from Bun.
 
@@ -520,6 +521,8 @@ Run the tests in Docker with disposable homes and vaults. With `NODE_ENV=test`, 
 ```
 
 The public hub tests compare the served admin page, response headers and built-in service metadata with the Bun handler. They account for the per-request nonce, the Rust installation command and the inline IP helper. After unlock, the tests compare the services API with the same built-in metadata.
+
+The Chromium test pairs a CLI with the Rust hub and grants it access to a read-only profile. It checks that a blocked write leaves the vault unchanged, runs the dashboard’s suggested profile update as the owner, and retries the write. After renaming the profile in the dashboard, the test reads the saved value through both the local vault and the paired CLI.
 
 The built-in status suite checks all 33 services that store profiles. RSS runs without one. For each service, the suite compares missing and empty credentials in CLI output and the dashboard, including individual profile checks. It also compares which services offer reauthentication and how they handle a denied credential read from a hub. These checks use a synthetic vault and a loopback hub. They do not establish that a live provider accepts a new grant.
 

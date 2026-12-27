@@ -238,8 +238,9 @@ try:
         click("label:has(" + selector + ") > .text")
         wait.until(EC.staleness_of(old))
     # Explicit scope must exclude profiles added after the owner saved it.
-    subprocess.run([cli, "secrets", "profile", "add", "--profile", "later"],
-                   env=dict(env, AGENTIO_PASSPHRASE=password), check=True, stdout=subprocess.DEVNULL)
+    owner = dict(env, AGENTIO_PASSPHRASE=password)
+    subprocess.run([cli, "secrets", "profile", "add", "--profile", "later", "--read-only"],
+                   env=owner, check=True, stdout=subprocess.DEVNULL)
     changed = remote_status(client)
     assert [row["profile"] for row in changed["services"]["secrets"]] == ["demo"]
     assert changed["canManageProfiles"] and not changed["services"]["secrets"][0].get("readOnly", False)
@@ -286,11 +287,27 @@ try:
     click(cell("demo"))
     assert visible(".toast.error a").text == "Revoke instead"
     assert profiles() == ["demo"]
-    change_access("later", "Write")
+    change_access("later", "Read")
     assert profiles() == ["demo", "later"]
     change_access("demo", "None")
     assert profiles() == ["later"]
     click('th a[href="#profile=secrets%2Flater"]')
+    # A writable machine still respects the profile restriction. Only the
+    # owner runs the command shown in the dashboard, in the disposable vault.
+    update = ["secrets", "profile", "update", "--profile", "later", "--no-read-only"]
+    hint = "agentio " + " ".join(update)
+    wait.until(EC.text_to_be_present_in_element((By.ID, "main"), hint))
+    assert remote_status(renewed)["services"]["secrets"][0]["readOnly"]
+    write = [cli, "secrets", "set", "EXAMPLE", "synthetic-value", "--profile", "later"]
+    denied = subprocess.run(write, env=renewed, capture_output=True, timeout=10)
+    assert denied.returncode != 0 and b'profile "later" is read-only' in denied.stderr
+    assert json.loads(subprocess.check_output([cli, "secrets", "list", "--profile", "later", "--json"],
+                                             env=owner, timeout=10)) == {"keys": []}
+    subprocess.run([cli, *update], env=owner, check=True, capture_output=True, timeout=10)
+    browser.refresh()
+    wait.until(EC.text_to_be_present_in_element((By.ID, "main"), "Can write."))
+    assert hint not in visible("#main").text
+    subprocess.run(write, env=renewed, check=True, capture_output=True, timeout=10)
     click('[data-action="start-rename"][data-key="profile:secrets/later"]')
     field = visible("#rename-input")
     field.clear()
@@ -309,6 +326,11 @@ try:
     click('form[data-submit="rename-profile"] button')
     visible('[data-action="delete-profile"][data-ref="secrets/renamed"]')
     assert profiles() == ["renamed"]
+    for settings in (owner, renewed):
+        assert subprocess.check_output([cli, "secrets", "get", "EXAMPLE", "--profile", "renamed"],
+                                       env=settings, timeout=10) == b"synthetic-value"
+    assert "synthetic-value" not in browser.page_source
+    print("Chromium verified profile restrictions, owner updates and paired CLI writes across a rename")
     browser.get(hub["url"] + "/ui#access")
     change_access("demo", "Write")
     click('th a[href="#profile=secrets%2Frenamed"]')
