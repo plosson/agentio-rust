@@ -229,7 +229,7 @@ pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    let auth = api.call("auth.test", json!({}))?;
+    let auth = api.auth_test(decode::DIRECTORY)?;
     let users = directory(api, &auth, rows)?;
     let mut channels = json!({});
     for row in rows.iter() {

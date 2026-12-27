@@ -132,6 +132,10 @@ impl<'a> Api<'a> {
         }
     }
 
+    fn auth_test(&self, fields: crate::services::fields::Fields) -> Result<Value> {
+        self.call_selected("auth.test", json!({}), Some(fields))
+    }
+
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.call_selected(method, params, decode::read_fields(method))
     }
@@ -471,7 +475,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
             "webhook".into()
         });
     }
-    let v = Api::new(BASE, Auth::from_profile(c)).call("auth.test", json!({}))?;
+    let v = Api::new(BASE, Auth::from_profile(c)).auth_test(decode::STATUS)?;
     Ok(format!(
         "{} @ {}",
         js_field(&v, "user"),

@@ -27,9 +27,9 @@ Slack User Token Setup
             "A Slack user token starts with xoxp-\nSuggestion: Copy the User OAuth Token from your Slack app, under OAuth & Permissions",
         ));
     }
-    let auth = Api::new(BASE, Auth::User(token.as_str().into())).call("auth.test", json!({}))?;
-    let slug = text(&auth, "team")
-        .to_lowercase()
+    let auth = Api::new(BASE, Auth::User(token.as_str().into())).auth_test(decode::SETUP)?;
+    let team = decode::required(auth.get("team"), "name.toLowerCase")?;
+    let slug = decode::lowercase(team, "name.toLowerCase")?
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()

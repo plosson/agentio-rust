@@ -13,7 +13,7 @@ const additional:Record<string,string[]>={
   github:["userMetadata","rejectedMetadata"],
   dropbox:["accountMetadata","denialMetadata"],
   spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
-  slack:["missingScope","revoked","inactive"],
+  slack:["missingScope","revoked","inactive","unusedAccountFields","revokedWithMetadata"],
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
@@ -77,6 +77,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(name==="expired")throw Error("Expired Spotify grant reached provider");
   if(name==="missingScope")return Response.json({ok:false,error:"missing_scope",needed:"users:read"});
   if(name==="revoked")return Response.json({ok:false,error:"token_revoked"});
+  if(name==="unusedAccountFields")return metadataResponse({ok:true,user:"alice",team:"Engineering",user_id:"@extra@",url:"unused\ud800"});
+  if(name==="revokedWithMetadata")return metadataResponse({ok:false,error:"token_revoked",user:"@extra@",team:"@extra@"});
   if(name==="inactive")return Response.json({ok:false,error:"account_inactive"});
   if(name==="emptyIdentity")return Response.json({display_name:"",id:""});
   if(name==="missingIdentity"||name==="siteOnly")return Response.json({});
@@ -147,7 +149,7 @@ function dashboard(cmd:string[]){
     for(const id of services){
       const rows=tested.value.services[id];
       assert.equal(rows.length,cases(id).length,id);
-      for(const name of ["normal","denied","importedToken","missingScope","revoked","inactive"].filter(n=>cases(id).includes(n))){
+      for(const name of ["normal","denied","importedToken","missingScope","revoked","inactive","unusedAccountFields","revokedWithMetadata"].filter(n=>cases(id).includes(n))){
         const result=await report("profiles/"+id+"/"+name+"/status");
         assert.equal(result.value.profile,name);
         assert.equal(result.value.status,rows.find(row=>row.profile===name).status,id);

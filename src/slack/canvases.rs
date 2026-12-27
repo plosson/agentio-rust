@@ -162,7 +162,7 @@ fn enrich(api: &Api, rows: &mut [Value]) -> Result<()> {
 }
 fn list(api: &Api, a: &Args) -> Result<()> {
     let owner = if a.has("mine") {
-        api.call("auth.test", json!({}))?
+        api.auth_test(decode::OWNER)?
             .get("user_id")
             .filter(|id| js_truthy(id))
             .cloned()

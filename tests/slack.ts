@@ -592,13 +592,17 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   let result:any,failure:any;
   try{result=await slackProfileAdd({kind} as any,context as any)}catch(e){failure=e}
   const expected=calls.slice();
+  const vaultPath=readFileSync(home+"/config/vault.path","utf8").trim();
+  const before=readFileSync(vaultPath);
   const actual=await run(["slack","profile","add",...kind==="token"?["--token"]:[]],secret+"\n",true,kind==="webhook"&&!failure?channel:undefined);
   assert.deepEqual(actual.calls,expected);
   for(const log of logs)assert(actual.err.includes(log),log);
   if(failure){
     assert.notEqual(actual.code,0);
-    assert(actual.err.includes("Error ["+failure.code+"]: "+failure.message),actual.err);
+    const prefix=failure.code?"Error ["+failure.code+"]: ":"Error: ";
+    assert(actual.err.includes(prefix+failure.message),actual.err);
     if(failure.suggestion)assert(actual.err.includes("Suggestion: "+failure.suggestion));
+    assert(before.equals(readFileSync(vaultPath)),"failed Slack setup changed the vault");
   }else{
     assert.equal(actual.code,0,actual.err);
     assert(actual.out.includes(result.info));
@@ -679,6 +683,12 @@ await compare(["users","list","--json"],"invalid-byte");
 await compare(["download","F000001","--json","--out",folder],"many-redirects");
 assert.equal(calls.filter(c=>c[0].startsWith("/storage/")).length,25);
 const range=["--since","2024-01-01","--until","2024-01-02"];
+// Canvas ownership and directory lookups only use the IDs and workspace
+// URL. An unrelated workspace label should not break either command.
+for(const args of [["canvases","list","--mine","--json"],["messages",...range,"--json"]]){
+  await compare(args,replyFor("auth.test",{user_id:"U01",team_id:"T01",url:"https://team.slack.com/",team:"unused\ud800"}));
+  assert(calls.some(([method])=>method==="auth.test"));
+}
 const single=["download","F000001","--json","--out",folder];
 const attachments=["attachments",...range,"--out",folder,"--json"];
 await compare(["canvases","get","F000002","--json"],"cut-canvas",false);
@@ -850,6 +860,10 @@ assert.deepEqual(mixed.map(e=>e.status),["saved","saved","failed","saved","faile
 assert.match(mixed[4].error,/files:read scope for files.info/);
 cdn.stop(true);
 for(const secret of ["bad","xoxb-fake","xoxp-","xoxp-abc_invalid",token])await setup("token",secret);
+for(const team of [undefined,null,42,false,{},["demo"]]){
+  await setup("token",token,replyFor("auth.test",{team,user:"alice",team_id:"T02"}));
+}
+await setup("token",token,replyFor("auth.test",{team:"Valid",user:"alice",team_id:"T02",url:"unused\ud800"}));
 await setup("token",token,replyFor("auth.test",{team:"İstanbul Kitchen",user:"alice",team_id:"T02"}));
 await setup("token",token,replyFor("auth.test",{team:"東京"}));
 await setup("token",token,"error:invalid_auth");

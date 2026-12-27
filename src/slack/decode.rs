@@ -90,6 +90,12 @@ macro_rules! fields {
     };
 }
 
+// Each caller of auth.test uses a different part of the workspace identity.
+pub(super) const SETUP: Fields = fields!(("user", Keep), ("team", Keep), ("team_id", Keep));
+pub(super) const STATUS: Fields = fields!(("user", Keep), ("team", Keep));
+pub(super) const OWNER: Fields = fields!(("user_id", Keep));
+pub(super) const DIRECTORY: Fields = fields!(("user_id", Keep), ("team_id", Keep), ("url", Keep));
+
 pub(super) fn canvas_info(with_body: bool) -> Fields {
     const DETAILS: Fields = canvas_fields!();
     const CONTENT: Fields = canvas_fields!(("url_private_download", Keep));
@@ -168,13 +174,6 @@ pub(super) fn read_fields(method: &str) -> Option<Fields> {
     const CURSOR: Fields = &[("next_cursor", Keep)];
     const PAGING: Fields = &[("pages", Keep)];
     Some(match method {
-        "auth.test" => fields!(
-            ("user", Keep),
-            ("team", Keep),
-            ("url", Keep),
-            ("user_id", Keep),
-            ("team_id", Keep)
-        ),
         "files.info" => fields!(("file", Object(FILE))),
         "files.list" => fields!(
             ("files", Rows(canvas_fields!())),
@@ -243,9 +242,15 @@ pub(super) fn response(
     }
     let raw = crate::services::fetch_text(&bytes);
     crate::cli::parse_bounded(raw.as_bytes()).ok().or_else(|| {
-        crate::services::fields::Shape::Object(fields?)
-            .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
-            .ok()
+        let raw = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+        // A rejected request only needs the diagnostic fields. Never
+        // turn an undecodable success into an empty successful result.
+        Object(fields?).read(raw).ok().or_else(|| {
+            Object(&[("ok", Keep), ("error", Keep), ("needed", Keep)])
+                .read(raw)
+                .ok()
+                .filter(|value| value["ok"] != true)
+        })
     })
 }
 
@@ -265,6 +270,11 @@ fn history_recovery_validates_every_page_before_use() {
     assert!(decode(&format!("{page} trailing")).is_none());
     assert!(decode(&page.replace("[1e400]", "[1e400,]")).is_none());
     assert!(decode(&page[..page.len() - 1]).is_none());
+    // Invalid success data cannot be recovered as a blank page. On a
+    // rejection, Slack's error takes precedence over the same payload.
+    assert!(decode(r#"{"ok":true,"messages":[{"ts":1e400}]}"#).is_none());
+    let rejected = decode(r#"{"ok":false,"messages":[{"ts":1e400}],"error":"token_revoked"}"#);
+    assert_eq!(rejected.unwrap(), json!({"ok":false,"error":"token_revoked"}));
     // A bad collection must still fail validation instead of looking empty.
     let bad = decode(&page.replace(r#""files":["#, r#""files":[null,"#)).unwrap();
     assert!(List::Files.read(&bad["messages"][0]["files"]).is_err());
