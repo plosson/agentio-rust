@@ -86,6 +86,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 [Atlassian sign-in](../tests/atlassian-auth.ts) runs Jira and Confluence profile setup with simulated OAuth responses and a disposable encrypted vault. Each CLI invocation starts a new process. The comparison checks that denied reauthentication leaves the vault unchanged, then switches sites under the same read-only profile. It verifies the site and authorization header used by `jira projects` and `confluence spaces` before and after the switch.
 
+The same suite runs 40 remote renewal attempts across both CLIs and both vault daemons. A scoped management key can renew the two read-only profiles. The user selects the second site in a terminal, then the suite checks that no accessible sites, a missing interactive selection and a rejected code all leave the grant unchanged. Switching back to a single available site without a new refresh token clears the old one. After each attempt a separate CLI process lists projects or spaces through the hub and verifies the selected site in the API request.
+
 [Spotify playback](../tests/spotify-playback.ts) compares both CLIs using a disposable encrypted vault with a writable profile, a read-only profile and a profile that needs token rotation. A loopback provider records playback commands and simulates device loss, rate limits, Premium restrictions and failed renewal. The comparison checks the selected account, device IDs, queue order, request bodies and persisted credentials. It also checks the authorization header and response for imported profiles with a missing, empty or non-string access token using both `spotify account` and `spotify player devices`.
 
 ### Dashboard status

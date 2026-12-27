@@ -3,7 +3,8 @@ import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {CliError} from "../../src/utils/errors";
 import {strict as assert} from "node:assert";
-import {decryptVault} from "../../src/vault/crypto";
+import {withDashboard} from "./with-dashboard";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {createSetupContext} from "../../src/plugins/host-context";
 assert(existsSync("/.dockerenv"));
@@ -310,7 +311,98 @@ try{
     assert.deepEqual(await workflow(service,true),expected);
     count+=7;
   }
+  // Subprocesses use the preload above. The parent now talks to a real hub.
+  globalThis.fetch=originalFetch;
+  await compareHubs();
 }finally{rmSync(home,{recursive:true,force:true})}
 broken.stop();
 server.stop(true);
 console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");
+
+// Exercise the stored grant through the next client command, including after
+// a rejected sign-in. Only the OAuth and Atlassian API endpoints are mocked.
+async function compareHubs(){
+  const bun=["bun","../src/index.ts"],rust=["./target/release/agentio"];
+  const services=["jira","confluence"];
+  const profiles=Object.fromEntries(services.map(id=>[id,[{name:"demo",readOnly:true,description:"Owner settings"}]]));
+  const credentials=Object.fromEntries(services.map(id=>[id,{demo:{cloudId:"a",siteUrl:sites[0].url,
+    accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,other:"keep"}}]));
+  const seed=await encryptVault(JSON.stringify({version:1,config:{profiles},credentials}),phrase);
+  async function exercise(daemon:string[],native:boolean){
+    const dir=mkdtempSync(home+"/hub-"),file=dir+"/vault.enc";
+    const owner={...env,HOME:dir,AGENTIO_HOME:dir};
+    writeFileSync(file,seed,{mode:0o600});
+    writeFileSync(dir+"/vault.path",file);
+    return withDashboard(daemon,async(base,cookie)=>{
+      const url=new URL(base).origin;
+      const key=Bun.spawnSync([...daemon,"key","create","fixture","--url",url,"--can-manage-profiles",
+        "--profiles","jira/demo,confluence/demo","--requests-per-minute","unlimited"],{env:owner,stdin:"ignore",timeout:12000});
+      assert.equal(key.exitCode,0,key.stderr.toString());
+      const token=key.stdout.toString().trim();
+      const results=[];
+      async function invoke(args:string[],tty=false){
+        const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::signin_cli","--ignored","--nocapture"]:
+          ["bun","--preload","./tests/atlassian-signin-preload.ts","../src/index.ts",...args];
+        const client={...owner,HOME:dir+"/client",AGENTIO_HOME:dir+"/client",AGENTIO_PASSPHRASE:"",
+          AGENTIO_TOKEN:token,ATL_ARGS:JSON.stringify(args),ATL_HUB_FIXTURE:url,TERM:"xterm"};
+        calls.length=0;
+        const child=Bun.spawn(tty?["script","-qec",cmd.join(" "),"/dev/null"]:cmd,{
+          env:client,stdin:tty?"pipe":Buffer.from("fixture-code\n"),stdout:"pipe",stderr:"pipe",timeout:15000});
+        const [code,stdout,stderr]=await Promise.all([child.exited,tty?chooseSite(child,1):new Response(child.stdout).text(),
+          new Response(child.stderr).text()]);
+        const transcript=stdout+stderr;
+        assert(![token,"old-refresh","new-refresh","old-access","new-access","demo-secret"].some(v=>transcript.includes(v)));
+        const auth=transcript.match(/https:\/\/auth\.atlassian\.com\/authorize\?\S+/)?.[0];
+        if(args[0]==="profile")assert(auth,transcript.slice(-240));
+        if(tty)assert(transcript.includes("Stored on the vault hub at "+url));
+        const normalized=auth?stderr.replace(auth,"AUTH-URL"):stderr;
+        return {code,auth:auth?authorization(auth):null,requests:calls.splice(0),
+          out:tty?"":native?stdout.split("BEGIN OUTPUT\n")[1]:stdout,err:normalized.replaceAll(url,"HUB")};
+      }
+      for(const id of services){
+        let previous=credentials[id].demo;
+        for(const scenario of ["tty","none","multiple","reject","retain"]){
+          mode=scenario;
+          const start=Date.now();
+          const renewed=await invoke(["profile","reauth",id,"demo","--no-browser"],scenario==="tty");
+          const success=scenario==="tty"||scenario==="retain";
+          assert.equal(renewed.code===0,success,id+" "+scenario+" "+renewed.err);
+          const sitesPath="/oauth/token/accessible-resources";
+          assert.deepEqual(renewed.requests.map(r=>r[1]),scenario==="reject"?["/oauth/token"]:["/oauth/token",sitesPath]);
+          const data=JSON.parse(await decryptVault(readFileSync(file,"utf8"),phrase));
+          assert.deepEqual(data.config.profiles[id],profiles[id]);
+          const grant=data.credentials[id].demo;
+          const site=sites[scenario==="retain"?0:1];
+          if(!success)assert.deepEqual(grant,previous);
+          assert.equal(grant.siteUrl,site.url);
+          assert.equal(grant.cloudId,site.id);
+          assert.equal(grant.accessToken,"new-access");
+          assert.equal(grant.refreshToken,scenario==="retain"?undefined:"new-refresh");
+          assert.equal(grant.other,"keep");
+          if(success)assert(grant.expiryDate>=start+3600000&&grant.expiryDate<=Date.now()+3600000);
+          previous=grant;
+          const list=await invoke([id,id==="jira"?"projects":"spaces","--profile","demo"]);
+          assert.equal(list.code,0,list.err);
+          assert.match(list.out,/Team/);
+          assert.equal(list.requests.length,1);
+          assert(list.requests[0][1].startsWith("/ex/"+id+"/"+site.id+"/"));
+          assert.equal(list.requests[0][2],"Bearer new-access");
+          results.push({id,scenario,renewed,list});
+        }
+      }
+      const response=await fetch(base+"status?test=false",{headers:{cookie}});
+      assert.equal(response.status,200);
+      const status=await response.json();
+      for(const id of services)assert.deepEqual(status.services[id].map((p:any)=>p.profile),["demo"]);
+      assert(!existsSync(dir+"/client/vault.path"));
+      return results;
+    },owner);
+  }
+  const expected=await exercise(bun,false);
+  for(const daemon of [bun,rust])for(const native of [false,true]){
+    if(daemon===bun&&!native)continue;
+    const actual=await exercise(daemon,native);
+    for(const [index,result] of actual.entries())assert.deepEqual(result,expected[index]);
+  }
+  console.log("40 Atlassian hub renewals and 40 subsequent project and space listings matched across both clients and hubs");
+}
