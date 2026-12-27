@@ -727,7 +727,7 @@ async fn worker_restart() -> Result<(), Failure> {
     open()?.add(
         chat,
         json!({"id":"saved","at":10,"fromMe":false,"sender":chat}),
-        &wa::Message::text("cached"),
+        &wa::Message::text("[image] cached"),
         true,
     )?;
     open()?.add(
@@ -775,6 +775,9 @@ async fn worker_restart() -> Result<(), Failure> {
             json!({"op":"status"}),
             json!({"op":"read","params":{"chat":"9876@lid"},"readOnly":false}),
             json!({"op":"send","params":{"to":chat,"text":"offline"},"readOnly":false}),
+            json!({"op":"media","params":{"chat":"9876@lid","id":"saved"},"readOnly":true}),
+            json!({"op":"media","params":{"chat":chat,"id":"arrival"}}),
+            json!({"op":"media","params":{"chat":chat,"id":"missing"}}),
         ] {
             writeln!(input, "{frame}")?;
         }
@@ -788,7 +791,7 @@ async fn worker_restart() -> Result<(), Failure> {
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), 6);
         assert_eq!(frames[0]["result"], expected);
         let read = &frames[1]["result"];
         assert_eq!(read["chat"]["id"], chat);
@@ -805,6 +808,10 @@ async fn worker_restart() -> Result<(), Failure> {
             "AUTH_EXPIRED"
         };
         assert_eq!(frames[2]["code"], code);
+        assert_eq!(read["messages"][0]["media"], json!({"type":"image"}));
+        assert_eq!(frames[3], frames[2]);
+        assert_eq!(frames[4]["code"], "INVALID_PARAMS");
+        assert_eq!(frames[5]["code"], "NOT_FOUND");
         Ok(())
     };
     let linked = json!({"state":"connecting","account":"+33600000000"});

@@ -1,4 +1,5 @@
 use super::*;
+use tokio::sync::watch;
 use diesel::{
     Connection,
     prelude::*,
@@ -72,7 +73,7 @@ pub fn pending_logout(key: &str) -> Result<bool, Failure> {
     {
         return Ok(false);
     }
-    Archive { db }.unlinked()
+    Archive::new(db).unlinked()
 }
 // Keep the newest 100, with insertion order breaking ties as in Bun.
 fn trim_history(db: &mut SqliteConnection, chat: &str) -> Result<(), Failure> {
@@ -95,8 +96,20 @@ pub struct ReadSnapshot {
 
 pub struct Archive<C = SqliteConnection> {
     db: C,
+    media_updates: watch::Sender<()>,
 }
 impl Archive {
+    fn new(db: SqliteConnection) -> Self {
+        Self {
+            db,
+            media_updates: watch::Sender::new(()),
+        }
+    }
+
+    pub fn media_updates(&self) -> watch::Receiver<()> {
+        self.media_updates.subscribe()
+    }
+
     pub fn unlink(&mut self) -> Result<(), Failure> {
         sql_query("INSERT OR IGNORE INTO pending_reset(device) VALUES (1)")
             .execute(&mut self.db)?;
@@ -152,7 +165,7 @@ impl Archive {
             }
             Ok(())
         })?;
-        Ok(Self { db })
+        Ok(Self::new(db))
     }
 
     // Use the same archive operations on a borrowed transaction connection.
@@ -161,7 +174,8 @@ impl Archive {
         &mut self,
         f: impl FnOnce(&mut Archive<&mut SqliteConnection>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.db.transaction(|db| f(&mut Archive { db }))
+        let media_updates = self.media_updates.clone();
+        self.db.transaction(|db| f(&mut Archive { db, media_updates }))
     }
 }
 
@@ -232,7 +246,11 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
             trim_history(db,&pn)?;
             sql_query("UPDATE messages SET data=json_set(data,'$.sender',?) WHERE chat=? AND json_extract(data,'$.sender')=?").bind::<Text,_>(&pn).bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             Ok(())
-        })
+        })?;
+        // A phone number mapping can move a previously stored attachment
+        // into the chat that a pending download is watching.
+        let _ = self.media_updates.send(());
+        Ok(())
     }
     pub fn name(&mut self, jid: &str, name: &str, source: &str) -> Result<(), Failure> {
         if name.trim_matches(js_space).is_empty() || identity::normalize(jid).is_none() {
@@ -306,6 +324,7 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
             .filter(|at| *at > 0)
             .unwrap_or_else(|| whatsapp_rust::time::now_secs() as i64);
         info["at"] = json!(at);
+        let has_media = !raw.is_empty();
         let outgoing = live && info["fromMe"] == true;
         let incoming = live && !outgoing;
         self.db.borrow_mut().transaction::<_,Failure,_>(|db|{
@@ -323,7 +342,11 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
                 .bind::<BigInt,_>(at).bind::<Text,_>(s(&info,"text").chars().take(101).collect::<String>())
                 .bind::<Integer,_>(i32::from(outgoing)).execute(db)?;
             Ok(())
-        })
+        })?;
+        if has_media {
+            let _ = self.media_updates.send(());
+        }
+        Ok(())
     }
     // History can include an unread count and timestamp without a message body.
     // A missing count leaves the previous value alone, including on group sync.

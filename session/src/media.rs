@@ -231,7 +231,7 @@ pub async fn resolve(
     wait: Duration,
     request: impl AsyncFnOnce(Request) -> Result<(), Failure>,
 ) -> Result<(wa::Message, Value), Failure> {
-    let action = {
+    let (action, mut updates) = {
         let mut archive = db.lock().unwrap();
         let Some((msg, info)) = archive.media(chat, id)? else {
             return Err(RecipientError("NOT_FOUND",format!("No stored message has the ID {id} in this chat\nSuggestion: Run `agentio whatsapp read {raw}` to see the IDs; only the last 100 messages of a chat are kept")).into());
@@ -246,7 +246,7 @@ pub async fn resolve(
             )
             .into());
         }
-        if let Some(next) = archive.next_message(chat, id)? {
+        let action = if let Some(next) = archive.next_message(chat, id)? {
             Request::History {
                 next: s(&next, "id").into(),
                 from_me: next["fromMe"] == true,
@@ -261,23 +261,28 @@ pub async fn resolve(
                     .unwrap_or(s(&info, "sender"))
                     .into(),
             }
-        }
+        };
+        // Subscribe under the same lock as the initial lookup. The phone
+        // can reply before the request future itself has returned.
+        (action, archive.media_updates())
     };
-    tokio::time::timeout(wait, async {
-        request(action).await?;
-        loop {
-            {
-                let mut archive = db.lock().unwrap();
-                let canonical = archive.canonical(chat)?;
-                if let Some((Some(msg), info)) = archive.media(&canonical, id)? {
-                    return Ok((msg, info));
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    let deadline = tokio::time::Instant::now() + wait;
+    tokio::time::timeout_at(deadline, request(action))
+        .await
+        .map_err(|_| unavailable(id))??;
+    loop {
+        let changed = tokio::time::timeout_at(deadline, updates.changed()).await;
+        // The archive lock also covers the entire history transaction.
+        // Recheck the requested message, even on a timeout racing a commit.
+        let mut archive = db.lock().unwrap();
+        let canonical = archive.canonical(chat)?;
+        if let Some((Some(msg), info)) = archive.media(&canonical, id)? {
+            return Ok((msg, info));
         }
-    })
-    .await
-    .map_err(|_| unavailable(id))?
+        if !matches!(changed, Ok(Ok(()))) || tokio::time::Instant::now() >= deadline {
+            return Err(unavailable(id).into());
+        }
+    }
 }
 
 fn failure(id: &str, status: Option<u16>) -> RecipientError {
@@ -387,15 +392,26 @@ mod tests {
                 && image.caption.is_none()
                 && image.context_info.as_option().is_none()
         );
-        let (_,info)=resolve(&db,GROUP,GROUP,"new",wait,async |req|{
-            assert!(matches!(req,Request::Resend{id,from_me:false,sender} if id=="new" && sender==SENDER));
-            let db=db.clone();
-            tokio::spawn(async move{
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                add(&db,"new",2,&photo(),false).unwrap();
-            });
-            Ok(())
-        }).await?;
+        // Match the upstream fake phone's 50 ms window. The reply arrives
+        // after the request returns and before the next 100 ms polling tick.
+        let (_, info) = resolve(
+            &db,
+            GROUP,
+            GROUP,
+            "new",
+            Duration::from_millis(50),
+            async |req| {
+                assert!(matches!(req, Request::Resend { id, from_me: false, sender }
+                    if id == "new" && sender == SENDER));
+                let db = db.clone();
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    add(&db, "new", 2, &photo(), false).unwrap();
+                });
+                Ok(())
+            },
+        )
+        .await?;
         assert_eq!(info["media"]["type"], "image");
         resolve(&db, GROUP, GROUP, "new", wait, async |_| {
             panic!("cached media requested twice")
@@ -408,6 +424,41 @@ mod tests {
         assert!(!messages[0].to_string().contains("fixture"));
         Ok(())
     }
+    #[tokio::test]
+    async fn recovered_media_follows_the_chat_across_history_commits() -> Result<(), Failure> {
+        let db = Arc::new(Mutex::new(Archive::open_file(
+            ":memory:",
+            &"ab".repeat(32),
+        )?));
+        let hidden = "9876@lid";
+        let info = json!({"id":"same","at":1,"sender":SENDER,"fromMe":false});
+        db.lock().unwrap().add(SENDER, info.clone(), &wa::Message::text("[image]"), true)?;
+        let pending = resolve(&db, SENDER, SENDER, "same", Duration::from_secs(20), async |_| {
+            Ok(())
+        });
+        tokio::pin!(pending);
+        // Poll once per change, without waiting for any wall-clock timer.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let rollback: Result<(), Failure> = db.lock().unwrap().transaction(|archive| {
+            archive.add(SENDER, info.clone(), &photo(), false)?;
+            Err("incomplete history".into())
+        });
+        assert!(rollback.is_err());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        // An identical message ID in a different chat cannot satisfy the wait.
+        db.lock().unwrap().add(hidden, info, &photo(), false)?;
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        db.lock().unwrap().transaction(|archive| archive.associate(hidden, SENDER))?;
+        let std::task::Poll::Ready(result) = pending.as_mut().poll(&mut cx) else {
+            panic!("committed media did not wake the download");
+        };
+        let (_, stored) = result?;
+        assert_eq!(stored["media"]["mimetype"], "image/jpeg");
+        assert_eq!(db.lock().unwrap().read_summary(SENDER)?["unread"], 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn media_failures() -> Result<(), Failure> {
         let db = Arc::new(Mutex::new(Archive::open_file(
