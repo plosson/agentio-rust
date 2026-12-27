@@ -48,6 +48,15 @@ process.stdout.write(stdout);process.stderr.write(stderr);process.exitCode=code;
   }
   const done=(usage:unknown)=>({type:"turn.completed",usage});
   const error=(message:string)=>({type:"error",message});
+  const deep="[".repeat(620)+"0"+"]".repeat(620);
+  compare(true,[done({old:1}),'{"type":"turn.completed","extra":'+deep+',"usage":{"input":7}}']);
+  compare(true,[done({old:1}),'{"type":"turn.completed","usage":{"input":7},"extra":'+deep+'oops}']);
+  compare(false,['{"type":"turn.failed","error":{"message":"429 limit","extra":'+deep+'}}']);
+  compare(false,[error("401\ud800 "+key)]);
+  compare(false,[error("429 "+key+" "+"x".repeat(487)+"🌿tail")]);
+  compare(false,[error("429\0d800 "+key+"\udfff")]);
+  compare(true,[done({old:1}),done({label:"split\udfff",literal:"\0d800"})],"reply\0d800🌿");
+  compare(true,[done({label:"split\udfff"}),done({label:"last"})]);
   compare(true,[done({old:1}),'{"type":"turn.completed","usage":'+nestedJson+'}']);
   compare(false,['{"type":"turn.failed","error":{"message":"429 limit","extra":'+nestedJson+'}}']);
   compare(true,['{"type":"turn.completed","usage":{"z":1.0,"9":-0,"2":9007199254740993,"cost":1e-6}}']);

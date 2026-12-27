@@ -60,6 +60,21 @@ for(const flag of ["model","effort","system"])compare([...ask,"--"+flag," "]);
 compare(["ask","\ufeff"]);
 compare(["ask"," "]);
 for(const json of [[],["--json"]]){
+  const deep="[".repeat(620)+"0"+"]".repeat(620);
+  reply('{"extra":'+deep+',"result":"ready","duration_ms":5}');
+  compare([...ask,...json],"",true);
+  reply('{"result":"ready","extra":'+deep+'oops}');
+  compare([...ask,...json]);
+  reply('{"is_error":true,"api_error_status":429,"result":"limit","extra":'+deep+'}');
+  compare([...ask,...json]);
+  for(const result of ["partial\ud800","left\udfff right🌿","\0d800\0!\ud800"]){
+    reply({result,modelUsage:{"model\udfff":{}},usage:{input:7,label:"a\ud800",literal:"\0d800"},duration_ms:3});
+    compare([...ask,...json],"",true);
+  }
+  reply({result:api+" "+"x".repeat(491)+"🌿tail",is_error:true});
+  compare([...ask,...json]);
+  reply({result:"expired\ud800 "+api,is_error:true,api_error_status:401});
+  compare([...ask,...json]);
   reply('{"result":"ok","usage":'+nestedJson+',"duration_ms":7}');
   compare([...ask,...json],"",true);
   for(const raw of [

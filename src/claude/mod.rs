@@ -172,51 +172,71 @@ pub fn run(ctx: &Context) -> Result<()> {
     let output = Tool::Claude.run(&mut cmd, prompt)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let clean = |s: &str| ask::clean_error(s, [token]);
     let raw = stdout.trim_matches(js_space);
-    let Some(v) = json_for_output(raw)
+    use crate::services::fields::Shape::{Object, Output};
+    let fields = Object(&[
+        ("result", Output),
+        ("modelUsage", Output),
+        ("usage", Output),
+        ("total_cost_usd", Output),
+        ("duration_ms", Output),
+        ("is_error", Output),
+        ("api_error_status", Output),
+    ]);
+    let Some(doc) = JsonDocument::project(raw, |raw| fields.read(raw))
         .ok()
-        .filter(|v| v.is_object() || v.is_array())
+        .filter(|doc| doc.value.is_object() || doc.value.is_array())
     else {
-        let mut detail = clean(&stderr);
-        if detail.is_empty() {
-            detail = clean(&stdout)
-        }
-        return Err(Error(
-            "API_ERROR",
-            if !output.status.success() && !detail.is_empty() {
-                format!("Claude Code failed: {detail}")
-            } else {
-                "Claude Code did not answer with JSON".into()
-            },
-        ));
+        let detail = if stderr.trim_matches(js_space).is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        let diagnostic = JsonDocument::from(Value::from(detail.into_owned()));
+        return Err(ask::vendor_error(diagnostic, a.has("json"), [token], |detail| {
+            Error(
+                "API_ERROR",
+                if !output.status.success() && !detail.is_empty() {
+                    format!("Claude Code failed: {detail}")
+                } else {
+                    "Claude Code did not answer with JSON".into()
+                },
+            )
+        }));
     };
-    if !output.status.success() || js_truthy(&v["is_error"]) || ask::overflowed(raw, &v, "is_error")
-    {
-        let mut msg = clean(v["result"].as_str().unwrap_or(&stderr));
-        if msg.is_empty() {
-            msg = "unknown error".into()
-        }
-        let lower = msg.to_lowercase();
-        if v["api_error_status"].as_f64() == Some(401.0)
-            || ["invalid api key", "oauth token", "authenticat", "/login"]
-                .iter()
-                .any(|s| lower.contains(s))
-        {
-            return Err(Error(
-                "AUTH_FAILED",
-                format!(
-                    "Claude refused the profile's credentials: {msg}\nSuggestion: Run: agentio claude profile add, with a new token from `claude setup-token` or a new API key"
-                ),
-            ));
-        }
-        if v["api_error_status"].as_f64() == Some(429.0) {
-            return Err(Error(
-                "RATE_LIMITED",
-                format!("Claude's limit is reached: {msg}\nSuggestion: Wait and retry"),
-            ));
-        }
-        return Err(Error("API_ERROR", format!("Claude Code failed: {msg}")));
+    let v = &doc.value;
+    if !output.status.success() || js_truthy(&v["is_error"]) || ask::overflowed(raw, v, "is_error") {
+        let status = v["api_error_status"].as_f64();
+        let diagnostic = if v["result"].is_string() {
+            doc.map(|mut value| value["result"].take())
+        } else {
+            JsonDocument::from(Value::from(stderr.into_owned()))
+        };
+        return Err(ask::vendor_error(diagnostic, a.has("json"), [token], |mut msg| {
+            if msg.is_empty() {
+                msg = "unknown error".into()
+            }
+            let lower = msg.to_lowercase();
+            if status == Some(401.0)
+                || ["invalid api key", "oauth token", "authenticat", "/login"]
+                    .iter()
+                    .any(|s| lower.contains(s))
+            {
+                return Error(
+                    "AUTH_FAILED",
+                    format!(
+                        "Claude refused the profile's credentials: {msg}\nSuggestion: Run: agentio claude profile add, with a new token from `claude setup-token` or a new API key"
+                    ),
+                );
+            }
+            if status == Some(429.0) {
+                return Error(
+                    "RATE_LIMITED",
+                    format!("Claude's limit is reached: {msg}\nSuggestion: Wait and retry"),
+                );
+            }
+            Error("API_ERROR", format!("Claude Code failed: {msg}"))
+        }));
     }
     let answer = v["result"]
         .as_str()
@@ -236,22 +256,18 @@ pub fn run(ctx: &Context) -> Result<()> {
             .map(String::as_str),
         _ => None,
     };
-    ask::print_answer(
-        a,
-        answer,
-        model,
-        &v["usage"],
-        v["total_cost_usd"].as_number(),
-        if ask::overflowed(raw, &v, "duration_ms") {
-            None
-        } else {
-            Some(
-                v["duration_ms"]
-                    .as_number()
-                    .cloned()
-                    .unwrap_or_else(|| 0.into()),
-            )
-        },
-    );
+    let duration = if ask::overflowed(raw, v, "duration_ms") {
+        None
+    } else {
+        Some(v["duration_ms"].as_number().cloned().unwrap_or_else(|| 0.into()))
+    };
+    let reply = json!({
+        "answer": answer,
+        "model": model,
+        "usage": v["usage"],
+        "costUsd": v["total_cost_usd"].as_number(),
+        "durationMs": duration,
+    });
+    ask::print_answer(a, &doc.map(|_| reply));
     Ok(())
 }
