@@ -1,0 +1,115 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {encryptVault,decryptVault} from "../../src/vault/crypto";
+
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/spotify-playback-"),phrase="temporary playback passphrase";
+const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
+  AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+const devices=[
+  {id:"desk + 1",name:"Café",type:"Computer",is_active:true},
+  {id:"phone",name:"Café",type:"Smartphone"},
+  {id:"other",name:"Office",type:"Speaker"}
+];
+const song="spotify:track:one",episode="spotify:episode:two";
+let mode="",attempt=0;
+const calls:{method:string,path:string,auth:string|null,body:string}[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const body=await req.text();
+  calls.push({method:req.method,path:u.pathname+u.search,auth:req.headers.get("authorization"),body});
+  if(u.pathname==="/token"&&mode==="expired")return Response.json({error:"invalid_grant"},{status:400});
+  if(u.pathname==="/token")return Response.json({access_token:"fixture-new",refresh_token:"fixture-rotated",expires_in:3600});
+  if(u.pathname==="/me/player/devices"){
+    return Response.json({devices:mode==="lost"&&attempt>0?devices.slice(2):devices});
+  }
+  attempt++;
+  if(mode==="lost"&&attempt===2)return Response.json({error:{reason:"NO_ACTIVE_DEVICE"}},{status:404});
+  if(mode==="premium")return Response.json({error:{reason:"PREMIUM_REQUIRED"}},{status:403});
+  if(mode==="retry"&&attempt===1)return new Response("slow down",{status:429,headers:{"retry-after":"0.001"}});
+  return new Response(null,{status:204});
+}});
+try{
+  assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
+  const vault=readFileSync(home+"/vault.path","utf8").trim();
+  const common={authorizedAt:new Date().toISOString(),clientId:"test",expiryDate:Date.now()+3600000,scopes:[]};
+  const credentials={demo:{...common,accessToken:"fixture-demo",readOnly:false},
+    viewer:{...common,accessToken:"fixture-viewer",readOnly:true},
+    stale:{...common,accessToken:"fixture-old",refreshToken:"fixture-refresh",expiryDate:1,readOnly:false}};
+  const profiles=Object.keys(credentials).map(name=>({name,readOnly:name==="viewer"}));
+  const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:profiles}},credentials:{spotify:credentials}}),phrase);
+  let count=0;
+  async function check(command:string[],writes:number,scenario="",input=""){
+    mode=scenario;
+    const args=["spotify","player",...command];
+    async function run(native:boolean){
+      writeFileSync(vault,seed);
+      calls.length=attempt=0;
+      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
+        ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
+      const child=Bun.spawn(cmd,{env:{...env,SPOTIFY_ARGS:JSON.stringify(args),SPOTIFY_AUTH_FIXTURE:server.url.origin},
+        stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+      const [status,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      assert(!child.signalCode&&typeof out==="string");
+      assert(!(out+err).includes("fixture-"));
+      const saved=readFileSync(vault,"utf8");
+      if(command.includes("stale")&&scenario!=="expired"){
+        const data=JSON.parse(await decryptVault(saved,phrase)).credentials.spotify;
+        assert.deepEqual(data.demo,credentials.demo);
+        assert.deepEqual(data.viewer,credentials.viewer);
+        assert.equal(data.stale.refreshToken,"fixture-rotated");
+        assert.equal(data.stale.accessToken,"fixture-new");
+        assert.equal(calls[0].path,"/token");
+      }else assert.equal(saved,seed);
+      return {out,err,status,calls:calls.slice()};
+    }
+    const expected=await run(false);
+    assert.deepEqual(await run(true),expected,args.join(" ")+" "+scenario);
+    const playback=expected.calls.filter(c=>c.path!=="/token");
+    const sent=playback.filter(c=>c.method!=="GET");
+    assert.equal(sent.length,writes);
+    if(command.includes("viewer")||command[0]==="volume"||(!writes&&command[0]==="queue")){
+      assert.deepEqual(playback,[]);
+    }
+    if(mode==="expired")assert.deepEqual(expected.calls.map(c=>c.path),["/token"]);
+    if(command[0]==="queue"&&writes){
+      const params=sent.map(c=>new URL(c.path,server.url).searchParams);
+      assert.deepEqual(params.map(p=>p.get("uri")),writes===1?[song]:[song,mode==="retry"?song:episode]);
+      for(const p of params)assert.equal(p.get("device_id"),command.includes("Office")?"other":"desk + 1");
+    }
+    if(command[0]==="play"&&writes)assert.deepEqual(JSON.parse(sent[0].body),{uris:[song],position_ms:63000});
+    if(command[0]==="transfer"&&writes)assert.deepEqual(JSON.parse(sent[0].body),{device_ids:["phone"],play:true});
+    const token=command.includes("stale")?"new":command.includes("viewer")?"viewer":"demo";
+    for(const request of playback)assert.equal(request.auth,"Bearer fixture-"+token);
+    if(mode==="lost"){
+      assert.match(expected.err,/Available devices:[\s\S]*Office/);
+      assert(!expected.err.includes("Café"));
+      assert.deepEqual(playback.map(c=>c.method),["GET","POST","POST","GET"]);
+    }
+    if(mode==="retry")assert.deepEqual(playback.at(-1),playback.at(-2));
+    assert.equal(expected.status===0,writes>0&&!["lost","premium"].includes(mode),args.join(" ")+expected.err);
+    count++;
+  }
+  for(const name of ["demo","viewer","stale"]){
+    const profile=["--profile",name],allowed=name==="viewer"?0:1;
+    await check(["queue",...profile,"add",song,episode],allowed*2);
+    await check(["queue","add","-","--device","Office",...profile],allowed*2,"",song+"\r\n"+episode+"\n");
+    await check(["play",song,"--position","1:03",...profile],allowed);
+    await check(["transfer","phone","--play",...profile],allowed);
+    await check(["volume","101",...profile],0);
+    await check(["pause","--device","cafe",...profile],0);
+  }
+  const queue=["queue","add","--profile","demo"];
+  await check([...queue,song,episode,song],2,"lost");
+  await check([...queue,song],1,"premium");
+  await check([...queue,song],2,"retry");
+  await check([...queue,song,"spotify:album:bad"],0);
+  await check(["queue","add",song],0);
+  await check(["queue","add",song,"--profile","stale"],0,"expired");
+  for(const [command,arg] of [["seek","bad"],["shuffle","invalid"],["repeat","album"]]){
+    await check([command,arg,"--profile","demo"],0);
+  }
+  await check(["play",song,"--position","bad","--profile","demo"],0);
+  console.log(count+" Spotify playback, profile routing and device failure comparisons passed");
+}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

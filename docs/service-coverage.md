@@ -77,6 +77,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 [Atlassian sign-in](../tests/atlassian-auth.ts) runs Jira and Confluence profile setup with simulated OAuth responses and a disposable encrypted vault. Each CLI invocation starts a new process. The comparison checks that denied reauthentication leaves the vault unchanged, then switches sites under the same read-only profile. It verifies the site and authorization header used by `jira projects` and `confluence spaces` before and after the switch.
 
+[Spotify playback](../tests/spotify-playback.ts) compares both CLIs using a disposable encrypted vault with a writable profile, a read-only profile and a profile that needs token rotation. A loopback provider records playback commands and simulates device loss, rate limits, Premium restrictions and failed renewal. The comparison checks the selected account, device IDs, queue order, request bodies and persisted credentials.
+
 ### Dashboard status
 
 [Account status](../tests/account-status.ts) compares both daemons against the same local providers for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks aggregate reports with and without provider validation and individual reports for successful and denied requests. It compares the provider requests as well as the returned rows. The test explicitly checks one difference for malformed Higgsfield credentials. Rust omits the account label when there is no separator between the public ID and secret.

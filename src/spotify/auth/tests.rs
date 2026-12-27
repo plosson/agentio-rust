@@ -120,12 +120,15 @@ fn cli() {
 #[test]
 #[ignore = "Docker with the pinned Bun reference"]
 fn compare_bun_spotify_auth() {
-    assert!(
-        std::process::Command::new("bun")
-            .arg("tests/spotify-auth.ts")
-            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
-            .status()
-            .unwrap()
-            .success()
-    );
+    for suite in ["tests/spotify-auth.ts", "tests/spotify-playback.ts"] {
+        assert!(
+            std::process::Command::new("bun")
+                .arg(suite)
+                .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+                .status()
+                .unwrap()
+                .success(),
+            "{suite}"
+        );
+    }
 }
