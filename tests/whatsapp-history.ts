@@ -400,7 +400,8 @@ await syncContact("9972@lid",{pnJid:previous,firstName:"",username:"Sync Second"
 await check("contacts",{query:"Sync"});
 await session.stop();
 steps.push({event:"reopen"});
-session=await WhatsAppSession.start(api,fakeHost(store));
+const waitMs=20;
+session=await WhatsAppSession.start(api,fakeHost(store),{resendWaitMs:waitMs});
 socket=api.last;
 socket.open();
 await tick();
@@ -411,6 +412,36 @@ assert.deepEqual(steps.at(-1).sent,[{jid:previous,text:"after restart"}]);
 await check("read",{chat:previous,receipts:false});
 await check("read",{chat:linkedChat});
 await check("read",{chat:primary,receipts:false});
+// The phone delivers the image before acknowledging the request.
+const resend=socket.requestPlaceholderResend.bind(socket);
+const history=socket.fetchMessageHistory.bind(socket);
+socket.requestPlaceholderResend=async key=>{
+  const result=await resend(key);
+  await Bun.sleep(waitMs*2);
+  return result;
+};
+socket.fetchMessageHistory=async (...args)=>{
+  const result=await history(...args);
+  await Bun.sleep(waitMs*2);
+  return result;
+};
+api.files.set("/example",new Uint8Array([1,2,3]));
+for(const older of [false,true]){
+  const chat=older?"33699999998@s.whatsapp.net":"33699999999@s.whatsapp.net";
+  const n=older?8502:8500,id=String(n);
+  const placeholder=msg(n,"[image] photo",chat);
+  await emit("messages.upsert",{type:"notify",messages:older?[placeholder,msg(n+1,"next",chat)]:[placeholder]});
+  const message=attachments[0];
+  socket.phoneHas.set(id,{...placeholder,message});
+  const before=socket.receipts.length;
+  await session.handle({operation:"media",params:{chat,id},readOnly:true});
+  assert.equal(socket.receipts.length,before);
+  assert.equal(api.downloads.at(-1)?.directPath,"/example");
+  steps.push({event:"delayed-media",payload:{chat,id,older,waitMs,message,at:placeholder.messageTimestamp}});
+  await check("read",{chat,receipts:false});
+}
+assert.equal(socket.resendRequests.length,1);
+assert.equal(socket.historyRequests.length,1);
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

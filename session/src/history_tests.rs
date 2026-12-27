@@ -350,6 +350,28 @@ async fn compare_bun_history() -> Result<(), Failure> {
             db = Arc::new(Mutex::new(open()?));
             continue;
         }
+        if event == "delayed-media" {
+            let chat = s(payload, "chat");
+            let id = s(payload, "id");
+            let wait = std::time::Duration::from_millis(payload["waitMs"].as_u64().unwrap());
+            let (_, info) = media::resolve(&db, chat, chat, id, wait, async |request| {
+                assert_eq!(
+                    matches!(request, media::Request::History { .. }),
+                    payload["older"] == true
+                );
+                db.lock().unwrap().add(
+                    chat,
+                    json!({"id":id,"sender":chat,"at":payload["at"],"fromMe":false}),
+                    &fixture_message(&payload["message"]),
+                    false,
+                )?;
+                tokio::time::sleep(wait * 2).await;
+                Ok(())
+            })
+            .await?;
+            assert_eq!(info["media"]["mimetype"], "image/jpeg");
+            continue;
+        }
         if !event.is_empty() {
             let mut archive = db.lock().unwrap();
             match event {
@@ -567,7 +589,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 130);
+    assert_eq!(checks, 132);
     Ok(())
 }
 

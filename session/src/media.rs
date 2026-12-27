@@ -267,9 +267,9 @@ pub async fn resolve(
         (action, archive.media_updates())
     };
     let deadline = tokio::time::Instant::now() + wait;
-    tokio::time::timeout_at(deadline, request(action))
-        .await
-        .map_err(|_| unavailable(id))??;
+    // Like Bun, time the arrival of media, not the acknowledgement.
+    // The worker bounds the entire operation, including the phone request.
+    request(action).await?;
     loop {
         let changed = tokio::time::timeout_at(deadline, updates.changed()).await;
         // The archive lock also covers the entire history transaction.
@@ -488,6 +488,14 @@ mod tests {
             .unwrap();
             assert_eq!(error.downcast_ref::<RecipientError>().unwrap().0, code);
         }
+        let error = resolve(&db, GROUP, GROUP, "p", Duration::ZERO, async |_| {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err("phone disconnected".into())
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "phone disconnected");
         for status in [404, 410] {
             assert_eq!(failure("id", Some(status)).0, "NOT_FOUND")
         }
