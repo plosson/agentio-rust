@@ -1,3 +1,4 @@
+import {refusedOrigin as refused} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -39,9 +40,6 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="denied")return Response.json({error_summary:"insufficient_scope"},{status:403});
   return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:"Test Person"}});
 }});
-const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
-const refused=closed.url.origin;
-closed.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);

@@ -1,4 +1,4 @@
-import {interruptedProvider} from "./interrupted-provider";
+import {interruptedProvider,refusedOrigin} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync,writeFileSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
@@ -236,9 +236,6 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path==="/me/player/recently-played")return Response.json({items:[{track,context,played_at:"2026-01-01T00:00:00Z"}]});
   return new Response(null,{status:204});
 }});
-const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
-const refusedOrigin=refused.url.origin;
-refused.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
 const broken=await interruptedProvider(async req=>{
   const u=new URL(req.url);

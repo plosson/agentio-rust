@@ -1,4 +1,4 @@
-import {interruptedProvider} from "./interrupted-provider";
+import {interruptedProvider,refusedOrigin as closed} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync} from "node:fs";
 import {HttpMcpTransport,listAllTools,McpAuthRequired} from "../../src/plugins/mcp/transport";
@@ -95,9 +95,6 @@ const broken=await interruptedProvider(async req=>{
   return {status:200,data,complete,chunked:!complete&&framing==="chunked"};
 });
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
-const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response(null)}});
-const closed=refused.url.origin;
-refused.stop(true);
 async function reference(test:any){
   const {era,credentials:c}=test;
   const t=new HttpMcpTransport({url:test.url,era:era.kind,protocolVersion:era.protocolVersion,

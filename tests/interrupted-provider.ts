@@ -3,6 +3,10 @@ import {once} from "node:events";
 import {existsSync} from "node:fs";
 import {strict as assert} from "node:assert";
 
+// Keep this port below the Linux ephemeral range in the Docker test image.
+// Releasing a random port lets another fixture claim it before the request.
+export const refusedOrigin="http://127.0.0.1:18081";
+
 // Finish sending a valid payload, then break the HTTP transfer before
 // the declared length or the final chunk. Neither reply is safe to use.
 export async function interruptedProvider(reply:(req:Request)=>Promise<{status:number,data:unknown,complete?:boolean,chunked?:boolean}>){

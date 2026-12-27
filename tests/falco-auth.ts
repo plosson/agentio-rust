@@ -1,3 +1,4 @@
+import {refusedOrigin as refused} from "./interrupted-provider";
 import {metadataResponse} from "./nested-json";
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
@@ -74,9 +75,6 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(path==="/peppol/documents/org")return json([]);
  return new Response("unexpected",{status:404});
 });
-const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
-const refused=closed.url.origin;
-closed.stop(true);
 const setup=["falco","profile","add"],renew=["profile","reauth","falco","demo"],refresh=["falco","peppol","list","--profile","demo"];
 async function run(args:string[],rust:boolean){
  calls=[];

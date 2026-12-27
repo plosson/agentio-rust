@@ -1,4 +1,4 @@
-import {interruptedProvider} from "./interrupted-provider";
+import {interruptedProvider,refusedOrigin as unavailable} from "./interrupted-provider";
 import {nestedJson,nestedMetadata} from "./nested-json";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
@@ -50,9 +50,6 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json({name:"spaces/demo/messages/m123"});
 }});
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
-const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
-const unavailable=refused.url.origin;
-refused.stop(true);
 async function run(native:boolean,args:string[],input:string){
   calls.length=0;
   const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","webhook::fixture","--ignored","--nocapture"]:

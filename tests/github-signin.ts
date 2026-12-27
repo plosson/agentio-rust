@@ -1,5 +1,5 @@
 import {metadataResponse} from "./nested-json";
-import {interruptedProvider} from "./interrupted-provider";
+import {interruptedProvider,refusedOrigin as refused} from "./interrupted-provider";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
@@ -51,7 +51,6 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="bad-user")return new Response("not JSON");
   return Response.json({login:"tester",email:scenario==="absent"?undefined:"owner@example.org"});
 }});
-const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
 const broken=await interruptedProvider(async req=>{
   const path=new URL(req.url).pathname;
   calls.push(path);
@@ -66,8 +65,6 @@ const broken=await interruptedProvider(async req=>{
   const status=Number(scenario.split(":")[1]);
   return {status,data:status!==200?{message:"Denied"}:grant?{access_token:access}:{login:"tester"},chunked:scenario.endsWith(":chunked")};
 });
-const refused=closed.url.origin;
-closed.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);

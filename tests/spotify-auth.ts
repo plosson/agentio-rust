@@ -1,4 +1,4 @@
-import {interruptedProvider} from "./interrupted-provider";
+import {interruptedProvider,refusedOrigin} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {createHash} from "node:crypto";
@@ -98,9 +98,6 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="numeric-name")return Response.json({id:"owner",display_name:42});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
 }});
-const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
-const refusedOrigin=refused.url.origin;
-refused.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
 const broken=await interruptedProvider(async req=>{
   const path=new URL(req.url).pathname;
