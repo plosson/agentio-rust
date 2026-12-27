@@ -98,7 +98,16 @@ fn legacy_time(raw: &str) -> Option<i64> {
         input = rest;
         trailing_year = Some(year);
     }
-    let (input, zone) = legacy_zone(input);
+    // Legacy dates can give both a zone abbreviation and a numeric
+    // offset, as in "GMT +0530". Bun uses the rightmost zone, but an
+    // unrecognized abbreviation before it still invalidates the date.
+    let (mut input, zone) = legacy_zone(input);
+    if zone.is_some() {
+        while let (rest, Some(previous)) = legacy_zone(input) {
+            legacy_offset(previous, false)?;
+            input = rest;
+        }
+    }
     let (input, pm) = match input.rsplit_once(' ') {
         Some((rest, marker)) if marker.eq_ignore_ascii_case("am") => (rest, Some(false)),
         Some((rest, marker)) if marker.eq_ignore_ascii_case("pm") => (rest, Some(true)),
@@ -251,22 +260,22 @@ fn legacy_zone(input: &str) -> (&str, Option<&str>) {
 
 fn legacy_offset(zone: &str, named: bool) -> Option<i64> {
     let zone = zone.to_ascii_uppercase();
-    let hours = match zone.as_str() {
+    let (name, offset) = zone.split_at(zone.find(['+', '-']).unwrap_or(zone.len()));
+    let hours = match name {
+        "" => return numeric_offset(offset, named),
         "GMT" | "UTC" | "UT" | "Z" => 0,
         "EDT" => -4,
         "EST" | "CDT" => -5,
         "CST" | "MDT" => -6,
         "MST" | "PDT" => -7,
         "PST" => -8,
-        _ => {
-            let raw = zone
-                .strip_prefix("GMT")
-                .or_else(|| zone.strip_prefix("UTC"))
-                .unwrap_or(&zone);
-            return numeric_offset(raw, named);
-        }
+        _ => return None,
     };
-    Some(hours * 3_600_000)
+    if offset.is_empty() {
+        Some(hours * 3_600_000)
+    } else {
+        numeric_offset(offset, named)
+    }
 }
 
 // Bun treats compact offsets as H, HH, HMM or HHMM. Only the
