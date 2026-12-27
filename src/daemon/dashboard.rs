@@ -108,7 +108,7 @@ pub(super) enum Change {
 impl Change {
     pub fn patch(bytes: &[u8]) -> Result<Self> {
         let text = crate::services::fetch_text(bytes);
-        let body = ProfileBody::parse(&text)?;
+        let body = ObjectBody::parse(&text)?;
         if let Some(to) = body.string("name")? {
             crate::profiles::validate(&to)?;
             return Ok(Self::Rename(to));

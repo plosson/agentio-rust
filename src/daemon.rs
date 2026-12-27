@@ -975,12 +975,12 @@ fn is_service_id(id: &str) -> bool {
     crate::plugins::identifier(id) && id != "constructor"
 }
 
-// Dashboard and remote profile writes share the same JSON envelope. Validate
+// Dashboard and remote writes share the same JSON envelope. Validate
 // every value, but only materialize the fields used by the requested change.
 // In particular, a rename takes precedence over description and flag edits.
-struct ProfileBody<'a>(HashMap<String, &'a serde_json::value::RawValue>);
+struct ObjectBody<'a>(HashMap<String, &'a serde_json::value::RawValue>);
 
-impl<'a> ProfileBody<'a> {
+impl<'a> ObjectBody<'a> {
     fn parse(text: &'a str) -> Result<Self> {
         let invalid_json = |_| invalid("Body must be JSON");
         if !text
@@ -1062,7 +1062,7 @@ impl ProfileWrite {
                     )));
                 }
                 let text = crate::services::fetch_text(req.body());
-                let body = ProfileBody::parse(&text)?;
+                let body = ObjectBody::parse(&text)?;
                 let read_only = body.flag("readOnly")?;
                 let replace_only = body.flag("replaceOnly")?.unwrap_or(false);
                 Self::Save {
@@ -1073,7 +1073,7 @@ impl ProfileWrite {
             }
             "PATCH" => {
                 let text = crate::services::fetch_text(req.body());
-                let name = ProfileBody::parse(&text)?
+                let name = ObjectBody::parse(&text)?
                     .string("name")?
                     .ok_or_else(|| invalid("name must be a string"))?;
                 Self::Rename(name)

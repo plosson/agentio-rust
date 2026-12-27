@@ -30,11 +30,11 @@ async function exercise(cmd:string[]){
     }
     const clean=(value:string)=>[...ids].reduce((s,[id,label])=>s.replaceAll(id,label),value);
     let cookie="",secure=false;
-    async function request(route:string,method="GET",body?:unknown){
+    async function request(route:string,method="GET",body?:unknown,raw?:string){
       const device=route.startsWith("/v1/");
       const response=await fetch(url+(device?"":"/ui/api/")+route,{method,
         headers:{"content-type":"application/json",cookie:device?"":cookie,...(secure?{"x-forwarded-proto":"https"}:{})},
-        body:JSON.stringify(body),signal:AbortSignal.timeout(6000)});
+        body:raw??JSON.stringify(body),signal:AbortSignal.timeout(6000)});
       const header=response.headers.get("set-cookie");
       if(header)cookie=header.split(";")[0];
       const result=response.status===204?null:await response.json();
@@ -140,6 +140,33 @@ async function exercise(cmd:string[]){
     for(const input of [{name:""},{nameIsDefault:42},{scopes:[]},{scopes:["other"]},{scopes:null}])
       await start(input);
     await poll({});
+    // A dashboard can round-trip additional metadata. Validate it without
+    // treating it as part of the key, even past the general JSON tree limit.
+    const deep="[".repeat(800)+"0"+"]".repeat(800);
+    const post=(route:string,raw:string)=>request(route,"POST",undefined,raw);
+    const created=await post("keys",`{"name":"workstation","allowedProfiles":"*","url":${JSON.stringify(url)},"context":${deep}}`);
+    assert.equal(created.key?.name,"workstation",cmd[0]+" "+JSON.stringify(created.error));
+    const id="keys/"+created.key.id;
+    const patch=(raw:string)=>request(id,"PATCH",undefined,raw);
+    assert.equal((await patch(`{"name":${deep},"name":"tablet","readOnly":true,"context":1e999}`)).name,"tablet");
+    for(const bad of [
+      `{"name":"ignored","readOnly":${deep}}`, `{"name":"ignored","allowedProfiles":["secrets/test",${deep}]}`,
+      '{"name":"ignored","requestsPerMinute":1e999}', `{"name":"ignored","context":${deep},}`,
+      `{"name":"ignored","context":${deep}}{}`, deep,
+    ])await patch(bad);
+    const saved=(await request("keys")).keys.find((k:any)=>k.id===created.key.id);
+    assert.equal(saved.name,"tablet");
+    assert.equal(saved.readOnly,true);
+    assert.equal(saved.allowedProfiles,"*");
+    assert.equal("context" in saved,false);
+    await post(id+"/rotate",`{"url":${JSON.stringify(url)},"name":${deep}}`);
+    await request(id,"DELETE");
+    const extra=await post("/v1/device",`{"name":"portable","context":${deep}}`);
+    await post("authorize/"+extra.userCode,`{"approve":false,"context":${deep}}{}`);
+    assert.equal((await poll(extra)).status,"pending");
+    await post("authorize/"+extra.userCode,`{"approve":false,"context":${deep}}`);
+    assert.equal((await post("/v1/device/token",`{"deviceCode":${JSON.stringify(extra.deviceCode)},"context":${deep}}`)).status,"denied");
+    await post("/v1/device",`{"name":"bad scopes","scopes":["profiles:read",${deep}]}`);
     const a=await start({}),b=await start({name:"second",scopes:["profiles:manage","profiles:read","profiles:read"]});
     await poll(a);
     const list=await request("authorize");
@@ -163,7 +190,7 @@ async function exercise(cmd:string[]){
     await request("authorize/"+b.userCode.toLowerCase().replace("-","%20"));
     await request(authorize,"POST",{approve:true,url:"bad"});
     await poll(b);
-    const approved=await request(authorize,"POST",{approve:true,url,name:"override",readOnly:false});
+    const approved=await post(authorize,`{"approve":true,"url":${JSON.stringify(url)},"name":"override","readOnly":false,"allowedProfiles":${deep}}`);
     assert.equal(approved.key.name,"second");
     assert.equal(approved.key.readOnly,true);
     const issued=await poll(b);

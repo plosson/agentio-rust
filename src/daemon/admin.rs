@@ -56,6 +56,39 @@ pub(super) fn session_id(req: &Request) -> &str {
 fn read(req: &mut Request) -> Result<Value> {
     parse_object(req.body(), false)
 }
+
+const KEY_FIELDS: [&str; 5] = [
+    "name",
+    "allowedProfiles",
+    "readOnly",
+    "canManageProfiles",
+    "requestsPerMinute",
+];
+
+// Device and key inputs accept scalars and flat string lists only. Parse the
+// complete envelope before any state change, including an explicit denial.
+// Keep invalid fields present so validators can report them in route order.
+fn access_body(req: &Request, fields: impl IntoIterator<Item = &'static str>) -> Result<Value> {
+    let text = crate::services::fetch_text(req.body());
+    let body = ObjectBody::parse(&text)?;
+    let mut input = json!({});
+    for field in fields {
+        let Some(value) = body.0.get(field) else {
+            continue;
+        };
+        let raw = value.get();
+        input[field] = match raw.as_bytes()[0] {
+            b'{' => json!({}),
+            // Both list validators reject an empty or mixed list identically.
+            b'[' => Value::from(serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()),
+            b'"' => serde_json::from_str(raw).map_err(|_| invalid("Body must be JSON"))?,
+            // Out-of-range numbers are invalid for every field. Never turn
+            // them into null, which would disable a key's request limit.
+            _ => serde_json::from_str(raw).unwrap_or_else(|_| json!({})),
+        };
+    }
+    Ok(input)
+}
 fn unknown_code() -> Error {
     Error(
         "NOT_FOUND",
@@ -247,8 +280,8 @@ impl Admin {
             40,
             "Too many login requests from this address, slow down",
         )?;
-        let input = read(req)?;
         if path.ends_with("/token") {
+            let input = access_body(req, ["deviceCode"])?;
             let code = input["deviceCode"].as_str().unwrap_or("");
             let r = self.requests.get(code).ok_or_else(unknown_code)?;
             if r.answer["status"] == "pending" {
@@ -256,6 +289,7 @@ impl Admin {
             }
             return Ok((200, self.requests.remove(code).unwrap().answer));
         }
+        let input = access_body(req, ["name", "scopes", "nameIsDefault", "replaces"])?;
         let machine = keys::validate_name(&input["name"])?;
         let scopes = input.get("scopes").map(login::device_scopes).transpose()?;
         let default_name = input
@@ -574,7 +608,7 @@ impl Admin {
             let code = normalize_code(&decode_segment(code)?);
             let body = match method.as_str() {
                 "GET" => Value::Null,
-                "POST" => read(req)?,
+                "POST" => access_body(req, KEY_FIELDS.into_iter().chain(["approve", "url"]))?,
                 _ => return Err(missing()),
             };
             let request = self
@@ -601,9 +635,9 @@ impl Admin {
             let key = decode_segment(id)?.into_owned();
             match (method.as_str(), s != id) {
                 ("DELETE", false) => Access::Revoke(key),
-                ("PATCH", false) => Access::Update(key, read(req)?),
+                ("PATCH", false) => Access::Update(key, access_body(req, KEY_FIELDS)?),
                 ("POST", true) => {
-                    let body = read(req)?;
+                    let body = access_body(req, ["url"])?;
                     Access::Rotate(
                         key,
                         keys::hub_url(body["url"].as_str().unwrap_or_default())?,
@@ -612,7 +646,10 @@ impl Admin {
                 _ => return Err(missing()),
             }
         } else if path == "/ui/api/keys" && method == "POST" {
-            Access::Create(keys::NewKey::for_hub(current, &read(req)?)?)
+            Access::Create(keys::NewKey::for_hub(
+                current,
+                &access_body(req, KEY_FIELDS.into_iter().chain(["url"]))?,
+            )?)
         } else {
             return Err(missing());
         };
