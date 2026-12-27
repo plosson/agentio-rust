@@ -374,7 +374,7 @@ impl<'a> Client<'a> {
         &self,
         method: &str,
         path: &str,
-        payload: Value,
+        payload: impl services::JsonBody,
         fields: SdkFields<'_>,
     ) -> std::result::Result<Value, (u16, Value, Error)> {
         let token = self.token().map_err(|e| (0, Value::Null, e))?;

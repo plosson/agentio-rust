@@ -278,6 +278,7 @@ fn print_event(e: &Value, created: bool) -> Result<()> {
     Ok(())
 }
 mod decode;
+mod edit;
 pub(super) use decode::View;
 mod response;
 
@@ -296,7 +297,7 @@ struct CalendarApi<'a> {
     event_id: Option<&'a str>,
 }
 impl CalendarApi<'_> {
-    fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+    fn call(&self, method: &str, path: &str, payload: impl services::JsonBody) -> Result<Value> {
         let fields = match self.op {
             "calendars" => SdkFields::Items(&[
                 "id",
@@ -317,17 +318,22 @@ impl CalendarApi<'_> {
             .map_err(|(_, _, e)| e);
         self.checked(method, reply)
     }
-    fn edit_source(&self, path: &str, fields: &[&str]) -> Result<Value> {
+    fn edit_source(&self, path: &str, fields: &[&str]) -> Result<edit::Source> {
         let reply = self
             .client
-            .request_decoded(
-                "GET",
-                path,
-                Value::Null,
-                SdkFields::Calendar(View::Edit(fields)),
-            )
+            .request_decoded("GET", path, Value::Null, SdkFields::JsonSource)
             .map_err(|(_, _, e)| e);
-        self.checked("GET", reply)
+        let source = self.checked("GET", reply)?;
+        edit::Source::read(&source, fields).map_err(|e| {
+            write_error(
+                if self.op == "respond" {
+                    "respond to"
+                } else {
+                    "update"
+                },
+                e,
+            )
+        })
     }
     fn checked(&self, method: &str, reply: Result<Value>) -> Result<Value> {
         reply
@@ -409,7 +415,7 @@ fn event_body(
     calendar_id: &str,
     path: &str,
     create: bool,
-) -> Result<Value> {
+) -> Result<edit::Body> {
     let mut body = json!({});
     for (flag, k) in [
         ("summary", "summary"),
@@ -439,7 +445,7 @@ fn event_body(
         || a.has("rrule")
         || (tz.is_some() && (start.is_none() || end.is_none()))
         || (!all_day && (start.is_some() || end.is_some()) && tz.is_none());
-    let current = if !create && needs_current {
+    let mut source = if !create && needs_current {
         // Only a merge reuses existing attendees. A time-only edit must
         // still work when unrelated guest metadata exceeds the JSON limit.
         let mut fields = Vec::new();
@@ -458,8 +464,9 @@ fn event_body(
         }
         client.edit_source(path, &fields)?
     } else {
-        Value::Null
+        edit::Source::default()
     };
+    let current = &source.data;
     let rules = &current["recurrence"];
     let recurring = a.has("rrule")
         || rules.as_array().is_some_and(|v| !v.is_empty())
@@ -500,14 +507,12 @@ fn event_body(
         );
     }
     if let Some(emails) = a.flags.get("add-attendee") {
-        let existing = response::existing_emails(&current).map_err(|e| write_error("update", e))?;
-        let mut people = items(&current, "attendees").to_vec();
+        let existing = response::existing_emails(current).map_err(|e| write_error("update", e))?;
         for email in emails {
             if !existing.contains(&email.to_lowercase()) {
-                people.push(json!({"email":email,"responseStatus":"needsAction"}));
+                source.add(email)?;
             }
         }
-        body["attendees"] = people.into();
     }
     if a.has("reminder") {
         body["reminders"] = json!({"useDefault":false,"overrides":reminders(a)?});
@@ -515,7 +520,11 @@ fn event_body(
     if a.has("with-meet") {
         body["conferenceData"] = json!({"createRequest":{"requestId":format!("agentio-{}",chrono::Utc::now().timestamp_millis()),"conferenceSolutionKey":{"type":"hangoutsMeet"}}});
     }
-    Ok(body)
+    if a.has("add-attendee") {
+        source.patch(body)
+    } else {
+        Ok(edit::Body::Event(body))
+    }
 }
 pub fn run(ctx: &Context) -> Result<()> {
     execute(
@@ -614,20 +623,17 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 .get("status")
                 .filter(|s| matches!(*s, "accepted" | "declined" | "tentative"))
                 .ok_or_else(|| invalid("Invalid response status"))?;
-            let mut current = client.edit_source(&path, &["attendees"])?;
-            let index = response::self_index(&current).map_err(|e| write_error("respond to", e))?;
-            let mut people = current["attendees"].take();
-            let person = &mut people[index];
+            let current = client.edit_source(&path, &["attendees"])?;
+            let index =
+                response::self_index(&current.data).map_err(|e| write_error("respond to", e))?;
+            let person = &current.data["attendees"][index];
             if js_truthy(&person["organizer"]) {
                 return Err(invalid(
                     "Cannot respond to your own event (you are the organizer)",
                 ));
             }
-            person["responseStatus"] = status.into();
-            if let Some(comment) = a.get("comment").filter(|v| !v.is_empty()) {
-                person["comment"] = comment.into();
-            }
-            let event = client.call("PATCH", &path, json!({"attendees":people}))?;
+            let body = current.respond(index, status, a.get("comment"))?;
+            let event = client.call("PATCH", &path, body)?;
             println!("Response updated: {status}\nEvent: {}", title(&event));
             optional_field(&event, "htmlLink", "Link");
         }

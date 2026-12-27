@@ -33,6 +33,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.endsWith("/calendarList")){
     const max=u.searchParams.get("maxResults");
+    if(max==="21")return Response.json({items:[{id:"owner",summary:"Work\udfff",description:"a".repeat(79)+"📅"}]});
     if(max==="20")return metadataResponse({items:[{id:"owner",summary:"Work",timeZone:"UTC",extra:"@extra@"}]});
     if(max==="18")return Response.json({items:[{id:"a",description:["a".repeat(90),"end"]},{id:"b",description:Array.from({length:81},(_,i)=>i)}]});
     if(max==="19")return Response.json({items:[{id:"a",description:{length:"81"}},{id:"b"}]});
@@ -40,6 +41,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(max==="14")return Response.json({items:[event,null]});
     if(max==="15")return Response.json({items:{}});
     if(max==="16")return Response.json(null);
+  }
+  if(path.endsWith("/unicode/events")||path.endsWith("/unicodeevent")){
+    const row={...event,summary:"Title\ud800",description:"a\udfff📫",location:"Room\ud800"};
+    return Response.json(path.endsWith("/events")?{items:[row]}:row);
   }
   if(path.endsWith("/metadata/events")||path.endsWith("/rich")||body?.summary==="Metadata"){
     const rich={...event,start:{...event.start,extra:"@extra@"},
@@ -52,6 +57,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(req.method==="GET" && path.endsWith("/widezone")){
     return new Response('{"timeZone":"America/Chicago","metadata":1e400}',{headers:{"Content-Type":"application/json"}});
   }
+  if(req.method==="GET" && path.endsWith("/unicodeguest"))return Response.json({...event,attendees:[
+    {email:"other@example.org",displayName:"Other\ud800",comment:"\\ud800",optional:true},
+    {email:"me@example.org",displayName:"Me\udfff",self:true,comment:"keep\udfff",responseStatus:"tentative",
+      settings:{nested:"name\ud800",value:"\0d800"}}
+  ]});
   if(req.method==="GET" && path.endsWith("/hugeguest")){
     const extra="[".repeat(540)+"0"+"]".repeat(540);
     const raw=JSON.stringify({...event,attendees:[{email:"old@example.org",self:true,extra:"oversized"}]});
@@ -214,6 +224,8 @@ async function check(args:string[],options={}){
 try {
   for(const args of [
     ["freebusy","metadata","--from",start,"--to",end],["freebusy","badmeta","--from",start,"--to",end],
+    ["calendars","--limit","21"],["events","unicode","--from",start,"--to",end],
+    ["get","primary","unicodeevent"],
     ["calendars","--limit","20"],["events","metadata","--from",start,"--to",end],
     ["search","planning","--calendar","metadata","--from",start,"--to",end],
     ["get","primary","rich"],["get","primary","hugeguest"],["get","primary","extended"],
@@ -235,20 +247,28 @@ try {
   }
   await check(["update","primary","hugeguest","--from",start,"--to",end]);
   assert.deepEqual((calls.at(-1) as any).body,{start:event.start,end:{dateTime:end,timeZone:"Europe/Brussels"}});
-  // An attendee array that cannot be represented losslessly must never
-  // be replaced with just the newly added guest.
-  for(const operation of [["update","--add-attendee","new@example.org"],["respond","--status","accepted"]]){
-    calls.length=0;
-    const [op,...flags]=operation;
-    const argv=["gcal",op,"primary","hugeguest",...flags];
-    const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
-      env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:url+"/calendar/v3"},
-      stdout:"pipe",stderr:"pipe",stdin:"ignore"
-    });
-    const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-    assert.equal(code,0,err);
-    assert.match(out,/API_ERROR: Failed to .* event: Could not decode the Google response/);
-    assert.deepEqual(calls.map((r:any)=>r.method),["GET"]);
+  // Calendar replaces the entire array. Compare all guest fields in
+  // both the merge and RSVP requests, even for opaque nested metadata.
+  for(const id of ["hugeguest","unicodeguest","rich"]){
+    for(const args of [
+      ["update","primary",id,"--add-attendee","new@example.org","--description","New notes"],
+      ["respond","primary",id,"--status","accepted"],
+      ["respond","primary",id,"--status","declined","--comment","Sorry, away 📅"]
+    ]){
+      await check(args);
+      assert.deepEqual(calls.map((r:any)=>r.method),["GET","PATCH"]);
+      const body=(calls[1] as any).body;
+      if(args[0]==="update")assert.equal(body.attendees.at(-1).email,"new@example.org");
+      if(id==="hugeguest"){
+        let value=body.attendees[0].extra;
+        for(let i=0;i<540;i++)value=value[0];
+        assert.equal(value,0);
+      }
+      if(id==="unicodeguest"){
+        assert.equal(body.attendees[0].displayName,"Other\ud800");
+        assert.equal(body.attendees[1].settings.value,"\0d800");
+      }
+    }
   }
   for(const args of [
     ["calendars","--limit","18"],["calendars","--limit","19"],

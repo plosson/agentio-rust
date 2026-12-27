@@ -146,7 +146,7 @@ pub(super) enum SdkFields<'a> {
     ErrorEnvelope,
     Object(&'a [&'a str]),
     Items(&'a [&'a str]),
-    Calendar(calendar::View<'a>),
+    Calendar(calendar::View),
     Gmail(gmail::View),
     Editor(services::fields::Fields),
     Drive(services::fields::Fields),
@@ -167,9 +167,6 @@ impl SdkFields<'_> {
     pub(super) fn decode_error(self) -> Error {
         let message = match self {
             Self::Items(_) => "Could not decode the Google response items",
-            Self::Calendar(calendar::View::Edit(_)) => {
-                "Could not decode the Google response needed for this edit"
-            }
             Self::Calendar(_) => "Could not decode the Calendar response",
             Self::Gmail(_) => "Could not decode the Gmail response",
             Self::Editor(_) => "Could not decode the Google editor response",
@@ -190,7 +187,15 @@ impl SdkFields<'_> {
         let mut data = json!({});
         for &key in keys {
             if let Some(raw) = object.get(key) {
-                data[key] = parse_bounded(raw.get().as_bytes()).map_err(|_| self.decode_error())?;
+                // Only display fields may replace isolated UTF-16 surrogates.
+                data[key] = if matches!(self, Self::Calendar(_) | Self::Items(_))
+                    && raw.get().starts_with('"')
+                {
+                    JsonDocument::for_display(raw.get())
+                } else {
+                    parse_bounded(raw.get().as_bytes())
+                }
+                .map_err(|_| self.decode_error())?;
             }
         }
         Ok(data)

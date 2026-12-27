@@ -1,20 +1,17 @@
 // Recover fields from otherwise valid responses with unrepresentable
-// metadata. Edit sources must still retain entire attendee objects so an
-// RSVP or guest addition cannot overwrite fields that the CLI never prints.
+// metadata. Edit sources use the separate lossless guest reader.
 use super::*;
 use crate::google::response::RawObject;
 
 #[derive(Clone, Copy)]
-pub(in crate::google) enum View<'a> {
-    Edit(&'a [&'a str]),
+pub(in crate::google) enum View {
     Event,
     Events,
     FreeBusy,
 }
 
-impl View<'_> {
-    fn time(self, raw: &serde_json::value::RawValue) -> Result<Value> {
-        let fields = SdkFields::Calendar(self);
+impl View {
+    pub(super) fn time(fields: SdkFields<'_>, raw: &serde_json::value::RawValue) -> Result<Value> {
         fields.object(raw, |time| {
             fields.select(time, &["date", "dateTime", "timeZone"])
         })
@@ -40,7 +37,7 @@ impl View<'_> {
         )?;
         for key in ["start", "end"] {
             if let Some(raw) = row.get(key) {
-                data[key] = self.time(raw)?;
+                data[key] = Self::time(fields, raw)?;
             }
         }
         if let Some(raw) = row.get("attendees") {
@@ -90,21 +87,6 @@ impl View<'_> {
     pub(in crate::google) fn recover(self, object: &RawObject<'_>) -> Result<Value> {
         let fields = SdkFields::Calendar(self);
         match self {
-            Self::Edit(keys) => {
-                let mut data = json!({});
-                for &key in keys {
-                    if let Some(raw) = object.get(key) {
-                        data[key] = match key {
-                            "start" | "end" => self.time(raw)?,
-                            // A PATCH replaces the attendees array. Never
-                            // discard unknown fields when reusing it.
-                            _ => parse_bounded(raw.get().as_bytes())
-                                .map_err(|_| fields.decode_error())?,
-                        };
-                    }
-                }
-                Ok(data)
-            }
             Self::Event => self.event(object),
             Self::Events => {
                 let mut data = fields.select(object, &["nextPageToken"])?;
