@@ -1,4 +1,56 @@
 use super::*;
+use crate::services::fields::Shape::{Display, Rows};
+
+// Tasks prints these values as text. Decode isolated UTF-16 units for
+// display and leave links and unrelated metadata out of the result.
+fn response_fields(op: &str) -> SdkFields<'static> {
+    match op {
+        "lists list" => SdkFields::Tasks(&[
+            (
+                "items",
+                Rows(&[("id", Display), ("title", Display), ("updated", Display)]),
+            ),
+            ("nextPageToken", Display),
+        ]),
+        "list" => SdkFields::Tasks(&[
+            (
+                "items",
+                Rows(&[
+                    ("id", Display),
+                    ("title", Display),
+                    ("status", Display),
+                    ("due", Display),
+                    ("notes", Display),
+                ]),
+            ),
+            ("nextPageToken", Display),
+        ]),
+        "lists create" => SdkFields::Tasks(&[("id", Display), ("title", Display)]),
+        "move" => SdkFields::Tasks(&[("id", Display), ("title", Display), ("parent", Display)]),
+        "done" | "undo" => {
+            SdkFields::Tasks(&[("id", Display), ("title", Display), ("status", Display)])
+        }
+        "add" => SdkFields::Tasks(&[
+            ("id", Display),
+            ("title", Display),
+            ("status", Display),
+            ("due", Display),
+            ("webViewLink", Display),
+        ]),
+        "get" | "update" => SdkFields::Tasks(&[
+            ("id", Display),
+            ("title", Display),
+            ("status", Display),
+            ("due", Display),
+            ("completed", Display),
+            ("updated", Display),
+            ("parent", Display),
+            ("webViewLink", Display),
+            ("notes", Display),
+        ]),
+        _ => SdkFields::All,
+    }
+}
 
 pub fn prepare(a: &mut Args) -> Result<()> {
     if matches!(a.path.get(1).map(String::as_str), Some("add" | "update")) {
@@ -191,30 +243,8 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             params.push((key, v.to_string()));
         }
     }
-    // Only recover fields used by this command. For instance, a completed
-    // task's notes must not hide a successful status change.
-    let fields = match op {
-        "lists list" => SdkFields::Items(&["id", "title", "updated"]),
-        "list" => SdkFields::Items(&["id", "title", "status", "due", "notes"]),
-        "lists create" => SdkFields::Object(&["id", "title"]),
-        "move" => SdkFields::Object(&["id", "title", "parent"]),
-        "done" | "undo" => SdkFields::Object(&["id", "title", "status"]),
-        "add" => SdkFields::Object(&["id", "title", "status", "due", "webViewLink"]),
-        "get" | "update" => SdkFields::Object(&[
-            "id",
-            "title",
-            "status",
-            "due",
-            "completed",
-            "updated",
-            "parent",
-            "webViewLink",
-            "notes",
-        ]),
-        _ => SdkFields::All,
-    };
     let data = client
-        .request_decoded(method, &query(&path, &params), body, fields)
+        .request_decoded(method, &query(&path, &params), body, response_fields(op))
         .map_err(|(_, _, e)| api_error(op, a, e))?;
     validate_response(op, &data).map_err(|e| api_error(op, a, e))?;
     let id = js_field(&data, "id");
@@ -315,7 +345,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             }
             optional_field(&data, "webViewLink", "Link");
             if op != "add" && js_truthy(&data["notes"]) {
-                println!("---\n{}", js_field(&data, "notes"));
+                println!("---\n{}", response::console(&data["notes"]));
             }
         }
     }

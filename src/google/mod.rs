@@ -511,9 +511,8 @@ fn sdk_payload_with_fields(
                 },
             );
         }
-        // Chat can return thousands of cards even for plain text and
-        // attachment listings. Project those pages before building a tree.
-        if let SdkFields::Chat(selected) = fields
+        // Skip unused card widgets and task links before building a tree.
+        if let SdkFields::Chat(selected) | SdkFields::Tasks(selected) = fields
             && let Ok(value) = read_fields(&text, selected)
         {
             return Ok(SdkPayload::Data(value));

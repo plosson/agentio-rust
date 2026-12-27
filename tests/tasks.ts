@@ -19,6 +19,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     accept:req.headers.get("accept"),contentType:req.headers.get("content-type"),auth:req.headers.get("authorization")});
   const forward=path.match(/\/via(301|302|303|307|308)(?:\/|$)/);
   if(forward)return new Response(null,{status:Number(forward[1]),headers:{location:"/tasks/v1/lists/work/tasks/abc"}});
+  if(path.includes("/unicode/tasks")){
+    const row={...task,title:"Keep 📝 "+String.fromCharCode(0xd800)+" and "+String.fromCharCode(0xdc00),
+      notes:"a".repeat(58)+String.fromCharCode(0xdc00)+"📫after\\ud800\0",links:"@extra@"};
+    return metadataResponse(req.method==="GET"&&path.endsWith("/tasks")?{items:[row],nextPageToken:"continue"}:row);
+  }
+  if(path.includes("/grouped/tasks/"))return Response.json({...task,notes:[
+    {summary:"One",steps:[1,{detail:"note"}]}, {summary:"Two",steps:[["a"],{}]}
+  ]});
+  if(path.includes("/manynotes/tasks/"))return Response.json({...task,notes:Array.from({length:11},(_,i)=>i)});
+  if(path.includes("/structured/tasks/"))return Response.json({...task,notes:{summary:"Text",steps:["First","Next"],"note key":true}});
+  if(path.includes("/steps/tasks/"))return Response.json({...task,notes:["one","two",null,42]});
+  if(path.endsWith("/bulky/tasks"))return Response.json({items:Array.from({length:100},(_,i)=>({
+    id:"task"+i,title:"Row "+i,notes:"\n"+"📝".repeat(80),links:Array(200).fill({type:"email",link:"https://example.org",description:"Extra"})
+  }))});
   if(path.includes("/metadata/tasks")){
     const row={...task,...body,links:"@extra@"};
     if(req.method==="GET" && path.endsWith("/tasks"))return metadataResponse({items:[row,{id:"blank"}],nextPageToken:"more"});
@@ -26,6 +40,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/badmeta/tasks"))return metadataResponse({items:[task,{extra:"@extra@"}]});
   if(path.endsWith("/@me/lists")){
+    const unicode={id:"work",title:"Work\udfff",updated:date};
+    if(u.searchParams.get("maxResults")==="18")return Response.json({items:[unicode]});
+    if(body?.title==="Unicode")return Response.json(unicode);
     if(body?.title==="Metadata")return metadataResponse({id:"created",title:body.title,extra:"@extra@"});
     if(u.searchParams.get("maxResults")==="17")return metadataResponse({items:[{id:"work",title:"Work",updated:date,extra:"@extra@"}],nextPageToken:"more"});
   }
@@ -82,6 +99,11 @@ async function check(args:string[],options={}){
 }
 try{
   for(const args of [
+    ["list","unicode"],["lists","--limit","18"],["lists","create","Unicode"],
+    ["get","unicode","abc"],["update","unicode","abc","--notes","Changed"],["add","unicode","--title","New"],
+    ["move","unicode","abc","--parent","parent"],["done","unicode","abc"],["undo","unicode","abc"],
+    ["get","structured","abc"],["update","structured","abc","--title","Steps"],["get","steps","abc"],
+    ["get","grouped","abc"],["get","manynotes","abc"],["list","bulky","--limit","100"],
     ["list","metadata"],["list","badmeta"],["lists","--limit","17"],["lists","create","Metadata"],
     ["get","metadata","abc"],["add","metadata","--title","New"],["update","metadata","abc","--notes","","--due",""],
     ["move","metadata","abc","--previous","other"],["done","metadata","abc"],["undo","metadata","abc"],

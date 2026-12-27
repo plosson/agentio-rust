@@ -406,7 +406,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
 fn markdown_display(payload: SdkPayload) -> String {
     match payload {
         SdkPayload::Data(Value::String(text)) => text,
-        SdkPayload::Data(value) => inspect_json(&value, 0),
+        SdkPayload::Data(value) => response::console(&value),
         SdkPayload::Blob(bytes, ty) => {
             let size = match bytes {
                 0 => "0 KB".into(),
@@ -425,53 +425,6 @@ fn markdown_display(payload: SdkPayload) -> String {
             };
             format!("Blob ({size}) {{\n  type: {}\n}}", Value::String(ty))
         }
-    }
-}
-
-fn inspect_json(value: &Value, depth: usize) -> String {
-    let indent = "  ".repeat(depth);
-    match value {
-        Value::Object(map) if map.is_empty() => "{}".into(),
-        Value::Object(_) if depth > 2 => "[Object ...]".into(),
-        Value::Object(map) => {
-            let mut out = String::from("{\n");
-            for (key, item) in map {
-                let plain = !key.is_empty()
-                    && key.chars().enumerate().all(|(i, c)| {
-                        c.is_ascii_alphabetic()
-                            || matches!(c, '_' | '$')
-                            || (i > 0 && c.is_ascii_digit())
-                    });
-                let name = if plain {
-                    key.clone()
-                } else {
-                    Value::String(key.clone()).to_string()
-                };
-                out.push_str(&format!(
-                    "{indent}  {name}: {},\n",
-                    inspect_json(item, depth + 1)
-                ));
-            }
-            format!("{out}{indent}}}")
-        }
-        Value::Array(items) if items.is_empty() => "[]".into(),
-        Value::Array(_) if depth > 2 => "[Array ...]".into(),
-        Value::Array(items) => {
-            let parts = items
-                .iter()
-                .map(|v| inspect_json(v, depth + 1))
-                .collect::<Vec<_>>();
-            if parts.iter().any(|s| s.contains('\n')) {
-                format!(
-                    "[\n{indent}  {}\n{indent}]",
-                    parts.join(&format!(",\n{indent}  "))
-                )
-            } else {
-                format!("[ {} ]", parts.join(", "))
-            }
-        }
-        Value::String(_) => value.to_string(),
-        _ => js_label(value),
     }
 }
 

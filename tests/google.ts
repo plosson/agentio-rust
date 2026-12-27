@@ -113,7 +113,9 @@ export async function compareGoogle(
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(...values:any[])=>{
     const s=values.length?values[0]:"";
-    const rendered=argv[0]==="gdocs" && argv[1]==="get" && typeof s!=="string"
+    const inspect=(argv[0]==="gdocs" && argv[1]==="get") ||
+      (argv[0]==="gtasks" && ["get","update"].includes(argv[1]));
+    const rendered=inspect && typeof s!=="string"
       ? Bun.inspect(s,{depth:2}) : s;
     expected+=rendered+"\n";
   };
