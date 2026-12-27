@@ -923,10 +923,14 @@ fn edit_line<W: Write + IsTerminal>(
                 line.cursor = line.value.len();
                 line.pasted = false;
             }
-            b'\t' if !escaped && line.value.is_empty() && default.is_some() => {
-                line.clear();
-                line.value.push_str(default.take().unwrap());
-                line.cursor = line.value.len();
+            b'\t' if !escaped && line.value.is_empty() && has_default => {
+                // Tab still requests completion after the suggestion was
+                // dismissed. Never insert a literal tab in an empty path.
+                if let Some(suggestion) = default.take() {
+                    line.clear();
+                    line.value.push_str(suggestion);
+                    line.cursor = line.value.len();
+                }
             }
             b => {
                 if line.key(b, &mut input)?.is_none() {

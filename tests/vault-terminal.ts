@@ -81,6 +81,15 @@ async function run(binary:string){
     [create,phrase+"\r"],[confirm,phrase+"\r"]]);
   assert.equal(pointer(),home+"/explicit.enc");
   await tty("reset --force",[]);
+  // Dismissing or clearing the suggestion leaves nothing for Tab to insert.
+  // Edit around the cursor so an accidental tab becomes part of the filename.
+  for(const clear of ["\x7f","\t\x15"]){
+    await tty("init --no-migrate",[[location,clear+"\t\x01"+home+"/edited\x05.enc\r"],
+      [create,phrase+"\r"],[confirm,phrase+"\r"]]);
+    assert.equal(pointer(),home+"/edited.enc",binary);
+    assert.equal((await read(pointer(),phrase)).version,1);
+    await tty("reset --force",[]);
+  }
   const {transcript}=await tty("init --no-migrate",[
     [location,"relative\r"],["Path must be absolute","\x15"+home+"/custom.enc\r"],
     [create,"short-secret\r"],["Passphrase must be at least","\x15"+phrase+"\r"],
