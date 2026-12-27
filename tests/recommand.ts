@@ -1,7 +1,7 @@
 import {nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
+import {truncateSync,appendFileSync,existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/recommand-"),outPath=home+"/download/out.bin";
 const key="key_synthetic_recommand",secret="secret_synthetic_recommand";
@@ -16,6 +16,9 @@ async function reply(req:Request){
  const raw=await req.text();
  calls.push([req.method,u.pathname+u.search,req.headers.get("accept"),req.headers.get("content-type"),req.headers.get("idempotency-key"),raw]);
  const ok=(v={})=>Response.json({success:true,...v});
+ if(mode==="package")return new Response(Bun.file(home+"/package.zip"));
+ if(mode.startsWith("xml:"))return ok({document:{xml:JSON.parse(mode.slice(4))}});
+ if(mode.startsWith("inbox:"))return ok({documents:JSON.parse(mode.slice(6))});
  if(mode==="nested-reply")return ok({result:{extra:nestedMetadata,secret:"private-webhook"}});
  if(mode==="nested-error")return Response.json({extra:nestedMetadata,errors:{root:["Bad document"]}},{status:422});
  if(mode==="decimals")return new Response('{"success":true,"amount":42.0,"rate":0.0000001,"zero":-0.0}');
@@ -84,6 +87,13 @@ const broken=await interruptedProvider(async req=>{
 });
 const base=server.url.origin+"/base";
 const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+async function savedFile(){
+ if(!existsSync(outPath))return null;
+ if(mode!=="package")return readFileSync(outPath,"hex");
+ const hash=new Bun.CryptoHasher("sha256");
+ for await(const chunk of Bun.file(outPath).stream())hash.update(chunk);
+ return hash.digest("hex");
+}
 async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
  calls.length=0;
  rmSync(outPath,{force:true});
@@ -96,7 +106,7 @@ async function run(client:string[],args:string[],input="",side=client===rust?"ru
  const [code,bytes,err]=await Promise.all([child.exited,new Response(child.stdout).arrayBuffer(),new Response(child.stderr).text()]);
  const out=Buffer.from(bytes);
  for(const s of [key,secret,auth,"private-webhook"])assert(!out.includes(s)&&!err.includes(s),"credential exposed");
- return {code,out:args.includes("--out")?out.toString("hex"):out.toString(),err,calls:calls.splice(0),saved:existsSync(outPath)?readFileSync(outPath,"hex"):null};
+ return {code,out:args.includes("--out")?out.toString("hex"):out.toString(),err,calls:calls.splice(0),saved:await savedFile()};
 }
 for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
 const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio recommand "));
@@ -120,6 +130,28 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key",key,"--api-secret",secret];
 await compare(setup);
+// Cross the old 256 MiB response limit without allocating the archive in the fixture.
+const archive=home+"/package.zip";
+writeFileSync(archive,"PK");
+truncateSync(archive,256*1024*1024);
+appendFileSync(archive,"end");
+await compare(["documents","download","d1","--out",outPath],"package");
+rmSync(archive);
+for(const value of [false,0,{}, {secret:"private-webhook"}, "pending",null]){
+ const payload=JSON.stringify(value);
+ await compare(["companies","list","--json"],"rows:"+payload);
+ await compare(["documents","inbox","--json"],"inbox:"+payload);
+ await compare(["documents","get","d1","--xml"],"xml:"+payload,typeof value==="string");
+}
+for(const value of ["pending",{length:201},"🧾".repeat(101)]){
+ const payload=JSON.stringify(value);
+ await compare(["companies","list"],"rows:"+payload,typeof value==="string");
+ await compare(["documents","inbox"],"inbox:"+payload,false);
+ await compare(["documents","inbox","--json"],"inbox:"+payload);
+}
+for(const value of [true,42,[],["xml"]]){
+ await compare(["documents","get","d1","--xml"],"xml:"+JSON.stringify(value),false);
+}
 // Check the raw request, idempotency header and masked replies through the real CLI.
 const deepBody=JSON.stringify({id:"R-42",name:"Acme",extra:nestedMetadata});
 await compare(["labels","create","--body",deepBody,"--json"]);
@@ -274,6 +306,8 @@ for(const status of [200,403]){
  for(const [op,path] of [["download","/download-package"],["render","/render/pdf"]]){
    const file=await compare(["documents",op,"d1","--out",outPath],"cut:"+status+":"+path,false,"interrupted");
    assert.equal(file.saved,Buffer.from("previous").toString("hex"));
+   const stream=await compare(["documents",op,"d1","--out","-"],"cut:"+status+":"+path+":chunked",false,"interrupted");
+   assert.equal(stream.out,"");
  }
 }
 for(const side of ["rust","bun"]){
@@ -386,6 +420,7 @@ await compare(["profile","update","--description","Billing"],"",true,"multi");
 await compare(["profile","rename","--to","other"],"",true,"multi");
 await compare(["profile","remove"],"",true,"other");
 await compare(["profile","list"],"",true,"");
+rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
 broken.stop();server.stop(true);

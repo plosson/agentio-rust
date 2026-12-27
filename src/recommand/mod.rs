@@ -49,6 +49,37 @@ fn required_field<'a>(response: &'a Value, field: &str, expression: &str) -> Res
     }
 }
 
+// Recommand defaults only missing and null collections to []. Preserve all
+// other values for JSON output, including provider-specific error details.
+fn list_value(mut response: Value, field: &str) -> Value {
+    match response.get_mut(field) {
+        Some(value) if !value.is_null() => value.take(),
+        _ => json!([]),
+    }
+}
+
+fn list_length(value: &Value) -> Value {
+    match value {
+        Value::Array(rows) => rows.len().into(),
+        Value::String(s) => s.encode_utf16().count().into(),
+        _ => value["length"].clone(),
+    }
+}
+
+fn print_rows(value: &Value, empty: &str, row: impl Fn(&Value) -> Result<()>) -> Result<()> {
+    if !js_truthy(&list_length(value)) {
+        println!("{empty}");
+        return Ok(());
+    }
+    match value {
+        Value::Array(rows) => rows.iter().try_for_each(row),
+        Value::String(s) => s
+            .chars()
+            .try_for_each(|c| row(&Value::String(c.to_string()))),
+        _ => Err(js_not_iterable(value)),
+    }
+}
+
 fn cell(value: &Value) -> String {
     if value.is_null() {
         "-".to_owned()
@@ -74,7 +105,7 @@ impl Api<'_> {
         data: Value,
         key: Option<&str>,
         accept: &str,
-    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    ) -> Result<ureq::Body> {
         let base = text(self.0, "url").trim_end_matches('/');
         let origin = url::Url::parse(base)
             .map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?
@@ -127,11 +158,11 @@ impl Api<'_> {
             )
         })?;
         let code = res.status().as_u16();
-        let raw = services::response_bytes(res.body_mut(), 256 * 1024 * 1024, "Recommand");
         if !res.status().is_success() {
             // HTTP errors retain their status and Retry-After even when the
             // optional error details could not be read in full.
-            let raw = raw.unwrap_or_default();
+            let raw = services::response_bytes(res.body_mut(), 256 * 1024 * 1024, "Recommand")
+                .unwrap_or_default();
             let after = res
                 .headers()
                 .get("retry-after")
@@ -154,13 +185,14 @@ impl Api<'_> {
             );
             return Err(err);
         }
-        raw
+        Ok(res.into_body())
     }
     fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
         self.json(method, &format!("v1/{path}"), data, None)
     }
     fn json(&self, method: &str, path: &str, data: Value, key: Option<&str>) -> Result<Value> {
-        let bytes = self.send(method, path, data, key, "application/json")?;
+        let mut body = self.send(method, path, data, key, "application/json")?;
+        let bytes = services::response_bytes(&mut body, 256 * 1024 * 1024, "Recommand")?;
         let decoded = services::fetch_text(&bytes);
         if decoded.is_empty() {
             return Ok(json!({}));
@@ -547,14 +579,11 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
     }
     let v = api.call(method, &path, body)?;
     if company && !nested && op == "list" {
-        let rows = items(&v, "companies");
+        let rows = list_value(v, "companies");
         if a.has("json") {
-            print(a, json!(rows))
+            print(a, rows)
         } else {
-            if rows.is_empty() {
-                println!("No companies.")
-            }
-            for r in rows {
+            print_rows(&rows, "No companies.", |r| {
                 if r.is_null() {
                     return Err(Error(
                         "UNKNOWN_ERROR",
@@ -576,8 +605,9 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
                     } else {
                         "sends only"
                     }
-                )
-            }
+                );
+                Ok(())
+            })?;
         }
     } else if company && !nested && op == "get" {
         if let Some(company) = v.get("company") {

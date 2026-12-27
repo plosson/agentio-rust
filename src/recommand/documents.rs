@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Write;
 pub(super) fn number(v: &Value) -> Option<&str> {
     ["invoiceNumber", "creditNoteNumber", "id"]
         .iter()
@@ -175,7 +174,7 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
     }
     let result = if inbox {
         let v = api.get(&query("inbox", &params))?;
-        json!({"documents":items(&v,"documents")})
+        json!({"documents":list_value(v,"documents")})
     } else {
         for (flag, k) in [
             ("direction", "direction"),
@@ -213,24 +212,21 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
             api.get(&query("documents", &params))?
         }
     };
-    let rows = items(&result, "documents");
-    if inbox && rows.len() > 200 {
-        eprintln!(
-            "{} unread documents: mark the processed ones read, or page with documents list --unread",
-            rows.len()
-        )
+    if inbox {
+        let length = list_length(&result["documents"]);
+        if provider_number(&length) > 200.0 {
+            eprintln!(
+                "{} unread documents: mark the processed ones read, or page with documents list --unread",
+                js_label(&length)
+            )
+        }
     }
     if a.has("json") {
         print(a, result);
         return Ok(());
     }
-    if !inbox {
-        required_field(&result, "documents", "documents.length")?;
-    }
-    if rows.is_empty() {
-        println!("No documents.")
-    }
-    for r in rows {
+    let rows = required_field(&result, "documents", "documents.length")?;
+    print_rows(rows, "No documents.", |r| {
         if r.is_null() {
             return Err(Error(
                 "UNKNOWN_ERROR",
@@ -262,7 +258,8 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
                 "unread"
             }
         );
-    }
+        Ok(())
+    })?;
     if !inbox && !a.has("all") {
         let p = required_field(&result, "pagination", "answer.pagination.page")?;
         eprintln!(
@@ -289,8 +286,17 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             let answer = api.get(&path()?)?;
             if a.has("xml") {
                 let d = required_field(&answer, "document", "document.xml")?;
-                let xml = d["xml"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                    Error("NOT_FOUND", format!("Document {id} has no stored XML"))
+                if !js_truthy(&d["xml"]) {
+                    return Err(Error(
+                        "NOT_FOUND",
+                        format!("Document {id} has no stored XML"),
+                    ));
+                }
+                let xml = d["xml"].as_str().ok_or_else(|| {
+                    Error("UNKNOWN_ERROR", concat!(
+                        "document.xml.endsWith is not a function. ",
+                        "(In 'document.xml.endsWith(`\n`)', 'document.xml.endsWith' is undefined)"
+                    ).into())
                 })?;
                 print!("{xml}");
                 if !xml.ends_with('\n') {
@@ -356,13 +362,16 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
                     _ => return Err(invalid("Invalid --as")),
                 }
             };
-            let bytes = api.send(
+            let body = api.send(
                 "GET",
                 &format!("v1/{}/{suffix}", path()?),
                 Value::Null,
                 None,
                 mime,
             )?;
+            // Finish the transfer before opening the destination or writing
+            // stdout. Large archives spill to disk outside the JSON limit.
+            let mut staged = crate::attachment::stage_download(body.into_reader())?;
             let default = format!(
                 "{}.{ext}",
                 Path::new(id)
@@ -372,16 +381,16 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             );
             let out = a.get("out").unwrap_or(&default);
             if out == "-" {
-                std::io::stdout().write_all(&bytes)?
+                std::io::copy(&mut staged, &mut std::io::stdout().lock())?;
             } else {
                 let path = Path::new(out);
-                if a.get("out").is_some() {
+                let size = if a.get("out").is_some() {
                     crate::attachment::ensure_parent(path)?;
-                    crate::attachment::write_staged(path, bytes.as_slice())?;
+                    crate::attachment::write_staged(path, staged)?
                 } else {
-                    crate::attachment::save(path, bytes.as_slice())?;
-                }
-                eprintln!("Wrote {out} ({} bytes)", bytes.len())
+                    crate::attachment::save(path, staged)?
+                };
+                eprintln!("Wrote {out} ({size} bytes)")
             }
             return Ok(());
         }
