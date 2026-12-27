@@ -1,3 +1,4 @@
+import {falcoProfiles} from "./falco-profiles";
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {openSync,closeSync,readSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync,statSync,chmodSync,linkSync} from "node:fs";
@@ -9,7 +10,7 @@ assert.equal(init.exitCode,0,init.stderr.toString());
 const {updateVault}=await import("../../src/vault/vault");
 await updateVault(v=>{
   v.config.profiles.falco=[{name:"demo"},{name:"reader",readOnly:true}];
-  const creds={accessToken:token,organizationId:"org"};
+  const creds={accessToken:token,organizationId:"org",expiryDate:4102444800000};
   v.credentials.falco={demo:creds,reader:creds};
 });
 const doc={id:"p1",invoiceReference:"INV / 12",supplierName:"Été & Co",supplierVatNumber:"BE123",documentDate:"2026-03-01",amount:"12.30",currency:"EUR",importState:"NotImported",fiduciaryDocumentId:"fid",paymentReference:"ref",documentNumber:"num",paymentStatus:"NotPaid"};
@@ -158,11 +159,11 @@ const server=await falcoProvider(()=>mode,async req=>{
 },()=>!mode.endsWith(":after")||!!payment||imported);
 const root=home+"/work",out=root+"/sync";
 let failures=0,count=0;
-async function run(args:string[],rust:boolean,scenario:string){
+async function run(args:string[],rust:boolean,scenario:string,remote:Record<string,string>={}){
  calls=[];payment="";imported=false;mode=scenario;
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const child=Bun.spawn(cmd,{env:{...process.env,...remote,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).arrayBuffer().then(bytes=>Buffer.from(bytes).toString()),new Response(child.stderr).text()]);
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&!stdout.includes(token)&&!err.includes(token));
@@ -231,6 +232,15 @@ async function sequence(steps:Step[],seed=""){
 }
 const check=(...args:Step)=>sequence([args]);
 const p="peppol",fmt=["--format","json"],list=[p,"list"],get=[p,"get","p1","--output"],sync=[p,"sync","--output",out],extract=[...sync,"--extract-pdf"],billing=["invoices","sync","--output",out],mark=[p,"mark-paid","p1"],imp=[p,"import","p1"];
+await falcoProfiles("documents",[
+ [...list,...fmt],[...get,root,"--extract-pdf"],extract,billing,[...imp,"--dry-run",...fmt]
+],[[...mark,...fmt],[...imp,...fmt]],async(args,rust,remote)=>{
+ rmSync(root,{recursive:true,force:true});
+ mkdirSync(root);
+ const result=await run(args,rust,"",remote);
+ if(result.status===0&&args.includes("--output"))assert(Object.keys(result.files).some(path=>path.endsWith(".pdf")));
+ return result;
+});
 for(const kind of pdfCases)await check([...get,root,"--extract-pdf"],kind);
 for(const kind of ["unbound","trailing-bits","large-embedded"])await sequence([[sync,kind],[extract,kind]]);
 for(const seed of ["owner-decimal","owner-depth","owner-overflow","owner-bom"]){

@@ -1,3 +1,4 @@
+import {falcoProfiles} from "./falco-profiles";
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
@@ -9,7 +10,7 @@ assert.equal(init.exitCode,0,init.stderr.toString());
 const {updateVault}=await import("../../src/vault/vault");
 await updateVault(v=>{
   v.config.profiles.falco=[{name:"demo"},{name:"reader",readOnly:true}];
-  const creds={accessToken:token,organizationId:"org"};
+  const creds={accessToken:token,organizationId:"org",expiryDate:4102444800000};
   v.credentials.falco={demo:creds,reader:creds};
 });
 const customer={Id:"11111111-2222-3333-4444-555555555555",Name:"Acme",LanguageCode:"nl",EmailAddress:"a@example.test",FiduciaryId:"fid",VatNumber:"BE1234567890",Address1:"Main 1",DueDateFormat:"1M",ExternalReferences:["r"],IsPeppolRecipient:true,Ignored:true};
@@ -78,12 +79,12 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(p==="billing-documents/send"){sent=true;if(mode==="delivery-flags")return json({HasError:1,HasEmailError:"yes",HasPeppolError:[]});return json({HasEmailError:mode==="delivery"})}
  return new Response("unexpected "+p,{status:500});
 },()=>!mode.endsWith(":after")||sent);
-async function run(args:string[],rust:boolean,input:string){
+async function run(args:string[],rust:boolean,input:string,remote:Record<string,string>={}){
  calls=[];sent=false;
  started=Promise.withResolvers<void>();release=Promise.withResolvers<void>();waited=false;
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const child=Bun.spawn(cmd,{env:{...process.env,...remote,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  release.resolve();
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
@@ -140,6 +141,13 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  count++;
 }
 const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-31"],line=["--line","Service|day|1.50|12.55|21"],create=[...draft,"--customer","Acme",...line],send=[i,"send","doc"],del=[i,"delete","doc"];
+await falcoProfiles("billing",[
+ [c,"list",j],[c,"search","--name","Ac",j],[c,"get","a/b",j],[c,"check-vat","BE 123",j],
+ [i,"get","doc",j],[...create,"--dry-run",j],[...send,"--peppol","--dry-run",j]
+],[
+ [c,"create","--name","Acme",j],[c,"update","id","--email","b@x",j],
+ [...create,j],[...create,"--credit-note",j],[...del,j],[...send,"--email","--peppol",j]
+],(args,rust,remote)=>run(args,rust,"",remote));
 // A copied document must use the same VAT basis for the source unit
 // price, computed totals and serialized flag.
 const billing=(document={},org={},customer?:object)=>"billing:"+JSON.stringify({document,org,customer});
