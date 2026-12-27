@@ -41,6 +41,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="denied-after-move"&&path===route)return new Response(null,{status:301,headers:{location:"/moved/user"}});
   if(scenario==="denied-after-move"||scenario==="denied")return Response.json({message:"Forbidden"},{status:403});
   if(scenario==="echo-access")return new Response(access);
+  if(scenario==="extra-user-data")return metadataResponse({login:"tester",email:"owner@example.org",metadata:"@extra@"});
+  if(scenario==="extra-denial-data")return metadataResponse({message:"Forbidden",metadata:"@extra@"},403);
   if(scenario==="no-login")return Response.json({});
   if(scenario==="blank-login")return Response.json({login:""});
   if(scenario==="null-login")return Response.json({login:null});
@@ -153,13 +155,13 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","extra-token-data","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved","denied-after-move","extra-denial-data","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     const expected=await run(false,renew);
     if(scenario.startsWith("cut:")){
       assert.match(expected.err,/ECONNRESET/);
       assert.equal(expected.calls.length,scenario.includes(":user")?2:1);
     }
-    assert.equal(expected.status===0,["extra-token-data","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved"].includes(scenario));
+    assert.equal(expected.status===0,["extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
   }

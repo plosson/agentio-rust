@@ -116,15 +116,11 @@ pub(crate) fn change(
         let path = format!("{url}/{name}");
         if let Some((key, config)) = &values {
             eprintln!("Setting {name}...");
-            let public = client.request("GET", &format!("{url}/public-key"), Value::Null)?;
-            client.request(
-                "PUT",
-                &path,
-                sealed(&public, [key.as_str(), config.as_str()][i])?,
-            )?;
+            let public = client.public_key(&format!("{url}/public-key"))?;
+            client.put(&path, sealed(&public, [key.as_str(), config.as_str()][i])?)?;
         } else {
             eprintln!("Deleting {name}...");
-            client.request("DELETE", &path, Value::Null)?;
+            client.delete(&path)?;
         }
     }
     if install {

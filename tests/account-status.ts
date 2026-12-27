@@ -9,6 +9,7 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
 const services=["github","slack","dropbox","spotify","revolut","jira","confluence","falco","jev","picsi","higgsfield"];
 const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
 const additional:Record<string,string[]>={
+  github:["userMetadata","rejectedMetadata"],
   dropbox:["accountMetadata","denialMetadata"],
   spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
   jira:["fallback","siteOnly"],
@@ -71,6 +72,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(name==="null")return Response.json(null);
   if(name==="bad")return new Response("not JSON");
   if(name==="deniedNull")return Response.json(null,{status:401});
+  if(name==="userMetadata")return metadataResponse({login:"demo",extra:"@extra@"});
+  if(name==="rejectedMetadata")return metadataResponse({message:"Rejected",extra:"@extra@"},401);
   if(name==="accountMetadata")return metadataResponse({email:"demo@example.org",account_type:{".tag":"basic",extra:"@extra@"}});
   if(name==="denialMetadata")return metadataResponse({error_summary:"expired_access_token",extra:"@extra@"},401);
   if(["denied","forbidden","limited"].includes(name)){

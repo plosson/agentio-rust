@@ -25,6 +25,13 @@ mock.module("../../src/utils/errors",()=>({...errors,handleError:e=>{throw e}}))
 const {registerGitHubCommands,signInToGitHub}=await import("../../src/plugins/github/commands");
 const {registerGitHubVaultSecretCommands}=await import("../../src/commands/github-vault-secrets");
 
+// Only the surrounding result fields matter to these commands. Exercise
+// independent decoder depth, number range and transport size limits.
+const extras:Record<string,string>={
+  deep:"[".repeat(620)+"1"+"]".repeat(620),
+  range:"1e400",
+  large:JSON.stringify("z".repeat(4*1024*1024+64)),
+};
 const calls:any[]=[];
 let scenario="",failAt=0,status=0;
 const keys=sodium.crypto_box_keypair();
@@ -56,6 +63,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
   }
   calls.push([route,req.method,headers,data]);
+  const [kind,size]=scenario.split(":");
+  if(kind==="broken"&&calls.length===failAt){
+    const value={access_token:credentials.accessToken,login:"demo",key_id:"fixture",key:sodium.to_base64(keys.publicKey,format)};
+    const prefix=JSON.stringify(value).slice(0,-1)+',"metadata":'+extras[size];
+    return new Response(prefix+(size==="large"?"} trailing":""),{status:200});
+  }
+  if(size&&extras[size]){
+    const reply=(fields:object,code=200)=>new Response("\ufeff "+JSON.stringify(fields).slice(0,-1)+',"metadata":'+extras[size]+'}',{status:code});
+    if(kind==="grant"&&req.method==="POST")return reply({access_token:credentials.accessToken});
+    if(kind==="user"&&path==="/user")return reply({login:"demo",email:null});
+    if(kind==="lookup"&&path.endsWith("/public-key"))return reply({key_id:"fixture",key:sodium.to_base64(keys.publicKey,format)});
+    if(kind==="write"&&["PUT","DELETE"].includes(req.method))return reply({ok:true},req.method==="PUT"?201:200);
+    if(kind==="error"&&calls.length===failAt)return reply({message:"Fixture denied"},status);
+  }
   if(scenario==="loop")return new Response(null,{status:307,headers:{location:"/again"}});
   if(scenario==="foreign" && calls.length===failAt){
     return new Response(null,{status,headers:{location:foreign.url.origin+"/untrusted"}});
@@ -131,9 +152,29 @@ async function check(op:string,mode="",at=0,http=0,repo="owner/repo"){
   if(op==="signin"&&expected)assert.deepEqual(JSON.parse(actual!),JSON.parse(expected));
   else assert.equal(actual,expected);
   if(at)assert.equal(reference.length,at);
-  if(!mode&&!at&&repo==="owner/repo")assert.equal(reference.length,op==="install"?4:2);
+  if((!mode||mode.includes(":"))&&!at&&repo==="owner/repo")assert.equal(reference.length,op==="install"?4:2);
   count++;
 }
+for(const size of Object.keys(extras)){
+  for(const kind of ["grant","user"])await check("signin",kind+":"+size);
+  for(const kind of ["write","lookup"])await check("install",kind+":"+size);
+  await check("uninstall","write:"+size);
+  await check("install","error:"+size,2,403);
+}
+// Even after all requested fields, an unfinished object or trailing data
+// must prevent the next call. In particular, never repeat a completed PUT.
+for(const size of ["deep","large"]){
+  scenario="broken:"+size;
+  for(const [op,at] of [["signin",1],["signin",2],["install",1],["install",2],["uninstall",1]] as const){
+    failAt=at;
+    const {actualTrace,err,actual}=await rust(op,"owner/repo");
+    assert.equal(actualTrace.length,at);
+    assert.equal(actual,"");
+    assert.match(err,op==="signin"&&at===1?/UNKNOWN_ERROR:/ : /NETWORK_ERROR:/);
+    assert.doesNotMatch(err,/fixture-bearer|demo-secret|fixture-code/);
+  }
+}
+console.log("10 malformed GitHub responses rejected without further calls");
 for(const mode of ["","email","description","error","missing"])await check("signin",mode);
 for(const op of ["install","uninstall"]){
   for(const mode of ["","reader","hub"])await check(op,mode);

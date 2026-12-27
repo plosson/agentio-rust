@@ -2,6 +2,10 @@ use super::*;
 use crate::google::text;
 use std::time::Duration;
 
+use crate::services::fields::{
+    Fields,
+    Shape::{self, Keep},
+};
 use crate::services::{
     FETCH_REDIRECT_LIMIT, fetch_reason, fetch_text, follow_redirects, http_agent,
 };
@@ -71,10 +75,18 @@ fn send(
 fn response(
     mut res: ureq::http::Response<ureq::Body>,
     private: &[&str],
+    fields: &[&str],
     decode: impl FnOnce(&str) -> serde_json::Result<Value>,
 ) -> std::result::Result<Value, String> {
-    let raw = crate::services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "GitHub")
-        .map_err(|error| error.1)?;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    // The shared reader can project a larger object down to the requested
+    // fields. Writes only require syntactically complete JSON, of any shape.
+    let raw = if fields.is_empty() {
+        crate::services::response_bytes(res.body_mut(), 4 * LIMIT, "GitHub")
+    } else {
+        crate::services::response::read(res.body_mut(), LIMIT, "GitHub", fields)
+    }
+    .map_err(|error| error.1)?;
     // Bun fetch parses a zero-byte body as null. A status that forbids a
     // body has no JSON reader and instead reports an empty-input error.
     if raw.is_empty() && !matches!(res.status().as_u16(), 204 | 205 | 304) {
@@ -110,8 +122,9 @@ pub(super) fn exchange(
     .map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
     // The setup context uses fetch directly for the OAuth exchange. Only
     // GitHub API calls wrap transport and parsing errors as NETWORK_ERROR.
-    let v = response(res, &[secret, code], |raw| {
-        crate::oauth::parse_grant(raw, &["access_token", "error", "error_description"])
+    let fields = &["access_token", "error", "error_description"];
+    let v = response(res, &[secret, code], fields, |raw| {
+        crate::oauth::parse_grant(raw, fields)
     })
     .map_err(|msg| Error("UNKNOWN_ERROR", msg))?;
     if v.is_null() {
@@ -155,9 +168,23 @@ impl<'a> Client<'a> {
         }
     }
     pub fn user(&self, base: &str) -> Result<Value> {
-        self.request("GET", &format!("{base}/user"), Value::Null)
+        self.request(
+            "GET",
+            &format!("{base}/user"),
+            Value::Null,
+            &[("login", Keep), ("email", Keep)],
+        )
     }
-    pub fn request(&self, method: &str, url: &str, body: Value) -> Result<Value> {
+    pub fn public_key(&self, url: &str) -> Result<Value> {
+        self.request("GET", url, Value::Null, &[("key_id", Keep), ("key", Keep)])
+    }
+    pub fn put(&self, url: &str, body: Value) -> Result<()> {
+        self.request("PUT", url, body, &[]).map(drop)
+    }
+    pub fn delete(&self, url: &str) -> Result<()> {
+        self.request("DELETE", url, Value::Null, &[]).map(drop)
+    }
+    fn request(&self, method: &str, url: &str, body: Value, fields: Fields) -> Result<Value> {
         let network = |reason: String| {
             Error(
                 "NETWORK_ERROR",
@@ -170,8 +197,18 @@ impl<'a> Client<'a> {
         if status.as_u16() == 204 {
             return Ok(json!({}));
         }
-        let data = response(res, &[self.token], |raw| {
-            crate::cli::parse_bounded(raw.as_bytes())
+        let fields: Fields = if status.is_success() {
+            fields
+        } else {
+            &[("message", Keep)]
+        };
+        let names: Vec<_> = fields.iter().map(|(key, _)| *key).collect();
+        let data = response(res, &[self.token], &names, |raw| {
+            if fields.is_empty() {
+                Shape::Acknowledgement.read(raw)
+            } else {
+                Shape::Object(fields).read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+            }
         })
         .map_err(network)?;
         if status.is_success() {
