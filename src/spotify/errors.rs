@@ -225,7 +225,7 @@ fn retry_quota_and_player_errors() {
     });
     let client = Api {
         base: &base,
-        token: "fake-access-token",
+        token: "fake-access-token".into(),
     };
     assert_eq!(client.get("/me").unwrap()["id"], "demo");
     assert_eq!(client.get("/limited").unwrap_err().0, "RATE_LIMITED");

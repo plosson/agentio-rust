@@ -18,6 +18,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const body=await req.text();
   calls.push({method:req.method,path:u.pathname+u.search,auth:req.headers.get("authorization"),body});
+  if(mode==="imported"){
+    const bearer=req.headers.get("authorization");
+    if(bearer!=="Bearer 123456"&&bearer!=="Bearer legacy-token"){
+      return Response.json({error:{message:"Invalid access token"}},{status:401});
+    }
+    if(u.pathname==="/me")return Response.json({id:"owner",display_name:"Demo"});
+  }
   if(u.pathname==="/token"&&mode==="expired")return Response.json({error:"invalid_grant"},{status:400});
   if(u.pathname==="/token")return Response.json({access_token:"fixture-new",refresh_token:"fixture-rotated",expires_in:3600});
   if(u.pathname==="/me/player/devices"){
@@ -36,12 +43,17 @@ try{
   const credentials={demo:{...common,accessToken:"fixture-demo",readOnly:false},
     viewer:{...common,accessToken:"fixture-viewer",readOnly:true},
     stale:{...common,accessToken:"fixture-old",refreshToken:"fixture-refresh",expiryDate:1,readOnly:false}};
+  const imported=[
+    ["numeric",123456,true],["single",["legacy-token"],true],
+    ["missing",undefined,false],["null",null,false],["empty","",false],["disabled",false,false],
+  ] as const;
+  for(const [name,accessToken] of imported)Object.assign(credentials,{[name]:{...common,accessToken}});
   const profiles=Object.keys(credentials).map(name=>({name,readOnly:name==="viewer"}));
   const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:profiles}},credentials:{spotify:credentials}}),phrase);
   let count=0;
   async function check(command:string[],writes:number,scenario="",input=""){
     mode=scenario;
-    const args=["spotify","player",...command];
+    const args=["spotify",...(command[0]==="account"?[]:["player"]),...command];
     async function run(native:boolean){
       writeFileSync(vault,seed);
       calls.length=attempt=0;
@@ -66,6 +78,16 @@ try{
     }
     const expected=await run(false);
     assert.deepEqual(await run(true),expected,args.join(" ")+" "+scenario);
+    if(mode==="imported"){
+      const [,value,accepted]=imported.find(([name])=>command.includes(name))!;
+      assert.equal(expected.status===0,accepted);
+      const target=command[0]==="account"?"/me":"/me/player/devices";
+      assert.deepEqual(expected.calls.map(c=>c.path),[target]);
+      assert.equal(expected.calls[0].auth,("Bearer "+String(value)).trim());
+      if(!accepted)assert.equal(JSON.parse(expected.out).code,"AUTH_FAILED");
+      count++;
+      return;
+    }
     const playback=expected.calls.filter(c=>c.path!=="/token");
     const sent=playback.filter(c=>c.method!=="GET");
     assert.equal(sent.length,writes);
@@ -90,6 +112,9 @@ try{
     if(mode==="retry")assert.deepEqual(playback.at(-1),playback.at(-2));
     assert.equal(expected.status===0,writes>0&&!["lost","premium"].includes(mode),args.join(" ")+expected.err);
     count++;
+  }
+  for(const [name] of imported){
+    for(const op of ["account","devices"])await check([op,"--profile",name,"--json"],0,"imported");
   }
   for(const name of ["demo","viewer","stale"]){
     const profile=["--profile",name],allowed=name==="viewer"?0:1;

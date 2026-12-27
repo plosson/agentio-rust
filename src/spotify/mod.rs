@@ -24,6 +24,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashSet;
 const BASE: &str = "https://api.spotify.com/v1";
 // Spotify uses URLSearchParams, including in the path shown in API errors.
@@ -72,13 +73,19 @@ fn fetch(
 }
 struct Api<'a> {
     base: &'a str,
-    token: &'a str,
+    token: Cow<'a, str>,
 }
 impl Api<'_> {
     fn new(c: &Value) -> Api<'_> {
         Api {
             base: BASE,
-            token: text(c, "accessToken"),
+            // The Bun client interpolates the stored field into the header.
+            // Keep normal grants borrowed and convert imported JSON only once.
+            token: match c.get("accessToken") {
+                Some(Value::String(token)) => Cow::Borrowed(token),
+                Some(value) => Cow::Owned(js_label(value)),
+                None => Cow::Borrowed("undefined"),
+            },
         }
     }
     // Keep the provider's UTF-16 identity until we know whether a field will
@@ -254,7 +261,7 @@ impl Api<'_> {
                 let mut err = errors::api(status, original, path, &raw);
                 // Providers may JSON-escape a token in the diagnostic.
                 if !self.token.is_empty() {
-                    err.1 = err.1.replace(self.token, "[token]");
+                    err.1 = err.1.replace(self.token.as_ref(), "[token]");
                 }
                 return Err(err);
             }
@@ -271,7 +278,7 @@ impl Api<'_> {
             return match decode(selection, &raw) {
                 Ok(value) => Ok(value),
                 Err(_) if !json_response => Ok(Value::String(raw.into_owned()).into()),
-                Err(err) => Err(errors::invalid_response(&raw, &err, self.token)),
+                Err(err) => Err(errors::invalid_response(&raw, &err, &self.token)),
             };
         }
     }
@@ -618,7 +625,7 @@ fn catalog_and_batches() {
     });
     let api = Api {
         base: &base,
-        token: "sample",
+        token: "sample".into(),
     };
     let mut argv = vec![
         "spotify",
@@ -669,7 +676,7 @@ mod comparison {
         let c = json!({"accessToken":"fixture-bearer","userId":"owner","readOnly":std::env::var_os("SPOTIFY_READ_ONLY").is_some(),"authorizedAt":"2026-01-01T00:00:00.000Z","scopes":[]});
         let api = Api {
             base: &base,
-            token: text(&c, "accessToken"),
+            ..Api::new(&c)
         };
         if let Ok(date) = std::env::var("SPOTIFY_SIGNED_IN") {
             let mut profile = c.clone();

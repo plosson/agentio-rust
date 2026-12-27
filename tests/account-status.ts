@@ -12,7 +12,7 @@ const scenarios=["normal","missing","blank","nil","false","number","array","obje
 const additional:Record<string,string[]>={
   github:["userMetadata","rejectedMetadata"],
   dropbox:["accountMetadata","denialMetadata"],
-  spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
+  spotify:["expired","legacy","importedToken","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
@@ -36,7 +36,7 @@ for(const service of services){
       service==="jev"?{apiKey:token,model:name==="modelNumber"?123:name==="customModel"?"custom":undefined}:
       service==="picsi"?{token:name==="paddedSession"?"\ufeff"+token+"\ufeff":name==="invalidSession"?"\u0085"+token:token}:
       service==="higgsfield"?{key:name==="bom"?token:"fixture-id:"+token}:
-      service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
+      service==="spotify"?{...common,accessToken:name==="importedToken"?[token]:token,authorizedAt:name==="badDate"?"invalid":
         name==="legacy"?"Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)":
         name==="numericYear"?2020:
         new Date(Date.now()-({expired:190,warning:177}[name]??0)*86400000).toISOString()}:

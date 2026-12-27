@@ -937,7 +937,7 @@ fn library_matching() {
     let result = library_search(
         &Api {
             base: &base,
-            token: "fixture",
+            token: "fixture".into(),
         },
         &args,
     )
