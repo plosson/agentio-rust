@@ -66,6 +66,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(mode==="message-number")return new Response('{"error":{"message":[1e400,-1e999,"refresh"]}}',{status:400});
   if(mode==="message-split")return new Response('{"error":{"message":"First\\udfff last"}}',{status:400});
+  if(mode==="large-catalog"){
+    const details=path==="/playlists/mix"?playlist:{items:[track],total:1};
+    return Response.json({extra:"x".repeat(32*1024*1024),...details});
+  }
+  if(mode==="playlist-pages"){
+    if(path==="/playlists/mix")return Response.json(playlist);
+    if(req.method!=="GET")return Response.json({snapshot_id:"changed"});
+    const offset=Number(u.searchParams.get("offset"));
+    const items=offset?[{track}]:Array.from({length:100},(_,i)=>({track:i?{...track,uri:"spotify:track:s"+i}:track}));
+    const metadata="[".repeat(620)+"1"+"]".repeat(620);
+    return new Response('{"metadata":'+metadata+',"total":101,"items":'+JSON.stringify(items)+'}',{headers:{"content-type":"application/json"}});
+  }
   if(mode==="large-details"){
     const details=path==="/me"?{id:"owner",display_name:"Demo",uri:"spotify:user:owner",external_urls:{spotify:"https://open.spotify.com/user/owner"}}:{devices};
     return Response.json({extra:"x".repeat(32*1024*1024),...details});
@@ -168,6 +180,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="numeric")return Response.json({error:{message:45}},{status:400});
   if(mode==="list-error")return Response.json({error:["Denied",null,"Unavailable"]},{status:403});
   if(mode==="fallback")return Response.json({error:{message:0},error_description:"Denied"},{status:403});
+  if(mode.startsWith("json:") && path==="/playlists/pagefixture")return Response.json({...playlist,id:"pagefixture"});
   if(mode.startsWith("json:"))return new Response(mode.slice(5),{headers:{"content-type":"application/json"}});
   if(mode==="bad-query")return fail(400,"bad request");
   if(mode==="allowlist")return Response.json({error:{message:"User not registered"}},{status:403});
@@ -308,6 +321,11 @@ async function check(argv:string[],scenario="",input="",ro=false){
     const requests=calls.splice(0);
     assert.deepEqual(requests,reference);
     if(scenario.startsWith("payload:") || scenario==="late-invalid")assert(requests.every(r=>r.method==="GET"), "Unexpected write after malformed response");
+    if(scenario==="playlist-pages"){
+      assert.deepEqual(requests.map(r=>r.query.offset),[undefined,"0","100",undefined]);
+      assert.equal(requests[3].method,"DELETE");
+      assert.deepEqual(requests[3].body.tracks,[{uri:track.uri}]);
+    }
     if(scenario==="late-invalid")assert.deepEqual(requests.map(r=>r.query.offset),[undefined,"0","100"]);
     if(/^move-\d+$/.test(scenario)){
       assert.equal(requests.at(-1).path,"/moved");
@@ -360,7 +378,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
     assert.equal(actual,expected);
   }catch(e){
     failures++;
-    console.error("FAILED",args.join(" ").slice(0,84),scenario,e.message.slice(0,375));
+    console.error("FAILED",args.join(" ").slice(0,84),scenario.slice(0,100),e.message.slice(0,375));
   }
   count++;
 }
@@ -394,6 +412,33 @@ async function checkValidation(){
   }
 }
 try{
+  await check(["get",playlist.uri,"--json"],"large-catalog");
+  await check(["top","tracks","--json"],"large-catalog");
+  await check(["playlist","dedupe",playlist.uri],"playlist-pages");
+  // Opaque provider metadata may occur on the page, on an item, or
+  // on a nested artist, owner, album, device or playback context.
+  for(const extra of ["[".repeat(620)+"1"+"]".repeat(620),'"\\udfff"']){
+    const inspect=(args:string[],body:unknown)=>check([...args,"--json"],"json:"+
+      JSON.stringify(body).replace(/\{"(?!name")/g,'{"metadata":'+extra+',"'));
+    const kinds=Object.keys(catalog).filter(k=>k!=="chapter");
+    for(const k of kinds){
+      await inspect(["get",catalog[k].uri],catalog[k]);
+      const row=k==="playlist"?playlist:{added_at:"2026",[k]:catalog[k]};
+      const page={items:[k==="artist"?catalog.artist:row],total:1};
+      await inspect(["library","list","--type",k+"s"],k==="artist"?{artists:page}:page);
+    }
+    await inspect(["search","song","--type",kinds.join(",")],
+      Object.fromEntries(kinds.map(k=>[k+"s",{items:[catalog[k]]}])));
+    for(const [group,child,k] of [["album","tracks","track"],["artist","albums","album"],
+      ["show","episodes","episode"],["audiobook","chapters","chapter"]])
+      await inspect([group,child,catalog[group].uri],{items:[catalog[k]],total:12});
+    await inspect(["top","tracks"],{items:[track],total:1});
+    await inspect(["top","artists"],{items:[catalog.artist],total:1});
+    await inspect(["player","queue"],{currently_playing:episode,queue:[track,null,episode]});
+    await inspect(["player","status"],{device:devices[0],item:track,is_playing:true,context,progress_ms:30});
+    await inspect(["playlist","items","spotify:playlist:pagefixture"],{items:[{track,added_at:"2026",added_by:{id:"owner"}},{track:episode}],total:2});
+    await inspect(["history"],{items:[{track,context,played_at:"2026-01-01T00:00:00Z"}]});
+  }
   for(const suffix of ["deep","split"]){
     for(const flags of [[],["--json"]]){
       await check(["account",...flags],"extra:"+suffix);

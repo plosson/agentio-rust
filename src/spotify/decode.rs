@@ -1,13 +1,14 @@
 // Preserve the plugin's distinction between optional arrays (missing/null
 // means empty), invalid arrays, and missing required catalog objects.
 use super::*;
+mod reads;
 
-/// A receipt or a device list can carry unrelated fields beyond the normal
-/// decoder's depth or string limits. Validate the entire JSON before using
+/// Provider objects can carry unrelated fields beyond the normal decoder's
+/// depth or string limits. Validate the entire JSON before using
 /// any result, especially a snapshot needed by the next playlist batch.
 pub(super) fn selection(method: &str, path: &str) -> Option<services::fields::Shape> {
     use services::fields::Shape::*;
-    let path = path.split('?').next().unwrap_or(path);
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     Some(match (method, path) {
         ("GET", "/me") => Object(&[
             ("id", Keep),
@@ -15,17 +16,7 @@ pub(super) fn selection(method: &str, path: &str) -> Option<services::fields::Sh
             ("uri", Keep),
             ("external_urls", Object(&[("spotify", Keep)])),
         ]),
-        ("GET", "/me/player/devices") => Object(&[(
-            "devices",
-            Rows(&[
-                ("id", Keep),
-                ("name", Keep),
-                ("type", Keep),
-                ("is_active", Keep),
-                ("is_restricted", Keep),
-                ("volume_percent", Keep),
-            ]),
-        )]),
+        ("GET", _) => return reads::selection(path, query),
         ("POST", "/me/playlists") => Object(&[("name", Keep), ("uri", Keep)]),
         ("POST" | "PUT" | "DELETE", path)
             if path.starts_with("/playlists/") && path.ends_with("/items") =>
@@ -46,14 +37,14 @@ pub(super) fn response(
     shape: Option<services::fields::Shape>,
     raw: &str,
 ) -> serde_json::Result<Value> {
-    json_for_output(raw).or_else(|error| {
-        let Some(shape) = shape else {
-            return Err(error);
-        };
-        shape
-            .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
-            .map_err(|_| error)
-    })
+    // A playlist detail can embed a page of tracks when only tracks.total
+    // is needed. Skip unused trees before allocating their contents.
+    if let Some(shape) = shape
+        && let Ok(value) = shape.read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+    {
+        return Ok(value);
+    }
+    json_for_output(raw)
 }
 
 pub(super) fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
