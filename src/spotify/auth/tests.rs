@@ -120,7 +120,11 @@ fn cli() {
 #[test]
 #[ignore = "Docker with the pinned Bun reference"]
 fn compare_bun_spotify_auth() {
-    for suite in ["tests/spotify-auth.ts", "tests/spotify-playback.ts"] {
+    for suite in [
+        "tests/spotify-auth.ts",
+        "tests/spotify-playback.ts",
+        "tests/spotify-hub.ts",
+    ] {
         assert!(
             std::process::Command::new("bun")
                 .arg(suite)

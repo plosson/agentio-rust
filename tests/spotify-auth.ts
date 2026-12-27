@@ -62,6 +62,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(scenario==="null-error")return Response.json(null,{status:400});
     if(scenario==="no-grant")return Response.json({});
     if(scenario==="empty-refresh"||scenario==="null-refresh")return Response.json({access_token:access,expires_in:3600,refresh_token:scenario==="empty-refresh"?"":null});
+    if(scenario==="numeric-refresh")return Response.json({access_token:access,expires_in:3600,refresh_token:123});
     if(scenario.startsWith("scope-")&&scenario!=="scope-separator"){
       const scope={"scope-list":["read","write"],"scope-object":{},"scope-zero":0,"scope-false":false,"scope-null":null}[scenario];
       return Response.json({access_token:access,refresh_token:refresh,expires_in:3600,scope});
@@ -228,7 +229,7 @@ async function run(rust:boolean,args:string[],input:string){
     if(scenario==="local-edit")assert.equal(data.config.profiles.spotify[0].description,"changed");
     const c=saved.demo??saved.owner;
     assert.equal(c.accessToken,access);
-    assert.equal(c.refreshToken,["omit","null-refresh"].includes(scenario)?"old-refresh":scenario==="empty-refresh"?"":refresh);
+    assert.equal(c.refreshToken,["omit","null-refresh"].includes(scenario)?"old-refresh":scenario==="empty-refresh"?"":scenario==="numeric-refresh"?123:refresh);
     const lifetime=scenario==="short"?600500:3600000;
     if(scenario==="omitted")assert.equal(c.expiryDate,null);
     else assert(c.expiryDate>=start+lifetime&&c.expiryDate<=Date.now()+lifetime);
@@ -316,6 +317,7 @@ try{
     await compare(account,mode,rotates,"");
   }
   for(const args of [add,renew])await compare(args,"no-grant",false);
+  for(const args of [add,renew,account])await compare(args,"numeric-refresh",true,args===account?"":code+"\n");
   // Check Rust independently when a provider echoes the submitted form.
   scenario="echo";
   const failed=await run(true,renew,code+"\n");

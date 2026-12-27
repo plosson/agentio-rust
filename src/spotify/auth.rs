@@ -105,7 +105,7 @@ fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> 
             ),
         ));
     }
-    if existing.is_none() && text(&v, "refresh_token").is_empty() {
+    if existing.is_none() && !js_truthy(&v["refresh_token"]) {
         return Err(Error("AUTH_FAILED","Spotify did not return a refresh token\nSuggestion: Retry: agentio spotify profile add".into()));
     }
     if text(&v, "access_token").is_empty() {
@@ -130,8 +130,10 @@ fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> 
     }
     let mut c = existing.cloned().unwrap_or_else(|| json!({}));
     c["accessToken"] = v["access_token"].clone();
-    if let Some(token) = v["refresh_token"].as_str() {
-        c["refreshToken"] = token.into();
+    // Rotation only falls back to the old grant for a missing or null field.
+    // Preserve the returned JSON value until the next form is encoded.
+    if !v["refresh_token"].is_null() {
+        c["refreshToken"] = v["refresh_token"].clone();
     }
     c["expiryDate"] = crate::lifecycle::token_expiry(&v);
     if let Some(scope) = scope.as_str().filter(|s| !s.is_empty()) {

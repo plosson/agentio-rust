@@ -4,6 +4,7 @@ assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin));
 const real=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const raw=String(input);
+  if(new URL(raw).origin===process.env.SPOTIFY_HUB_FIXTURE)return real(input,init);
   if(raw.startsWith(origin+"/v1/profiles"))return real(input,init);
   if(raw.startsWith("https://api.spotify.com/v1/me/player"))return real(origin+raw.slice("https://api.spotify.com/v1".length),init);
   const path=raw==="https://accounts.spotify.com/api/token"?"/token":raw==="https://api.spotify.com/v1/me"?"/me":null;
