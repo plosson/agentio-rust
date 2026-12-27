@@ -48,6 +48,8 @@ done
 docker exec "$network-pg" psql -U postgres -d test -v ON_ERROR_STOP=1 \
   -c "CREATE DATABASE localtime_test" \
   -c "ALTER DATABASE localtime_test SET TimeZone TO 'Asia/Kathmandu'"
+sh tests/sql-prompt-fixtures.sh "$network-pg" "$network-my"
+docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-prompts.ts
 docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-addresses.ts
 docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-database-env.ts
 docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-servers.ts

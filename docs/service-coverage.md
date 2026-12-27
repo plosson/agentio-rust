@@ -134,6 +134,8 @@ The [Atlassian suite](../tests/atlassian-auth.ts) also runs all eight Jira and e
 
 [MeTube hub checks](../tests/metube.ts) run all six commands across both clients and hubs using an imported profile. The 56 comparisons cover scoped keys with and without write permission. A read-only key can fetch a file with `--keep`. Fetching without that flag would delete the server copy, so both clients reject the command before contacting MeTube.
 
+[SQL setup checks](../tests/sql-prompts.ts) drive both interactive clients against disposable PostgreSQL and MySQL databases with special characters in the user, password and database names. Each client queries the profiles saved by both implementations. The checks cover explicit password precedence, the default port, and environment password fallback for PostgreSQL, MySQL, `mysql2` and `mariadb` URLs. The two MySQL aliases use the MySQL server. The test decrypts the saved profiles to confirm that environment passwords stay out of the vault.
+
 [SQL hub checks](../tests/sql-hub.ts) run both clients against both daemons with PostgreSQL and MySQL in [the Docker database suite](../tests/servers.sh). They compare remote setup, dashboard connection status, query output, errors and exit codes. They verify stored rows after denied writes, toggle read-only access through the dashboard, and check that scoped access follows a rename and ends on removal.
 
 ### Dashboard status

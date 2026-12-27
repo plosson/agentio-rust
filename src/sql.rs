@@ -435,6 +435,20 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
                 .charset("utf8mb4")
                 .collation("utf8mb4_general_ci")
                 .timezone(Some("+00:00".into()));
+            // Interactive setup omits an empty password from the stored URL.
+            // Resolve the adapter-specific fallback only when connecting.
+            if endpoint.password().is_none() {
+                let key = if endpoint.scheme() == "mariadb" {
+                    "MARIADB_PASSWORD"
+                } else {
+                    "MYSQL_PASSWORD"
+                };
+                if let Ok(value) = std::env::var(key)
+                    && !value.is_empty()
+                {
+                    options = options.password(&value);
+                }
+            }
             if let Some(host) = settings.host {
                 options = options.host(&host);
             }
@@ -447,7 +461,8 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
             if let Some(database) = settings.database {
                 options = options.database(&database);
             }
-            let mut db = connect(settings.timeout_ms, MySqlConnection::connect_with(&options)).await?;
+            let mut db =
+                connect(settings.timeout_ms, MySqlConnection::connect_with(&options)).await?;
             // SQLx also negotiates IGNORE_SPACE in the handshake. Restore
             // server SQL semantics before accepting any user statements.
             sqlx::raw_sql("SET SESSION sql_mode = DEFAULT")
@@ -531,7 +546,11 @@ fn connection_detail(raw: &str, error: Error) -> String {
         {
             let options = settings(&url).ok();
             let port = options.as_ref().and_then(|s| s.port).unwrap_or(
-                if adapter(url.scheme()) == "mysql" { 3306 } else { 5432 },
+                if adapter(url.scheme()) == "mysql" {
+                    3306
+                } else {
+                    5432
+                },
             );
             let host = options
                 .as_ref()
