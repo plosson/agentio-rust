@@ -28,7 +28,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     if ctx.op() == "download" {
         return attachments::download(api, a);
     }
-    let data = history::collect(api, a).map_err(|Error(code, msg)| {
+    let mut data = history::collect(api, a).map_err(|Error(code, msg)| {
         Error(
             match code {
                 "SLACK_GONE" => "NOT_FOUND",
@@ -45,12 +45,32 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         return Ok(());
     }
     if a.has("json") {
+        expand_parents(&mut data);
         println!("{}", js_json(&data, true));
         return Ok(());
     }
     println!("{}", render(&data));
     Ok(())
 }
+// Standalone replies sort together by their older parent's timestamp.
+// Text needs just one heading and attachments never include older files.
+fn older_threads(messages: &mut [Value]) -> impl Iterator<Item = &mut [Value]> {
+    messages
+        .chunk_by_mut(|left, right| left["parent"]["ts"] == right["parent"]["ts"])
+        .filter(|group| group[0]["parent"].is_object())
+}
+
+fn expand_parents(data: &mut Value) {
+    for row in data["conversations"].as_array_mut().unwrap() {
+        for group in older_threads(row["messages"].as_array_mut().unwrap()) {
+            let (first, rest) = group.split_first_mut().unwrap();
+            for reply in rest {
+                reply["parent"] = first["parent"].clone();
+            }
+        }
+    }
+}
+
 fn count(c: &Value) -> usize {
     items(c, "messages")
         .iter()
@@ -91,7 +111,11 @@ fn preview(parent: &Value) -> String {
     let Some(t) = parent["text"].as_str() else {
         return "(no longer available)".into();
     };
-    let words = t.split_whitespace().take(7).collect::<Vec<_>>();
+    let words = t
+        .split(js_space)
+        .filter(|word| !word.is_empty())
+        .take(7)
+        .collect::<Vec<_>>();
     if words.is_empty() {
         let files = body(&json!({"files":parent["files"]}), 0);
         return if files.is_empty() {

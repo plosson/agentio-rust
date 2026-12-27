@@ -114,7 +114,10 @@ fn markup(raw: &str, users: &Value, channels: &Value) -> String {
         } else if let Some(id) = target.strip_prefix('#') {
             out.push('#');
             out.push_str(if label.is_empty() {
-                channels[id].as_str().unwrap_or(id)
+                channels[id]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
             } else {
                 label
             });
@@ -125,6 +128,9 @@ fn markup(raw: &str, users: &Value, channels: &Value) -> String {
                 out.push('@');
                 out.push_str(
                     cmd.strip_prefix("subteam^")
+                        .filter(|s| {
+                            !s.is_empty() && !s.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+                        })
                         .unwrap_or_else(|| cmd.split('^').next().unwrap()),
                 )
             }
@@ -168,16 +174,13 @@ impl Names<'_> {
             let ts = text(m, "ts");
             let mut link = format!(
                 "{}/archives/{id}/p{}",
-                self.team.trim_end_matches('/'),
+                self.team.strip_suffix('/').unwrap_or(self.team),
                 ts.replacen('.', "", 1)
             );
             if let Some(thread) = m["threadTs"].as_str().filter(|t| *t != ts) {
                 link.push_str(&format!("?thread_ts={thread}&cid={id}"))
             }
             m["permalink"] = link.into();
-        }
-        if m["parent"].is_object() {
-            self.fix(&mut m["parent"], id, true)
         }
         if let Some(replies) = m.get_mut("replies").and_then(Value::as_array_mut) {
             for reply in replies {
@@ -211,8 +214,28 @@ pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
             row["name"] = name(&names.users, user).into()
         }
         let id = text(row, "id").to_owned();
-        for m in row["messages"].as_array_mut().unwrap() {
+        let messages = row["messages"].as_array_mut().unwrap();
+        for m in messages.iter_mut() {
             names.fix(m, &id, false)
+        }
+        for thread in older_threads(messages) {
+            let visits = thread.len();
+            let parent = &mut thread[0]["parent"];
+            names.fix(parent, &id, true);
+            // Bun visits the same parent object for every matching reply.
+            // One pass can reveal an escaped mention for the next pass.
+            if !raw && let Some(Value::String(text)) = parent.get_mut("text") {
+                for _ in 1..visits {
+                    if !text.contains(['<', '&']) {
+                        break;
+                    }
+                    let next = markup(text, &names.users, &names.channels);
+                    if next == *text {
+                        break;
+                    }
+                    *text = next;
+                }
+            }
         }
     }
     Ok(())

@@ -216,6 +216,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(method==="conversations.list")return page("channels",[channel]);
     if(method==="conversations.info")return ok({channel});
   }
+  if(mode==="busy-thread"){
+    const old="1704000000.000001";
+    if(method==="conversations.replies" && p.ts===old)
+      return ok({messages:[{ts:old,user:"U02",text:"Older parent",files:[{id:"F000099",name:"older.txt",permalink:"x".repeat(256*1024)}]}]});
+    if(method==="search.messages"){
+      const matches=Array.from({length:100},(_,i)=>({
+        ts:(1704067300+(Number(p.page)-1)*100+i)+".000001",channel:{id:"C01"},user:"U01",text:"Reply",
+        permalink:"https://team.slack.com/archives/C01/p1?thread_ts="+old
+      }));
+      return ok({messages:{paging:{pages:10},matches}});
+    }
+  }
   if(mode.startsWith("pages:")){
     const kind=mode.slice(6);
     const pages=kind==="fraction"?2.9:kind==="string"?" 2 ":kind==="changed"&&p.page==="1"?"101":2;
@@ -232,6 +244,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
     if(method==="conversations.replies"&&p.limit==="1"){
       if(kind==="parent-scope")return fail("missing_scope");
+      if(kind==="unavailable")return fail("thread_not_found");
+      if(kind==="markup")return ok({messages:[{ts:p.ts,text:"&lt;@U01&gt;\ufeffposted\u0085here &amp;amp; read this <#C01> now",
+        bot_profile:{name:"News"},files:[{id:"F000099",name:"older.txt"}]}]});
       return ok({messages:[{ts:p.ts,text:"Parent",user:"U02"}]});
     }
   }
@@ -562,6 +577,20 @@ for(const date of ["1704012345.875",1704012345.001,"0",0,8640000000000,-86400000
     await compare([...args,"--json"],mode,valid);
     if(!valid)assert.equal(calls.length,1,"bad timestamps must stop before another page or mutation");
   }
+}
+await compare([...attachments,"--dry-run"],"busy-thread");
+assert.equal(calls.filter(c=>c[0]==="search.messages").length,10);
+assert.equal(calls.filter(c=>c[0]==="conversations.replies"&&c[3].limit==="1").length,1);
+assert.deepEqual(JSON.parse(readFileSync(folder+"/manifest.json","utf8")).map(r=>r.name),["report.bin"]);
+for(const kind of ["markup","unavailable"]){
+  const scenario="pages:"+kind;
+  for(const flags of [[],["--json"],["--raw"],["--raw","--json"]]){
+    await compare(["messages",...range,...flags],scenario);
+    assert.equal(calls.filter(c=>c[0]==="conversations.replies"&&c[3].limit==="1").length,1);
+  }
+  await compare([...attachments,"--dry-run"],scenario);
+  const rows=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+  assert.deepEqual(rows.map(row=>row.name),["report.bin","old-1.pdf","old-2.pdf"]);
 }
 for(const kind of ["string","fraction","changed","rate","scope","parent-scope"]){
   const scenario="pages:"+kind;

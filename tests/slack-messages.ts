@@ -9,7 +9,7 @@ const root=process.argv[2];
 const team=process.argv[3];
 const client=new SlackClient({type:'token',token:'fixture'});
 const parent='1704067201.100000',old='1704060000.000100';
-const reply={user:'U02',ts:'1704067202.000001',thread_ts:parent,text:'Hi <@U01|old>\n<#C01> <!here>'};
+const reply={user:'U02',ts:'1704067202.000001',thread_ts:parent,text:'Hi <@U01|old> <!subteam^> <!subteam^ops> <!subteam^S|@team>\n<#C01> <!here>'};
 const original={user:'U01',ts:parent,text:'<https://a.com|link> &amp; <!subteam^S123|@ops> &lt;ok&gt;',reply_count:2,
   files:[{id:'F000001',mode:'hosted',name:'../File, one.txt',size:10,mimetype:'text/plain'},
     {id:'F000002',name:'../file, one.TXT',mode:'tombstone'},{id:'F000003',mode:'external',title:'elsewhere'},
@@ -27,15 +27,17 @@ globalThis.fetch=async (url,options)=>{
       if(params.channel==='C02'){data={ok:false,error:'missing_scope',needed:'channels:history'};break}
       if(params.channel==='D01'){data.messages=[{ts:'1704067205.000001',bot_profile:{name:'Bot'},text:'<mailto:hello@x.dev|hello@x.dev>'}];break}
       if(params.cursor){data.messages=[original];break}
-      data.messages=[reply];data.response_metadata={next_cursor:'abc'};break;
+      // The broadcast is seen first, but the earlier search reply heads the group.
+      data.messages=[reply,{ts:'1704067230.000010',thread_ts:old,text:'Last reply',user:'U03'}];data.response_metadata={next_cursor:'abc'};break;
     case 'conversations.replies':
-      data.messages=params.ts===old?[{ts:old,user:'U01',text:'Start of the very long older thread <@U02>'}]
+      data.messages=params.ts===old?[{ts:old,user:'U01',text:'&lt;@U02&gt;\ufeffsent\u0085one &amp;amp; two three four five',
+        files:[{id:'F000099',name:'outside-range.txt'}]}]
         :[original,reply,{ts:'1704067203.000011',user:'U03',thread_ts:parent,text:'<#C01|eng>',files:[{id:'F000004',mode:'hidden_by_limit'}]}];break;
     case 'search.messages':
       data.messages={matches:[{...reply,channel:{id:'C01'}},...['1704067200.000111','1704067210.010000'].map(ts=>({
         ts,thread_ts:'ignored',text:'<!date^123^{date}|yesterday> <@U99> <https://x.dev|x.dev>',user:'U02',channel:{id:'C01'},permalink:'https://test.slack.com/archive/p1?thread_ts='+old})),
         {ts:'1704067200.011111',channel:{id:'C02'}},{ts:'1704000000.000010',channel:{id:'C01'}}]};break;
-    case 'auth.test': Object.assign(data,{url:'https://test.slack.com/',team_id:team,user_id:'U01'});break;
+    case 'auth.test': Object.assign(data,{url:'https://test.slack.com/workspace//',team_id:team,user_id:'U01'});break;
     case 'users.list':data.members=[{id:'U01',name:'first',profile:{display_name:'One',real_name:'First Name',email:'private@example.invalid'}},
       {id:'U02',name:'second',real_name:'Two',deleted:true},{id:'U03',name:'third',is_bot:true}];break;
     default:throw Error(method)

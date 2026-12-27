@@ -57,8 +57,18 @@ fn compare_bun() {
         });
         let result = history::collect(&api, &args);
         worker.join().unwrap();
-        let result = result.unwrap();
-        assert_eq!(result, case["result"]);
+        let mut result = result.unwrap();
+        let replies: Vec<_> = items(&result["conversations"][0], "messages")
+            .iter()
+            .filter(|m| m["parent"].is_object())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        assert!(replies[0]["parent"]["text"].is_string());
+        assert!(
+            replies[1..]
+                .iter()
+                .all(|m| m["parent"].get("files").is_none())
+        );
         assert_eq!(render(&result), case["output"]);
         if case["raw"] == false {
             let args = Args::parse(
@@ -82,6 +92,8 @@ fn compare_bun() {
             assert_eq!(read("manifest.json"), expected["json"]);
             assert_eq!(read("manifest.csv"), expected["csv"]);
         }
+        expand_parents(&mut result);
+        assert_eq!(result, case["result"]);
     }
     let scope = format!("{:x}", Sha256::digest(format!("{team}:U01")));
     let dir = crate::config_dir()

@@ -82,8 +82,7 @@ impl ThreadSet {
                 continue;
             }
             let ts = text(&m["parent"], "ts").to_owned();
-            if let Some(parent) = parents.get(&ts) {
-                m["parent"] = Value::clone(parent);
+            if parents.contains_key(&ts) {
                 continue;
             }
             let mut parent = json!({"ts":ts});
@@ -109,14 +108,22 @@ impl ThreadSet {
                 Err(e) if skippable(&e, true) => (),
                 Err(e) => return Err(e),
             }
-            parents.insert(ts, parent.clone());
-            m["parent"] = parent;
+            parents.insert(ts, parent);
         }
         self.messages.sort_by(|a, b| {
             text(&a["parent"], "ts")
                 .cmp(text(&b["parent"], "ts"))
                 .then_with(|| text(a, "ts").cmp(text(b, "ts")))
         });
+        // The first reply can come from search, even if a later broadcast
+        // arrived first. Keep its parent once, after sorting into threads.
+        for m in &mut self.messages {
+            if let Some(ts) = m["parent"]["ts"].as_str()
+                && let Some(parent) = parents.remove(ts)
+            {
+                m["parent"] = parent;
+            }
+        }
         Ok(self.messages)
     }
 }
@@ -412,7 +419,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
     }
     directory::enrich(api, &mut found, a.has("raw"))?;
     found.sort_by_key(|c| std::cmp::Reverse(count(c)));
-    Ok(
-        json!({"since":dates::iso_millis(start),"until":dates::iso_millis(end),"conversations":found}),
-    )
+    let mut result = json!({"since":dates::iso_millis(start),"until":dates::iso_millis(end)});
+    result["conversations"] = Value::Array(found);
+    Ok(result)
 }
