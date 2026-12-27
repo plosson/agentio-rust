@@ -261,7 +261,7 @@ Dropbox RPC, file transfers and token exchanges follow redirects under a single 
 
 Dropbox downloads require an existing destination directory. With `--output`, Rust finishes the transfer in a temporary file before opening the destination. An interrupted transfer leaves an existing file intact. A successful transfer writes in place, preserving permissions and hard links. Without `--output`, Rust uses the last component of the name returned by Dropbox and replaces the directory entry atomically to avoid following links chosen by a remote filename.
 
-Dropbox move, copy and delete commands require metadata in the success response. If the response is incomplete, check the remote path before retrying. Dropbox may already have applied the change.
+Dropbox move, copy and delete commands require metadata in the success response. If unrelated fields exceed the JSON decoder’s depth or numeric range, Rust validates the full response and reads the fields needed by the command without repeating the request. This also applies to upload receipts, account checks, listings, search results and shared links. If a receipt is incomplete, check the remote path before retrying. Dropbox may already have applied the change.
 
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Setup trims spaces around a new key. Reauthentication uses the stored key unchanged. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 

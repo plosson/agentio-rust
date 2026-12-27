@@ -35,6 +35,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([path,req.method,raw]);
   if(scenario==="sparse")return Response.json({});
   if(scenario==="nullable")return Response.json({account_id:null,email:null,name:null});
+  if(scenario==="deep-account")return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:"Test Person",extra:nested(540)}});
   if(scenario==="numeric")return Response.json({email:123});
   if(scenario==="typed")return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:["test","user"]}});
   if(scenario==="denied")return Response.json({error_summary:"insufficient_scope"},{status:403});
@@ -77,7 +78,7 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,encodeURIComponent(code),access,refresh,"old-refresh"].some(s=>(stdout+stderr).includes(s)));
     const after=readFileSync(vault,"utf8");
-    if(!["success","typed","nested","too-deep"].includes(scenario)&&!((renew||named)&&["sparse","nullable","numeric"].includes(scenario))){
+    if(!["success","typed","nested","too-deep","deep-account"].includes(scenario)&&!((renew||named)&&["sparse","nullable","numeric"].includes(scenario))){
       assert.notEqual(status,0);
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
@@ -100,7 +101,7 @@ try{
     assert.deepEqual(await run(true,true,false,key),expected);
     count++;
   }
-  for(const renew of [false,true])for(scenario of ["too-deep","nested","success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
+  for(const renew of [false,true])for(scenario of ["too-deep","nested","deep-account","success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
     const expected=await run(false,renew);
     assert.deepEqual(await run(true,renew),expected,scenario+" renewal="+renew);
     count++;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {encryptVault} from "../../src/vault/crypto";
+import {metadataResponse} from "./nested-json";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/account-status-"),phrase="temporary account probes";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
@@ -8,6 +9,7 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
 const services=["github","slack","dropbox","spotify","revolut","jira","confluence","falco","jev","picsi","higgsfield"];
 const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
 const additional:Record<string,string[]>={
+  dropbox:["accountMetadata","denialMetadata"],
   spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
@@ -69,6 +71,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(name==="null")return Response.json(null);
   if(name==="bad")return new Response("not JSON");
   if(name==="deniedNull")return Response.json(null,{status:401});
+  if(name==="accountMetadata")return metadataResponse({email:"demo@example.org",account_type:{".tag":"basic",extra:"@extra@"}});
+  if(name==="denialMetadata")return metadataResponse({error_summary:"expired_access_token",extra:"@extra@"},401);
   if(["denied","forbidden","limited"].includes(name)){
     const status={denied:401,forbidden:403,limited:429}[name]!;
     return Response.json({message:"Rejected",ok:false,error:"invalid_auth",error_summary:"rejected"},

@@ -1,6 +1,7 @@
 import {deflateSync} from "node:zlib";
 import {randomBytes} from "node:crypto";
 import {interruptedProvider} from "./interrupted-provider";
+import {metadataResponse} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync,linkSync,symlinkSync,statSync,mkdtempSync,writeFileSync,truncateSync,readFileSync,unlinkSync} from "node:fs";
@@ -77,12 +78,34 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
     }
     if(mode==="download-error")return new Response("missing",{status:404});
     if(path.includes("/download"))return new Response(new Uint8Array([0,10,255,194,0]));
+    if(mode==="extra"){
+      if(path.endsWith("/start"))return metadataResponse({session_id:"session",extra:"@extra@"});
+      if(path.endsWith("/append_v2"))return metadataResponse({extra:"@extra@"});
+      return metadataResponse({...file,extra:"@extra@"});
+    }
     if(mode.startsWith("raw:"))return new Response(mode.slice(4));
     if(path.endsWith("/start"))return Response.json({session_id:"session"});
     if(path.endsWith("/append_v2"))return new Response("");
     return Response.json(mode==="minimal"?{}:file);
   }
   calls.push([path,req.method,auth,await req.json()]);
+  if(mode==="extra-error")return metadataResponse({error_summary:"path/not_found/...",extra:"@extra@"},409);
+  if(mode==="extra"||mode==="extra-existing"){
+    const extra="@extra@",metadata={...file,extra};
+    switch(path.split("/").pop()){
+      case "get_current_account":return metadataResponse({name:{display_name:"Test User",extra},account_id:"owner",email:credentials.email,email_verified:true,country:"BE",account_type:{".tag":"basic",extra}});
+      case "get_metadata":return metadataResponse(metadata);
+      case "list_folder":return metadataResponse({entries:[metadata],has_more:true,cursor:"more"});
+      case "continue":return metadataResponse({entries:[folder],extra});
+      case "search_v2":return metadataResponse({matches:[{metadata:{metadata,extra}},{metadata:{}},{metadata:{metadata:folder}}]});
+      case "get_temporary_link":return metadataResponse({link:"https://example.org/temp",metadata});
+      case "create_shared_link_with_settings":return mode==="extra-existing"
+        ?metadataResponse({error_summary:"shared_link_already_exists/...",extra},409)
+        :metadataResponse({url:"https://example.org/link",extra});
+      case "list_shared_links":return metadataResponse({links:[{url:"https://example.org/old",extra}]});
+      default:return metadataResponse({metadata});
+    }
+  }
   if(mode==="error-bom")return new Response("\ufeff"+JSON.stringify({error_summary:"\ufeffpath/not_found/...\ufeff"}),{status:409});
   if(mode==="sizes")return Response.json({entries:[0,1280,2304,1048576,1342177280,1099511627776].map(size=>({...file,size,server_modified:"today"}))});
   if(mode==="missing-cursor")return Response.json({entries:[file],has_more:path.endsWith("list_folder")});
@@ -222,6 +245,14 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
 }
 const dir=mkdtempSync("/tmp/dbx-"),local=dir+"/input",dest=dir+"/out";
 writeFileSync(local,new Uint8Array([0,1,255,16]));
+// Compare the entire request sequence too. Decoding a receipt must never
+// cause the command to replay an already accepted mutation.
+for(const args of [["get","file"],["put",local],["account"],["list"],["search","--query","test"],
+  ["move","from","to"],["copy","from","to"],["delete","path","--force"],["mkdir","path"],
+  ["link","file"],["link","file","--temporary"]])await check(args,"extra");
+await check(["get","file"],"extra-error");
+await check(["link","file"],"extra-existing");
+await check(["download","file","--output",dest],"extra","",false,false,dest);
 // A receipt uses the local upload size only when the server omits it or
 // returns null. A listing distinguishes a missing size from a present value.
 const metadata=[
@@ -307,6 +338,7 @@ for(const mb of [8,150]){
   truncateSync(local,mb*1024*1024+1);
   await check(["put",local,"--path","large","--overwrite"]);
   if(mb===150){
+    await check(["put",local,"--path","large","--overwrite"],"extra");
     await check(["put",local,"--path","large","--overwrite"],"session-move");
     truncateSync(local,4);
   }

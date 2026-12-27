@@ -12,6 +12,7 @@ fn agent() -> ureq::Agent {
     crate::services::http_agent(Duration::from_secs(120))
 }
 mod auth;
+mod response;
 pub use auth::{refresh, renew, setup};
 #[cfg(test)]
 mod comparison;
@@ -82,7 +83,7 @@ fn entry_type(v: &Value) -> &'static str {
     }
 }
 fn api_error(status: u16, op: &str, raw: &str) -> Error {
-    let parsed = parse_bounded(raw.as_bytes()).unwrap_or_default();
+    let parsed = response::error(raw).unwrap_or_default();
     let summary = parsed["error_summary"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -257,7 +258,7 @@ impl<'a> Api<'a> {
         let value = if s.is_empty() {
             None
         } else {
-            Some(parse_bounded(s.as_bytes()).map_err(|e| {
+            Some(response::decode(op, &s).map_err(|e| {
                 let reason = crate::services::json_parse_error(&s, &e);
                 Error("UNKNOWN_ERROR", crate::oauth::redact(reason, [self.token]))
             })?)
