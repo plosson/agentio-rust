@@ -165,15 +165,17 @@ fn signin(a: &Args, url: &str) -> Result<Value> {
     let interval = start
         .get("intervalSeconds")
         .filter(|value| !value.is_null())
-        .and_then(numeric_value)
+        .map(|value| numeric_value(value).unwrap_or(f64::NAN))
         .unwrap_or(2.0);
-    let mut delay = seconds(interval.max(1.0));
+    // Math.max propagates NaN. Convert to a timer delay only after applying
+    // any rate-limit backoff, as Bun does on each call to setTimeout.
+    let mut delay_ms = if interval < 1.0 { 1.0 } else { interval } * 1000.0;
     let mut failures = 0;
     let expired = || {
         Error("AUTH_FAILED","The sign-in code expired before it was approved.\nSuggestion: Run agentio kite profile add again.".into())
     };
-    while start_time.elapsed().saturating_add(delay) <= limit {
-        std::thread::sleep(delay);
+    loop {
+        std::thread::sleep(services::timer_delay(delay_ms));
         if start_time.elapsed() > limit {
             return Err(expired());
         }
@@ -197,7 +199,7 @@ fn signin(a: &Args, url: &str) -> Result<Value> {
         let v = &res.data;
         match (res.status, text(v, "state")) {
             (202, "pending") => continue,
-            (429, _) => delay = delay.saturating_mul(2),
+            (429, _) => delay_ms *= 2.0,
             (200, "approved") => {
                 if text(v, "token").is_empty() {
                     return Err(Error(
@@ -226,7 +228,6 @@ fn signin(a: &Args, url: &str) -> Result<Value> {
             _ => return Err(api.error(&res)),
         }
     }
-    Err(expired())
 }
 fn id(input: &str) -> Result<String> {
     let s = input.trim_matches(js_space);
@@ -592,9 +593,16 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             api.call(
                 "PUT",
                 &format!("{DOC}/{key}/workspace"),
-                json!({"workspaceId":w["id"]}),
+                pick(w, "id:workspaceId"),
             )?;
-            Ok(json!({"id":key,"workspace":w[if a.has("json"){"id"}else{"name"}]}))
+            let mut moved = json!({"id":key});
+            let field = if a.has("json") {
+                "id:workspace"
+            } else {
+                "name:workspace"
+            };
+            fields(&mut moved, w, field);
+            Ok(moved)
         }
         "delete" => {
             let key = id(a.arg(0)?)?;

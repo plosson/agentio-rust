@@ -58,6 +58,8 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({...document,type:"canvas",version:3});
   }
   if(mode==="no-name")return Response.json({workspaces:[{id:"ws_1"}]});
+  if(mode==="no-id")return Response.json({workspaces:[{name:"Team"}]});
+  if(mode==="null-id")return Response.json({workspaces:[{id:null,name:"Team"}]});
   if(mode==="numeric-name")return Response.json({workspaces:[{id:"ws_1",name:9}]});
   if(mode==="partial")return Response.json({workspaces:[{id:"ws_1",name:"Team"},{id:"ws_2",name:null,count:null}],artifacts:[{id:"art_a",type:"markdown"}]});
   if(mode==="null-workspace")return Response.json({workspaces:[null]});
@@ -143,12 +145,18 @@ async function compare(args:string[],scenario=""){
     assert.deepEqual(expected.calls.map(c=>c.slice(0,2)),[operation]);
   }
   if(scenario.startsWith("library-"))assert.equal(expected.timedOut,false,scenario);
+  if(scenario==="no-id"||scenario==="null-id"){
+    assert.equal(expected.code,0,expected.err);
+    assert.equal(expected.calls[1][4],scenario==="no-id"?"{}":'{"workspaceId":null}');
+  }
   cases++;
   try{assert.deepEqual(actual,expected)}
   catch(e){failures++;console.error(args.join(" "),mode,e.message.slice(0,600))}
 }
 try{
   for(const flags of [[],["--json"]]){
+    for(const mode of ["no-id","null-id"])await compare(["kite","move","art_a","team",...flags],mode);
+    await compare(["kite","move","art_a","ws_1",...flags],"no-name");
     await compare(["kite","delete","art_a","--confirm",...flags]);
     await compare(["kite","canvas","versions","art_a",...flags],"history-ok");
     await compare(["kite","canvas","versions","list","art_a",...flags],"history-ok");

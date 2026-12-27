@@ -94,6 +94,8 @@ The same suite runs 40 remote renewal attempts across both CLIs and both vault d
 
 [Spotify hub renewal](../tests/spotify-hub.ts) runs both clients against both daemons with a simulated provider. A rejected sign-in preserves the previous grant. After successful renewal, listing devices triggers a refresh on the daemon. The test checks the refresh value sent to the provider, the original sign-in time, scopes and profile metadata. Both clients can list devices, and only the writable profile can pause playback. The hub omits the refresh token from its response to the client.
 
+[Kite hub renewal](../tests/kite-hub.ts) runs both clients against both daemons with a simulated Kite server. It verifies that a refusal leaves the profile unchanged and approval replaces the account under the same name. The test moves a document by workspace ID, by name and back to the inbox. Each move is checked through a separate `kite organize` command. Read-only profiles can list workspaces and documents, and their move attempts stop before contacting Kite.
+
 ### Dashboard status
 
 [Local dashboard checks](../tests/local-dashboard.ts) compare 20 ChatGPT, Claude, Secrets and SQLite profiles in a single encrypted vault. Both daemons run a report without validation, a full check, individual checks and another full report. The test compares the status rows, requests to a loopback OAuth provider and decrypted results. It checks that fresh grants stay unchanged, successful renewals persist and rejected renewals leave the original grant intact. The [Claude CLI comparison](../tests/claude.ts) also checks which credential variable reaches the simulated CLI for imported profiles.

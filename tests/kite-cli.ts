@@ -14,6 +14,8 @@ const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  requests.push(req.method+" "+pathname);
  if(pathname==="/api/auth/device") {
    if((await req.json()).label!=="agentio on "+hostname())return new Response(null,{status:400});
+   if(mode==="invalid-interval")return Response.json({deviceCode:"code",userCode:"sign-in",
+     verificationUrl:origin+"/verify",expiresInSeconds:0.75,intervalSeconds:"unknown"});
    return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":(mode==="uppercase"?origin.replace("http:", "HTTP:"):origin)+"/verify",expiresInSeconds:mode==="short"?0.25:mode==="string-interval"?2.75:15,intervalSeconds:mode==="string-interval"?"3":1});
  }
  if(pathname==="/api/auth/device/token"){
@@ -61,7 +63,19 @@ try{
    async function observe(bun:boolean){
      requests=[];
      writeFileSync(vault,before);
+     const started=performance.now();
      const result=await run(args,bun,input);
+     if(mode==="short"||mode==="string-interval"){
+       assert(performance.now()-started>=(mode==="short"?1000:3000));
+       assert.deepEqual(requests,["POST /api/auth/device"]);
+     }
+     if(mode==="invalid-interval"){
+       assert.equal(result.status,0,result.err);
+       assert.deepEqual(requests,["POST /api/auth/device","POST /api/auth/device/token","GET /api/auth/me"]);
+       // The runtime reports its own process ID and stack tracing option.
+       // Keep every line emitted by the application itself.
+       if(bun)result.err=result.err.replace(/^\(node:\d+\) TimeoutNaNWarning: NaN is not a number\.\nTimeout duration was set to 1\.\n\(Use .*--trace-warnings .*\)\n/m,"");
+     }
      const after=readFileSync(vault);
      if(result.status!==0)assert(after.equals(before),"failed sign-in changed the vault");
      const data=JSON.parse(await decryptVault(after.toString(),env.AGENTIO_PASSPHRASE));
@@ -96,7 +110,7 @@ try{
    await checkSetup(["kite","profile","add","--url",value,"--no-browser"]);
    await checkSetup(["profile","add","kite","--no-browser"],value+"\n");
  }
- for(const state of ["uppercase","short","string-interval","unavailable","throttle"]){
+ for(const state of ["uppercase","short","string-interval","invalid-interval","unavailable","throttle"]){
    mode=state;
    await checkSetup([...add,"--profile",state,"--json","--read-only"]);
  }
