@@ -1,3 +1,5 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
+let remote:RemoteProfile|undefined,restricted=false;
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
@@ -55,7 +57,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="wrong")return Response.json({answers:{answer:{type:"score",score:2}}});
   return Response.json({answers:{answer},...mode==="fallback"?{}:{model:"served",usage:{tokens:12}}});
 }});
-const env=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic jev password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
+const owner=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic jev password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
+const env=(side:string)=>remote?{...process.env,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",...clientEnv(remote,side,restricted)}:owner(side);
 for(const side of ["rust","bun"])assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(side)}).exitCode,0);
 async function run(args:string[],input:string,rust:boolean){
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","jev::tests::fixture","--ignored","--nocapture"]:
@@ -63,6 +66,7 @@ async function run(args:string[],input:string,rust:boolean){
   const child=Bun.spawn(cmd,{env:{...env(rust?"rust":"bun"),JEV_CASE:JSON.stringify(args),JEV_FIXTURE:mode==="offline"?"http://127.0.0.1:1":mode.startsWith("cut-")?interrupted.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(remote)for(const token of [remote.token,remote.restricted])assert(!(text+err).includes(token));
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined && !out.includes(key)&&!err.includes(key),err);
   return {code,out,err,calls:calls.splice(0)};
@@ -74,6 +78,7 @@ async function compare(args:string[],scenario="",input="",status?:number){
   try{assert.deepEqual(actual,expected)}catch(e){console.error("FAILED",args.join(" ").replaceAll(key,"[key]"),scenario,e.message.slice(0,550));failures++}
   if(status!==undefined)assert.equal(expected.code,status,JSON.stringify(expected));
   assert(expected.calls.every(c=>c[1]));
+  if(remote)assert.equal(expected.calls.length,1);
   if(scenario.startsWith("extra-")||scenario.startsWith("units")||scenario==="deep-error")
     assert.equal(actual.calls.length,1,"Jev must not repeat a question");
   if(scenario.startsWith("redirect"))assert.equal(expected.calls.length,2);
@@ -133,6 +138,20 @@ await compare(["yesno","Q"],"",'{"value":1.0,"7":0.000001,"2":9007199254740993,"
 await compare(["profile","add","--profile","other","--api-key",key,"--model"," "],"","",0);
 await compare([...yes,"--profile","other"],"","",1);
 await compare(["profile","add","--profile","prompt","--api-key",key]);
+const local=count;
+await profileDaemons(owner,["jev/default","jev/other"],async hub=>{
+  remote=hub;
+  for(restricted of [false,true]){
+    for(const args of [yes,choice,score]){
+      await compare([...args,"--profile","default","--json"],"","",args===yes?1:0);
+      await compare([...args,"--profile","other","--model","custom"],"","",args===yes?1:0);
+    }
+    await compare(["yesno","Q","--threshold",".125","--profile","default"],"",'{"value":1}',0);
+    await compare([...choice,"--profile","other","--json"],"422");
+  }
+  remote=undefined;
+});
+console.log("Matched",count-local,"Jev comparisons through both daemons");
 server.stop(true);
 assert.equal(failures,0);
 console.log("Matched",count,"Jev CLI cases including typed answers, requests and exit codes");

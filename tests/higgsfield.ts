@@ -1,3 +1,5 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
+let remote:RemoteProfile|undefined,restricted=false;
 import {nestedJson,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -98,7 +100,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="missingId")return json({status:"queued"});
   return json({request_id:id,status:"queued"});
 }});
-const env=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic hf comparison fixture",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"});
+const owner=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic hf comparison fixture",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"});
+const env=(side:string)=>remote?{...process.env,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",...clientEnv(remote,side,restricted)}:owner(side);
 for(const side of ["rust","bun"])assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(side)}).exitCode,0);
 const normalize=(s:string)=>s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g,"<timestamp>");
 async function run(args:string[],input:string|Buffer,rust:boolean){
@@ -111,6 +114,7 @@ async function run(args:string[],input:string|Buffer,rust:boolean){
   const child=Bun.spawn(cmd,{env:{...env(side),HF_CASE:JSON.stringify(args),HF_TEST_ORIGIN:mode.startsWith("broken-")?broken.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(remote)for(const token of [remote.token,remote.restricted])assert(!(text+err).includes(token));
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(key)&&!err.includes(key),err);
   assert(new Set(ids).size<=1);
@@ -127,6 +131,18 @@ async function compare(args:string[],scenario="",ok=true,input:string|Buffer="",
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
+  if(remote){
+    if(!ok){
+      assert.match(expected.err,/read-only/);
+      assert.equal(expected.calls.length,0);
+    }else if(args[0]==="list"){
+      assert.equal(expected.calls.length,0);
+      if(profile==="demo")assert(expected.records.length>0);
+    }else{
+      assert(expected.calls.length>0);
+      if(args[0]==="fetch")assert(expected.saved.length>0);
+    }
+  }
   if(scenario.startsWith("broken-")){
     const phase=scenario.split("-")[1];
     assert.equal(expected.calls.length,["retry","poll"].includes(phase)?2:1,scenario);
@@ -266,5 +282,30 @@ await compare([...estimate,"--arg","images=[1e309,]"],"",false);
 await compare([...submit,"--json"],"noState");
 await compare([...submit,"--json"],"typedState");
 await compare(["list","--limit","1"]);
+const local=count;
+await profileDaemons(owner,["higgsfield/demo","higgsfield/reader"],async hub=>{
+  remote=hub;
+  restricted=false;
+  await compare([...submit,"--json"]);
+  const job="job-"+(count-1);
+  await compare(["status",job,"--follow"],"transient");
+  await compare(["fetch",job,"--output",dest,"--json"]);
+  await compare(["list","--json"]);
+  await compare(["upload",first,second,"--json"]);
+  await compare(["cancel",job,"--json"]);
+  await compare(["delete",job,"--json"]);
+  for(restricted of [false,true]){
+    const profile=restricted?"demo":"reader";
+    await compare([...estimate,"--json-body","-","--json"],"",true,'{"seed":1}',profile);
+    await compare(["status",job,"--json"],"",true,"",profile);
+    await compare(["fetch",job,"--output",dest,"--json"],"",true,"",profile);
+    await compare(["list","--json"],"",true,"",profile);
+    for(const args of [submit,["upload",first],["cancel",job],["delete",job]]){
+      await compare(args,"",false,"",profile);
+    }
+  }
+  remote=undefined;
+});
+console.log("Matched",count-local,"Higgsfield comparisons through both daemons");
 server.stop(true);
 console.log("Matched",count,"Higgsfield CLI cases including requests, retries, transfer bytes and cache records");

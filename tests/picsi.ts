@@ -1,3 +1,4 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
 import {nestedMetadata} from "./nested-json";
 import {relative} from "node:path";
 import {interruptedProvider} from "./interrupted-provider";
@@ -102,6 +103,7 @@ const broken=await interruptedProvider(async req=>{
  const complete=!new URL(req.url).pathname.endsWith("/"+phase);
  return {status:data.status,data,complete,chunked:!complete&&framing==="chunked"};
 });
+let remote:RemoteProfile|undefined,restricted=false;
 const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic picsi password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_CHROME:home+"/absent-browser",PICSI_FIXTURE:mode.startsWith("broken-")?broken.origin:server.url.origin});
 for(const rust of [false,true]){
  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
@@ -113,8 +115,9 @@ async function run(args:string[],rust:boolean,input=""){
  if(mode==="occupied")writeFileSync(out,"existing");
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/picsi-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...env(rust),PICSI_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const child=Bun.spawn(cmd,{env:{...env(rust),...(remote?clientEnv(remote,rust?"rust":"bun",restricted):{}),PICSI_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ if(remote)for(const grant of [remote.token,remote.restricted])assert(!(text+err).includes(grant));
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![token,ticket].some(s=>stdout.includes(s)||err.includes(s)),"credential exposed");
  assert(!readdirSync(home).some(p=>p.startsWith(".tmp")),"leaked temporary file");
@@ -147,6 +150,16 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    }
    assert.deepEqual(actual,expected);
    assert.equal(expected.status===0,ok,expected.err);
+   if(remote){
+     if(!ok){
+       assert.match(expected.err,/read-only/);
+       assert.equal(expected.calls.length,0);
+       assert.equal(expected.saved,null);
+     }else if(args[0]==="swap"){
+       assert(expected.saved);
+       assert.equal(expected.calls.filter(c=>c[0]==="/api/morph/image").length,1);
+     }else assert.deepEqual(expected.calls,[["/user/info","GET"]]);
+   }
    if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
    assert(actual.calls.filter(c=>c[0]==="/api/morph/image").length<=1);
  }catch(e){failures++;console.error(args.slice(0,2).join(" "),mode,profile,(e as Error).message.slice(0,1300))}
@@ -306,6 +319,21 @@ for(const n of ["0b+1","-1","1.5","bad","1001"])await compare([...swap,"--shapif
 for(const v of [" ",home+"/link.jpg",home+"/absent/result.jpg",source])await compare([...swap,"--output",v],"",false,"absent");
 for(const v of ["absent.png","empty.png","big.png","wrong.gif"])await compare([...swap,"--source",home+"/"+v],"",false);
 await compare(swap,"",false,"reader");
+const local=count;
+await profileDaemons(side=>env(side==="rust"),["picsi/demo","picsi/reader"],async hub=>{
+ remote=hub;
+ restricted=false;
+ await compare(["account","--json"]);
+ await compare(swap);
+ await compare([...swap,"--json"],"inline");
+ for(restricted of [false,true]){
+   const profile=restricted?"demo":"reader";
+   await compare(["account"],"",true,profile);
+   await compare(swap,"",false,profile);
+ }
+ remote=undefined;
+});
+console.log("Matched",count-local,"Picsi comparisons through both daemons");
 await compare(["profile","list"],"",true,"");
 await compare(["profile","update","--description","Example"],"",true,"reader");
 await compare(["profile","rename","--to","other"],"",true,"reader");
