@@ -50,6 +50,7 @@ async function run(binary:string){
   const create="Create a passphrase",confirm="Confirm passphrase";
   const location="Vault file location";
   await tty("init --no-migrate",[[location,"\x03"]],false);
+  await tty("init --no-migrate",[[location,"\r\x03"]],false);
   await tty("init --no-migrate",[[location,"\x04"]]);
   assert(!existsSync(file("vault.path"))&&!existsSync(file("vault.enc")));
   // Correct invalid values without retyping the part that was already right.
@@ -63,6 +64,9 @@ async function run(binary:string){
   assert.equal((await read(pointer(),phrase)).version,1);
   const beforeReset=readFileSync(pointer());
   await tty("reset",[["Continue?","\x03"]],false);
+  const cancelledReset=await tty("reset",[["Continue?","yes\r\x03"]],false);
+  assert.match(cancelledReset.diagnostics,/User force closed the prompt with SIGINT/);
+  assert(beforeReset.equals(readFileSync(pointer())),"Interrupted reset deleted or changed the vault");
   await tty("reset",[["Continue?","\x04"]]);
   await tty("reset",[["Continue?","y\t\r"]]);
   assert(beforeReset.equals(readFileSync(pointer())));
@@ -110,6 +114,7 @@ async function run(binary:string){
   await tty("set "+old,[["Vault passphrase",phrase+"\x15\x1f\r"]]);
   const beforeCancel=readFileSync(old);
   await tty("passphrase",[[create,next+"\r"],[confirm,"\x03"]],false);
+  await tty("passphrase",[[create,next+"\r"],[confirm,next+"\r\x03"]],false);
   assert(beforeCancel.equals(readFileSync(old)),"Cancelled confirmation changed the vault");
   assert.equal(pointer(),old);
   const mismatch=await tty("passphrase",[[create,next+"\r"],[confirm,phrase+"\r"]],false);

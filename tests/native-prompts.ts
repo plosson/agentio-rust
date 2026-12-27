@@ -11,16 +11,19 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",
 const vault=()=>readFileSync(env.AGENTIO_HOME+"/vault.enc");
 // Start with an already closed pipe. Ending a live pipe during the next
 // readline prompt can instead submit a blank model in Bun.
-function compareModel(service:string,input:string){
+function compareModel(service:string,input:string,cancelled=false){
   const flags=service==="claude"?["--method","paste"]:[];
   const results=[reference,rust].map(cmd=>{
     const before=vault();
     const child=Bun.spawnSync([...cmd,service,"profile","add",...flags],{
       env,stdin:Buffer.from(input),timeout:12000});
     const out=child.stdout.toString(),err=child.stderr.toString();
-    assert.equal(child.exitCode,0);
+    assert.equal(child.exitCode,cancelled?1:0);
     assert(!(out+err).includes(secret));
-    assert(err.endsWith("? Default model: "));
+    if(cancelled){
+      assert.match(err,/User force closed the prompt with SIGINT/);
+      assert(!err.includes("? Default model: "));
+    }else assert(err.endsWith("? Default model: "));
     assert(before.equals(vault()),service+" modified the vault");
     return {out,err};
   });
@@ -58,8 +61,9 @@ try{
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
   compareModel("claude",secret+"\n");
   compareModel("claude",secret+"\nsonnet\n");
+  compareModel("claude",secret+"\n\x03",true);
   compareModel("jev",secret+"\n");
   await interrupted("discourse","Forum URL","API key","Username");
   await interrupted("memory","Graphiti server URL","Bearer token","Default group");
-  console.log("3 Bun comparisons and 2 staged interruptions preserved the vault");
+  console.log("4 Bun comparisons and 2 staged interruptions preserved the vault");
 }finally{rmSync(home,{recursive:true,force:true})}

@@ -685,6 +685,11 @@ fn edit_line<W: Write + IsTerminal>(
     let _restore = terminal.then(super::choice::raw_input).transpose()?;
     let mut line = Line::default();
     let has_default = default.is_some();
+    let inquirer = has_default
+        || matches!(
+            feedback,
+            Feedback::Confirm | Feedback::Masked | Feedback::PipedMask
+        );
     let visible = matches!(feedback, Feedback::Visible | Feedback::Confirm);
     let tty = terminal && output.is_terminal();
     let mask = (tty && feedback == Feedback::Masked).then(|| MaskLayout::new(label));
@@ -728,6 +733,10 @@ fn edit_line<W: Write + IsTerminal>(
         let Some((&first, rest)) = chunk.split_first() else {
             return Err(Error("PROMPT_CLOSED", String::new()));
         };
+        // Inquirer resolves an answer asynchronously. A SIGINT in the
+        // same chunk still cancels it, even after an affirmative Enter.
+        // Plain readline questions close synchronously on the first line.
+        let interrupted = inquirer && matches!(first, b'\n' | b'\r') && rest.contains(&3);
         if (terminal || piped.is_some()) && matches!(first, b'\n' | b'\r') {
             // Each readline interface owns its input chunk. A multiline
             // paste must not answer the next question or confirmation.
@@ -752,6 +761,9 @@ fn edit_line<W: Write + IsTerminal>(
             b'\n' | b'\r' => {
                 if terminal {
                     write!(output, "\r\n")?;
+                }
+                if interrupted {
+                    return Ok(None);
                 }
                 let answer = if line.value.is_empty() {
                     default.unwrap_or("")
