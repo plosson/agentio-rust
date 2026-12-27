@@ -19,6 +19,11 @@ async function exercise(cmd:string[], list:unknown) {
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
   data.config.profiles={secrets:["known"],slack:list,whatsapp:[]};
+  // Unknown services from an imported vault sort after built-ins. An
+  // astral character sorts before U+E000 in JavaScript, and after it in UTF-8.
+  if(list===null){
+    for(const id of ["lab-\uE000","lab-🌿","lab-🌱","lab-A"])data.config.profiles[id]=["imported"];
+  }
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   const events:any[]=[];
   for(const args of [["status","--json","--no-test"],["profile","list"],["profile","list","secrets"],["profile","list","slack"],["slack","profile","list"],["reauth","--all"]]){
@@ -36,7 +41,11 @@ async function exercise(cmd:string[], list:unknown) {
     const cookie=login.headers.get("set-cookie")!.split(";")[0];
     for(const route of ["/ui/api/profiles","/ui/api/status?test=false","/ui/api/profiles/secrets/known/status","/v1/profiles","/v1/services/missing"]){
       const response=await fetch(url+route,{headers:route.startsWith("/ui/")?{cookie}:{authorization:"Bearer "+token}});
-      events.push([response.status,await response.json()]);
+      const body=await response.json();
+      if(list===null && (route==="/ui/api/profiles" || route==="/v1/profiles")){
+        assert.deepEqual(body.profiles.map(p=>p.service),["secrets","lab-A","lab-🌱","lab-🌿","lab-\uE000"]);
+      }
+      events.push([response.status,body]);
     }
     const key=data.config.apiKeys[0];
     const update=await fetch(url+"/ui/api/keys/"+key.id,{method:"PATCH",headers:{cookie,"content-type":"application/json"},

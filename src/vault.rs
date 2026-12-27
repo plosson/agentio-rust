@@ -231,18 +231,19 @@ pub fn service_order<'a>(
     profiles: &'a serde_json::Map<String, Value>,
     order: &Value,
 ) -> Vec<&'a String> {
-    let mut ids: Vec<_> = profiles.keys().collect();
-    ids.sort_by_key(|id| {
-        (
-            order
-                .as_array()
-                .unwrap()
-                .iter()
-                .position(|v| v == *id)
-                .unwrap_or(usize::MAX),
-            id.as_str(),
-        )
-    });
+    // configuredServiceIds emits built-ins in registry order, then sorts
+    // the remaining IDs by JavaScript UTF-16 code units, not locale.
+    let mut remaining: std::collections::HashMap<_, _> =
+        profiles.keys().map(|key| (key.as_str(), key)).collect();
+    let mut ids = Vec::with_capacity(profiles.len());
+    for id in order.as_array().unwrap().iter().filter_map(Value::as_str) {
+        if let Some(key) = remaining.remove(id) {
+            ids.push(key);
+        }
+    }
+    let builtins = ids.len();
+    ids.extend(remaining.into_values());
+    ids[builtins..].sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     ids
 }
 // config-manager's profilesOf treats falsy legacy lists as empty. A
