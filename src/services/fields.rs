@@ -10,6 +10,8 @@ pub(crate) enum Shape {
     Acknowledgement,
     /// The caller serializes the whole value back to JSON.
     Output,
+    /// Values used only for plain-text display, such as Sheets cells.
+    Display,
     /// The caller only reads the length of a collection.
     Length,
     Object(Fields),
@@ -29,6 +31,7 @@ impl Shape {
                 })
             }
             Output => crate::cli::json_for_output(raw),
+            Display => crate::cli::JsonDocument::for_display(raw),
             Length if raw.starts_with('[') => {
                 let rows: Vec<serde::de::IgnoredAny> = serde_json::from_str(raw)?;
                 Ok(serde_json::json!({"length": rows.len()}))

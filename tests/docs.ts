@@ -130,6 +130,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/complex/"))return Response.json(u.searchParams.has("pageToken")?{comments:[{}]}:{comments:[{resolved:true},{resolved:false}],nextPageToken:"more"});
     return Response.json({comments:[{resolved:true}]});
   }
+  if(path.endsWith("/splitreply:batchUpdate"))return Response.json({replies:[{insertText:{text:"test\ud800",nul:"\0d800"}}]});
   if(path.endsWith("/nullreply:batchUpdate"))return Response.json(null);
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{}, {insertText:{}}]});
   if(path.endsWith("/wide"))return json('{"size":1e400,"tabs":'+JSON.stringify(complex.tabs)+'}');
@@ -216,9 +217,10 @@ try{
     barrier=false;
     assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
   }
+  await check(["batch","work","--requests-json",'[{"insertText":{"text":"a\\ud800b\\udfff\\u0000d800🌱"}}]']);
   for(const id of Object.keys(editorBatches))await check(["batch",id,"--requests-json","[{}]"]);
   for(const size of ["14","15","16","17","18"])await check(["list","--limit",size]);
-  for(const id of ["extrabatch","deepreplies"])await check(["batch",id,"--requests-json","[{}]"]);
+  for(const id of ["extrabatch","deepreplies","splitreply"])await check(["batch",id,"--requests-json","[{}]"]);
   for(const id of serviceErrorIds)await check(["tabs",id]);
   for(const task of ["access","document","comments"]){
     await check(["update","race-"+task,"--content","New"],{resetFiles:()=>verifyFailure(task)});

@@ -121,6 +121,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/objectvalues/"))return Response.json({values:{key:"value"}});
     if(path.includes("/scalarvalues/"))return Response.json({values:12.5});
     if(path.includes("/invalidvalues/"))return Response.json({values:{}});
+    if(path.includes("/extremecells/"))return new Response('{"values":[[1e400,-1e999,"1e400","\\ud800",null,-0,1e-500]]}',{headers:{"content-type":"application/json"}});
+    if(path.includes("/splitcells/"))return Response.json({range:"Test\ud800!A1",values:[["abc\udfff","🌱",null],["\\ud800","\0d800","\ud83d\ude80"]]});
     if(path.includes("/numbers/"))return Response.json({values:[[1e-7,1e21,9007199254740993,-0,1.0,1e-6,null,true,{},["x",null,"y",1e-6,[1e21,9007199254740993,1000000000000000.25]]]]});
     if(path.includes("/badrow/"))return Response.json({values:[["first"],{oops:true}]});
     if(path.includes("/nullrow/"))return Response.json({values:[["first"],null]});
@@ -148,6 +150,20 @@ try{
     async function check(args:string[],options={}){
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
+    }
+    const split=String.raw`{"text":"abc\uDC00","pair":"\ud83d\ude80","next":"\ud800\uD83D\uDE80\udfff","literal":"\\ud800","nul":"\u0000d800","score":1e400}`;
+    await check(["batch","work","--requests-json","["+split+"]"]);
+    await Bun.write(dir+"/units.json","["+split+"]");
+    await check(["batch","work","--file",dir+"/units.json"]);
+    if(!presentation){
+      await check(["get","splitcells","A1:B3"]);
+      await check(["get","extremecells","A1:G1"]);
+      for(const op of ["update","append"]){
+        await check([op,"work","A:D","--values-json",'[["a\\ud800","\\uDC00","\\u0000d800","🌱",null,1e400]]']);
+        await check([op,"work","A:D","--values-json",'[["\\udfff"],]'],{invalid:true});
+      }
+      await check(["format","work","A:B","--raw",split,"--bold"]);
+      await check(["format","work","A:B","--raw",'{"a\\ud800":true,"\\u0000d800":"\\udfff"}']);
     }
     if(presentation){
       await check(["metadata","typeddeck"]);

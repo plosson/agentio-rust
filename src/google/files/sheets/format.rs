@@ -65,7 +65,7 @@ fn color(raw: &str) -> Result<Value> {
     Ok(json!({"red":c(0),"green":c(2),"blue":c(4)}))
 }
 
-fn options(a: &Args) -> Result<Value> {
+fn options(a: &Args) -> Result<JsonDocument> {
     let mut opts = json!({});
     for (flag, field, hint) in [
         ("align", "horizontalAlignment", "Use left, center, or right"),
@@ -95,12 +95,15 @@ fn options(a: &Args) -> Result<Value> {
     }
     if let Some(raw) = a.get("raw").filter(|s| !s.is_empty()) {
         let v = parse_input(raw, "--raw JSON")?;
-        if !v.is_object() {
+        if !v.value.is_object() {
             return Err(invalid("--raw must be a JSON object (CellFormat)"));
         }
-        opts["raw"] = v;
+        return Ok(v.map(|raw| {
+            opts["raw"] = raw;
+            opts
+        }));
     }
-    Ok(opts)
+    Ok(opts.into())
 }
 fn style(a: &Args, grid: &Value, options: &Value) -> Result<(Vec<Value>, Vec<String>)> {
     let mut requests = vec![];
@@ -327,26 +330,21 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
             ),
         )
     } else {
-        let (requests, mask) = style(a, &grid, &opts)?;
+        let (requests, mask) = style(a, &grid, &opts.value)?;
         let mut line = format!("Formatted {range}\n  Sheet: {title}");
         if a.has("clear-format") {
             line.push_str("\n  Cleared existing formatting")
         }
         if !mask.is_empty() {
-            line.push_str(&format!("\n  Applied: {}", mask.join(", ")))
+            line.push_str(&format!("\n  Applied: {}", opts.display(&mask.join(", "))))
         }
         if a.has("merge") {
             line.push_str("\n  Merged: yes")
         }
         (requests, line)
     };
-    Spreadsheet.request(
-        api,
-        "POST",
-        &format!("{path}:batchUpdate"),
-        json!({"requests":requests}),
-        action,
-    )?;
+    let payload = opts.map(|_| json!({"requests":requests}));
+    Spreadsheet.request(api, "POST", &format!("{path}:batchUpdate"), payload, action)?;
     println!("{summary}");
     Ok(())
 }

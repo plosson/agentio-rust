@@ -6,10 +6,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod input;
-mod json;
 mod setup;
+use crate::cli::JsonDocument as Document;
 pub use input::prepare;
-use json::Document;
 pub use setup::setup;
 
 #[derive(Clone, Copy)]

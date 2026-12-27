@@ -25,7 +25,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 None => input_file(path)?,
             },
         };
-        if !parse(&source)?.is_array() {
+        if !parse(&source)?.value.is_array() {
             return Err(invalid("Input must be a JSON array of Request objects"));
         }
         a.flags.insert("requests-json".into(), vec![source]);
@@ -55,6 +55,44 @@ pub(super) fn check_data(data: &Value, action: &str, expression: &str) -> Result
 pub(super) fn required(value: &Value, label: &str, action: &str) -> Result<()> {
     require_field(value, label)
         .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}")))
+}
+
+// Docs echoes replies as JSON. Decode just this field so other metadata
+// cannot change the count or prevent rendering escaped UTF-16 units.
+fn print_document_batch(file: &str, source: &str) -> Result<()> {
+    let source = source.trim();
+    if source == "null" {
+        return check_data(
+            &Value::Null,
+            "execute batch update",
+            "response.data.replies",
+        );
+    }
+    let failure = || {
+        let Error(code, reason) = SdkFields::Editor(&[]).decode_error();
+        Error(code, format!("Failed to execute batch update: {reason}"))
+    };
+    let mut replies = JsonDocument::from(json!([]));
+    if source.starts_with('{') {
+        let fields: response::RawObject<'_> =
+            serde_json::from_str(source).map_err(|_| failure())?;
+        if let Some(raw) = fields.get("replies").filter(|v| v.get() != "null") {
+            replies = JsonDocument::parse(raw.get(), false).map_err(|_| failure())?;
+        }
+    }
+    let count = match &replies.value {
+        Value::Array(rows) => rows.len().to_string(),
+        Value::String(text) => replies.display(text).encode_utf16().count().to_string(),
+        other => replies.display(&js_field(other, "length")),
+    };
+    eprintln!("Batch update applied to {file} ({count} replies)");
+    let output = replies.map(|rows| {
+        let mut output = json!({"documentId":file});
+        output["replies"] = rows;
+        output
+    });
+    println!("{}", output.render(true));
+    Ok(())
 }
 
 type Reply = Response<ureq::Body>;
@@ -126,7 +164,7 @@ impl Kind {
         client: &Client,
         method: &str,
         path: &str,
-        payload: Value,
+        payload: impl services::JsonBody,
         op: &str,
     ) -> Result<Value> {
         self.request_fields(client, method, path, payload, op, SdkFields::All)
@@ -137,7 +175,7 @@ impl Kind {
         client: &Client,
         method: &str,
         path: &str,
-        payload: Value,
+        payload: impl services::JsonBody,
         op: &str,
         fields: SdkFields<'_>,
     ) -> Result<Value> {
@@ -343,23 +381,25 @@ impl Kind {
     pub(super) fn batch(self, ctx: &Context, api: &Client, file: &str) -> Result<()> {
         ctx.writable("execute batch update")?;
         let requests = parse(ctx.args.get("requests-json").unwrap_or_default())?;
-        if requests.as_array().is_none_or(Vec::is_empty) {
+        if requests.value.as_array().is_none_or(Vec::is_empty) {
             return Err(invalid("requests must be a non-empty array"));
         }
         let mut data = self.request_fields(
             api,
             "POST",
             &format!("/{}:batchUpdate", enc(file)),
-            json!({"requests":requests}),
+            requests.wrap("requests"),
             "execute batch update",
             if self == Self::Document {
-                SdkFields::Editor(&[("replies", Output)])
+                SdkFields::JsonSource
             } else {
                 SdkFields::Editor(&[("replies", Length)])
             },
         )?;
+        if self == Self::Document {
+            return print_document_batch(file, data.as_str().unwrap_or_default());
+        }
         let expression = match self {
-            Self::Document => "response.data.replies",
             Self::Spreadsheet => {
                 "(await this.sheets.spreadsheets.batchUpdate({
           spreadsheetId,
@@ -372,11 +412,10 @@ impl Kind {
           requestBody: { requests }
         })).data.replies"
             }
-            Self::Script => unreachable!(),
+            Self::Document | Self::Script => unreachable!(),
         };
         check_data(&data, "execute batch update", expression)?;
-        // Docs prints the complete response, including a separate count on
-        // stderr. Sheets and Slides only expose replies?.length ?? 0.
+        // Sheets and Slides only expose replies?.length ?? 0.
         let replies = data
             .get_mut("replies")
             .map(Value::take)
@@ -385,18 +424,10 @@ impl Kind {
         let count = match &replies {
             Value::Array(rows) => rows.len().to_string(),
             Value::String(text) => text.encode_utf16().count().to_string(),
-            _ if self == Self::Document => js_field(&replies, "length"),
             _ if replies["length"].is_null() => "0".into(),
             _ => js_label(&replies["length"]),
         };
-        if self == Self::Document {
-            eprintln!("Batch update applied to {file} ({count} replies)");
-            let mut output = json!({"documentId":file});
-            output["replies"] = replies;
-            println!("{}", js_json(&output, true));
-        } else {
-            println!("Batch update applied to {file}\n  Replies: {count}");
-        }
+        println!("Batch update applied to {file}\n  Replies: {count}");
         Ok(())
     }
 

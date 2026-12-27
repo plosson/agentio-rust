@@ -40,7 +40,7 @@ pub(super) fn validate(a: &Args) -> Result<()> {
     if matches!(a.path.get(1).map(String::as_str), Some("update" | "append")) {
         if let Some(raw) = a.get("values-json").filter(|s| !s.is_empty()) {
             let v = parse_input(raw, "JSON values")?;
-            if !v.is_array() {
+            if !v.value.is_array() {
                 return Err(invalid("Invalid JSON values: JSON must be a 2D array"));
             }
         } else if a.pos.len() < 3 {
@@ -174,7 +174,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                 &query(&values, &params),
                 Value::Null,
                 "get values",
-                SdkFields::Object(&["range", "values"]),
+                SdkFields::Editor(&[("range", Display), ("values", Display)]),
             )?;
             workspace::check_data(&v, "get values", "response.data.range")?;
             let rows = items(&v, "values");
@@ -230,6 +230,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                             .collect::<Vec<_>>())
                         .collect::<Vec<_>>()
                 )
+                .into()
             } else {
                 return Err(invalid("No values provided"));
             };
@@ -253,7 +254,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                 api,
                 method,
                 &query(&url, &params),
-                json!({"values":rows}),
+                rows.wrap("values"),
                 &format!("{op} values"),
                 SdkFields::Editor(if append {
                     &[("updates", Object(UPDATED))]

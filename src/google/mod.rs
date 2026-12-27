@@ -185,7 +185,7 @@ impl<'a> Client<'a> {
         method: &str,
         path: &str,
         token: &str,
-        payload: Value,
+        payload: impl services::JsonBody,
         fields: SdkFields<'_>,
     ) -> Result<ureq::http::Response<Value>> {
         let url = format!("{}{path}", self.base);

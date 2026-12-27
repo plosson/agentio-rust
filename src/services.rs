@@ -149,13 +149,29 @@ pub(crate) fn http_agent(timeout: impl Into<Option<Duration>>) -> ureq::Agent {
         .into()
 }
 
+/// Most commands construct JSON directly. Editors also accept JSON input
+/// containing escaped UTF-16 units that cannot be stored in a Rust string.
+pub(crate) trait JsonBody {
+    fn json_body(&self) -> Option<String>;
+}
+impl JsonBody for Value {
+    fn json_body(&self) -> Option<String> {
+        (!self.is_null()).then(|| js_json(self, false))
+    }
+}
+impl JsonBody for JsonDocument {
+    fn json_body(&self) -> Option<String> {
+        (!self.value.is_null()).then(|| self.render(false))
+    }
+}
+
 /// Follow fetch-style redirects only for callers that opt in. A single
 /// deadline covers the entire chain, including the final response body.
 pub(crate) fn request_following_redirects(
     method: &str,
     raw: &str,
     token: Option<&str>,
-    body: &Value,
+    body: &impl JsonBody,
     accept: &str,
     timeout: Duration,
     max_redirects: usize,
@@ -281,7 +297,7 @@ pub(crate) fn request_with(
     method: &str,
     url: &str,
     token: Option<&str>,
-    body: &Value,
+    body: &impl JsonBody,
     accept: &str,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     macro_rules! auth {
@@ -294,20 +310,25 @@ pub(crate) fn request_with(
             }
         }};
     }
-    match method {
-        "GET" => auth!(agent.get(url)).call(),
-        "PUT" => auth!(agent.put(url))
+    let payload = if matches!(method, "POST" | "PUT" | "PATCH") {
+        body.json_body()
+    } else {
+        None
+    };
+    match (method, payload.as_deref()) {
+        ("GET", _) => auth!(agent.get(url)).call(),
+        ("PUT", data) => auth!(agent.put(url))
             .header("Content-Type", "application/json")
-            .send(js_json(body, false).as_bytes()),
-        "POST" if body.is_null() => auth!(agent.post(url)).send_empty(),
-        "POST" => auth!(agent.post(url))
+            .send(data.unwrap_or("null").as_bytes()),
+        ("POST", None) => auth!(agent.post(url)).send_empty(),
+        ("POST", Some(data)) => auth!(agent.post(url))
             .header("Content-Type", "application/json")
-            .send(js_json(body, false).as_bytes()),
-        "PATCH" if body.is_null() => auth!(agent.patch(url)).send_empty(),
-        "PATCH" => auth!(agent.patch(url))
+            .send(data.as_bytes()),
+        ("PATCH", None) => auth!(agent.patch(url)).send_empty(),
+        ("PATCH", Some(data)) => auth!(agent.patch(url))
             .header("Content-Type", "application/json")
-            .send(js_json(body, false).as_bytes()),
-        "DELETE" => auth!(agent.delete(url)).call(),
+            .send(data.as_bytes()),
+        ("DELETE", _) => auth!(agent.delete(url)).call(),
         _ => return Err(invalid("Unsupported HTTP method")),
     }
     .map_err(|e| {

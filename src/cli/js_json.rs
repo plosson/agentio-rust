@@ -92,6 +92,15 @@ pub(crate) fn json_depth_ok(bytes: &[u8]) -> bool {
 /// number literals as infinities, which JSON.stringify then writes as null.
 /// Do not use this for numbers that will participate in calculations.
 pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
+    json_with_overflow(raw, false)
+}
+
+// String(cell) prints infinities, whereas JSON.stringify replaces them with null.
+pub(super) fn json_for_display(raw: &str) -> serde_json::Result<Value> {
+    json_with_overflow(raw, true)
+}
+
+fn json_with_overflow(raw: &str, display: bool) -> serde_json::Result<Value> {
     let error = match parse_bounded(raw.as_bytes()) {
         Err(e) if e.to_string().starts_with("number out of range") => e,
         result => return result,
@@ -99,7 +108,8 @@ pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
 
     // Only retry on overflow. Ask serde for each complete string or number
     // token so digits in keys, escaped strings and malformed numbers are safe.
-    let mut normalized = raw.as_bytes().to_vec();
+    let mut normalized = String::new();
+    let mut copied = 0;
     let mut offset = 0;
     while let Some(next) = raw[offset..].find(|c: char| matches!(c, '"' | '-' | '0'..='9')) {
         let start = offset + next;
@@ -111,16 +121,26 @@ pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
         let token = token.get();
         offset = start + token.len();
         if !token.starts_with('"') && token.parse::<f64>().is_ok_and(f64::is_infinite) {
-            // The shortest overflowing literal (1e309) has five bytes.
-            // Keep columns stable for any later syntax error.
-            normalized[start..start + 4].copy_from_slice(b"null");
-            normalized[start + 4..offset].fill(b' ');
+            normalized.push_str(&raw[copied..start]);
+            copied = offset;
+            if display {
+                normalized.push_str(if token.starts_with('-') {
+                    r#""-Infinity""#
+                } else {
+                    r#""Infinity""#
+                });
+            } else {
+                // Keep columns stable for any later syntax error.
+                normalized.push_str("null");
+                normalized.extend(std::iter::repeat_n(' ', token.len() - 4));
+            }
         }
     }
-    if normalized == raw.as_bytes() {
+    if copied == 0 {
         return Err(error);
     }
-    parse_bounded(&normalized)
+    normalized.push_str(&raw[copied..]);
+    parse_bounded(normalized.as_bytes())
 }
 
 /// Enumerable fields copied by JavaScript object spread. Arrays and

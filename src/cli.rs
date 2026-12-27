@@ -705,6 +705,8 @@ pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
 mod json_error;
 pub use json_error::json_error;
 
+mod json_document;
+pub(crate) use json_document::Document as JsonDocument;
 mod js_json;
 pub(crate) use js_json::{
     JsKey, index as js_index, js_json, js_object_fields, json_depth_ok, json_for_output,

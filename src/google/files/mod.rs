@@ -10,11 +10,11 @@ mod slides;
 
 use super::field_or as file_label;
 
-fn parse(s: &str) -> Result<Value> {
+fn parse(s: &str) -> Result<JsonDocument> {
     parse_input(s, "JSON")
 }
-fn parse_input(raw: &str, label: &str) -> Result<Value> {
-    json_for_output(raw).map_err(|err| {
+fn parse_input(raw: &str, label: &str) -> Result<JsonDocument> {
+    JsonDocument::parse(raw, false).map_err(|err| {
         invalid(format!(
             "Invalid {label}: {}",
             services::json_parse_error(raw, &err)

@@ -2,7 +2,7 @@
 //! strings and restore their escapes only when writing a JSON document.
 use super::*;
 
-pub(super) struct Document {
+pub(crate) struct Document {
     pub value: Value,
     encoded: bool,
 }
@@ -40,6 +40,48 @@ impl Document {
                 })
             }
         }
+    }
+
+    /// Keep the string encoding when embedding the input in a request.
+    pub fn map(mut self, build: impl FnOnce(Value) -> Value) -> Self {
+        self.value = build(self.value);
+        self
+    }
+
+    pub fn wrap(self, field: &str) -> Self {
+        self.map(|value| {
+            let mut object = serde_json::json!({});
+            object[field] = value;
+            object
+        })
+    }
+
+    /// The caller prints these fields as plain text, never sends them back.
+    pub fn for_display(raw: &str) -> serde_json::Result<Value> {
+        let clean = encode(raw, true);
+        super::js_json::json_for_display(clean.as_deref().unwrap_or(raw))
+    }
+
+    /// Convert a field name used in a plain-text summary, including NUL.
+    pub fn display(&self, text: &str) -> String {
+        if !self.encoded {
+            return text.to_owned();
+        }
+        let mut parts = text.split('\0');
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            if let Some(tail) = part.strip_prefix('!') {
+                out.push('\0');
+                out.push_str(tail);
+            } else if matches!(hex_unit(part), Some(0xd800..=0xdfff)) {
+                out.push(char::REPLACEMENT_CHARACTER);
+                out.push_str(&part[4..]);
+            } else {
+                out.push('\0');
+                out.push_str(part);
+            }
+        }
+        out
     }
 
     pub fn preview(&mut self, text: &str, limit: usize, structured: bool) -> String {
