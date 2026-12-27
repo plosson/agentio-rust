@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -20,6 +21,21 @@ function run(cmd:string[],args:string[]){
   assert(!JSON.stringify(result).includes("dummy-"));
   return result;
 }
+async function checkDashboard(rows:Record<string,any[]>){
+  const report=(cmd:string[])=>withDashboard(cmd,async(base,cookie)=>{
+    const res=await fetch(base+"status",{headers:{cookie},signal:AbortSignal.timeout(60000)});
+    assert.equal(res.status,200);
+    const value=await res.json();
+    assert(!JSON.stringify(value).includes("dummy-"));
+    for(const [id,entries] of Object.entries(rows)){
+      assert.deepEqual(value.services[id].map(row=>row.status),entries.map(row=>row.status),id);
+    }
+    return value;
+  });
+  const expected=await report(reference);
+  assert.deepEqual(await report(rust),expected);
+  console.log(Object.values(rows).flat().length+" offline dashboard rows matched Bun");
+}
 const commands=["jira projects","confluence spaces","falco customers list","spotify account","dropbox list","revolut accounts"];
 const args=["status","--json"];
 const expected=run(reference,args),actual=run(rust,args);
@@ -30,6 +46,7 @@ for(const id of services){
   assert.deepEqual(JSON.parse(actual.out).services[id],rows[id],id+" "+JSON.stringify(JSON.parse(actual.out).services[id])+" vs "+JSON.stringify(rows[id]));
 }
 assert.deepEqual(actual,expected);
+await checkDashboard(rows);
 for(const command of commands){
   const args=command.split(" ");
   const expected=run(reference,args);
@@ -118,6 +135,7 @@ for(const flags of [args,["status"]]){
   const expected=run(reference,flags);
   assert.equal(expected.code,0,expected.err);
   assert.deepEqual(run(rust,flags),expected);
+  if(flags===args)await checkDashboard(JSON.parse(expected.out).services);
 }
 for(const profile of ["p3","p4"]){
   const cmd=["chatgpt","ask","test","--profile",profile];
@@ -149,6 +167,7 @@ const mixed=run(reference,args);
 assert.equal(mixed.code,0,mixed.err);
 assert.equal(Object.values(JSON.parse(mixed.out).services).flat().length,all.length*4);
 assert.deepEqual(run(rust,args),mixed);
+await checkDashboard(JSON.parse(mixed.out).services);
 console.log("Matched "+all.length*4+" incomplete and malformed profiles in one status report");
 
 // Imported entries can predate validation. A broken name must not hide

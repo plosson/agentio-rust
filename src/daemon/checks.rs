@@ -333,6 +333,7 @@ impl UsageReports {
 #[derive(Default)]
 pub(super) struct Queue {
     profiles: VecDeque<(Report, Request)>,
+    pub(super) progressed: bool,
     // A provider can invalidate the original token as soon as it receives
     // a refresh. Retain only that exchange after logout, never the report.
     finishing: Vec<refresh::Job>,
@@ -359,7 +360,10 @@ impl Queue {
             return;
         }
         match task {
-            Task::Profiles(report) => self.profiles.push_back((*report, req)),
+            Task::Profiles(report) => {
+                self.profiles.push_back((*report, req));
+                self.progressed = true;
+            }
             Task::Usage(sid) => self.usage.waiting.push((sid, req)),
         }
     }
@@ -387,6 +391,7 @@ impl State {
         path: &Path,
         keepalive: &keepalive::Keepalive,
     ) {
+        self.checks.progressed = false;
         self.checks.usage.poll(&self.admin, path);
         if let (Some(data), Some(password)) = (&mut self.data, self.admin.password()) {
             let mut dirty = false;
@@ -419,6 +424,8 @@ impl State {
                 );
                 continue;
             }
+            let previous = std::mem::discriminant(&report.step);
+            let remaining = report.rows.len();
             match report.poll(self, home, path, keepalive) {
                 Err(e) => respond(req, error_response(e)),
                 Ok(()) if report.done() => respond(
@@ -428,7 +435,11 @@ impl State {
                         report.finish(self.data.as_ref().unwrap(), &self.extensions),
                     ),
                 ),
-                Ok(()) => self.checks.profiles.push_back((report, req)),
+                Ok(()) => {
+                    self.checks.progressed |= previous != std::mem::discriminant(&report.step)
+                        || remaining != report.rows.len();
+                    self.checks.profiles.push_back((report, req));
+                }
             }
         }
     }

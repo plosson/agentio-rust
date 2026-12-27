@@ -653,7 +653,11 @@ pub fn run(
         }) {
             pending.remove(i)
         } else {
-            let interval = if state.refresh.running.is_empty()
+            // A report may need several loop iterations per profile. Give
+            // each new step one quick poll, then back off for slow providers.
+            let interval = if state.checks.progressed {
+                1
+            } else if state.refresh.running.is_empty()
                 && !state.admin.verifying()
                 && !state.checks.active()
                 && !edits.active()

@@ -507,6 +507,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 ### Known differences and verification limits
 
 - The Rust dashboard and its connection guide show the Cargo installation command. Picsi requires manual token entry. Some interactive flows require explicit flags.
+- The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
 - Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.
 - Slack live downloads and workspace-specific scope errors remain unverified.
 - Spotify live account authorization and device behavior remain unverified. Some validation and error paths differ from Bun.

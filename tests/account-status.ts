@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {encryptVault} from "../../src/vault/crypto";
@@ -34,7 +35,7 @@ for(const service of services){
       service==="falco"?{...common,organizationId:"org"}:
       service==="jev"?{apiKey:token,model:name==="modelNumber"?123:name==="customModel"?"custom":undefined}:
       service==="picsi"?{token:name==="paddedSession"?"\ufeff"+token+"\ufeff":name==="invalidSession"?"\u0085"+token:token}:
-      service==="higgsfield"?{key:token}:
+      service==="higgsfield"?{key:name==="bom"?token:"fixture-id:"+token}:
       service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
         name==="legacy"?"Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)":
         name==="numericYear"?2020:
@@ -59,7 +60,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     "/ex/confluence/cloud/wiki/api/v2/spaces":"confluence","/user":"github","/api/auth.test":"slack","/2/users/get_current_account":"dropbox"}[path];
   const auth=credential!;
   const name=auth.split("-").at(-1)!;
-  const prefix=service==="picsi"?"":service==="higgsfield"?"Key ":"Bearer ";
+  const prefix=service==="picsi"?"":service==="higgsfield"?(name==="bom"?"Key ":"Key fixture-id:"):"Bearer ";
   assert.equal(auth,prefix+"synthetic-"+service+"-"+name);
   if(name==="expired")throw Error("Expired Spotify grant reached provider");
   if(name==="emptyIdentity")return Response.json({display_name:"",id:""});
@@ -109,6 +110,39 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json({email:value,account_type:{".tag":value}});
 }});
 const hub="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"fixture"})).toString("base64url")+".demo";
+const reference=["bun","--preload","./tests/account-status-preload.ts","../src/index.ts"];
+const probe=[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"];
+const fixture={...env,JEV_FIXTURE:server.url.origin+"/v1/systemone",HF_TEST_ORIGIN:server.url.origin,
+  FALCO_FIXTURE:server.url.origin,PICSI_FIXTURE:server.url.origin,STATUS_PORT:String(server.port),
+  SLACK_FIXTURE:server.url.origin,SPOTIFY_AUTH_FIXTURE:server.url.origin,REVOLUT_FIXTURE:server.url.origin};
+function dashboard(cmd:string[]){
+  return withDashboard(cmd,async(base,cookie)=>{
+    async function report(route:string){
+      calls=[];
+      const res=await fetch(base+route,{headers:{cookie},signal:AbortSignal.timeout(45000)});
+      assert.equal(res.status,200,route);
+      const value=await res.json();
+      assert(!JSON.stringify(value).includes("synthetic-"),route);
+      return {value,calls};
+    }
+    const skipped=await report("status?test=false");
+    assert.equal(skipped.calls.length,0);
+    const tested=await report("status");
+    const individual=[];
+    for(const id of services){
+      const rows=tested.value.services[id];
+      assert.equal(rows.length,cases(id).length,id);
+      for(const name of ["normal","denied"]){
+        const result=await report("profiles/"+id+"/"+name+"/status");
+        assert.equal(result.value.profile,name);
+        assert.equal(result.value.status,rows.find(row=>row.profile===name).status,id);
+        assert(result.calls.length>0,id+" "+name);
+        individual.push(result);
+      }
+    }
+    return {skipped,tested,individual};
+  },fixture);
+}
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
@@ -118,12 +152,9 @@ try{
     const args=["status",...flags];
     async function run(native:boolean){
       calls=[];
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:
-        ["bun","--preload","./tests/account-status-preload.ts","../src/index.ts",...args];
-      const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?hub:"",STATUS_ARGS:JSON.stringify(args),
-        JEV_FIXTURE:server.url.origin+"/v1/systemone",HF_TEST_ORIGIN:server.url.origin,
-        FALCO_FIXTURE:server.url.origin,PICSI_FIXTURE:server.url.origin,
-        STATUS_PORT:String(server.port),SLACK_FIXTURE:server.url.origin,SPOTIFY_AUTH_FIXTURE:server.url.origin,REVOLUT_FIXTURE:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
+      const cmd=native?probe:[...reference,...args];
+      const child=Bun.spawn(cmd,{env:{...fixture,AGENTIO_TOKEN:remote?hub:"",STATUS_ARGS:JSON.stringify(args)},
+        stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
       const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
       const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       assert.equal(code,0,err);
@@ -151,4 +182,16 @@ try{
     count+=profiles.length;
   }
   console.log(count+" local and hub account status rows matched for "+services.join(", "));
+  const expected=await dashboard(reference);
+  const actual=await dashboard(probe);
+  // An imported key without the id:secret delimiter has no public identifier.
+  // Bun prints its first eight characters. Rust deliberately hides them.
+  for(const key of ["skipped","tested"] as const){
+    const row=(report:typeof actual)=>report[key].value.services.higgsfield.find(r=>r.profile==="bom");
+    assert.equal(row(expected).account,"key syntheti…");
+    assert(!Object.hasOwn(row(actual),"account"));
+    delete row(expected).account;
+  }
+  for(const key of ["skipped","tested","individual"] as const)assert.deepEqual(actual[key],expected[key],key);
+  console.log(2*profiles.length+expected.individual.length+" dashboard rows and provider requests checked against Bun, including malformed key redaction");
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
