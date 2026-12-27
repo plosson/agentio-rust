@@ -1,3 +1,7 @@
+use crate::services::fields::{
+    Fields,
+    Shape::{Keep, Length, Object, Output, Rows},
+};
 use crate::{cli::*, google::text, profiles, services::encode_component};
 use serde_json::{Value, json};
 
@@ -40,7 +44,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     };
     let authority = &uri[url::Position::BeforeHost..url::Position::AfterPort];
     let mut info = format!("Connected to {authority} (apple-notes-api {version})");
-    match client.request("GET", "/v1/folders", Value::Null) {
+    match client.request("GET", "/v1/folders", Value::Null, &[("folders", Length)]) {
         Ok(data) => {
             let count = collection_length(&data["folders"]);
             let suffix = if count.as_ref().and_then(Value::as_f64) == Some(1.) {
@@ -72,7 +76,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let key = js_field(c, "apiKey");
     let client = Client::probe(c, &key)?;
-    client.request("GET", "/v1/folders", Value::Null)?;
+    client.request("GET", "/v1/folders", Value::Null, &[])?;
     Ok(client.base.into())
 }
 
@@ -256,5 +260,38 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         path.push('/');
         path.push_str(&encode_component(id))
     }
-    output::print(a, op, client.request(method, &path, payload)?)
+    const SUMMARY: Fields = &[
+        ("id", Keep),
+        ("name", Keep),
+        ("folder", Keep),
+        ("created", Keep),
+        ("modified", Keep),
+    ];
+    let fields: Fields = match op {
+        "delete" => &[("id", Keep)],
+        "create" | "update" => &[("note", Object(SUMMARY))],
+        "folders" if a.has("json") => &[("folders", Output)],
+        "folders" => &[(
+            "folders",
+            Rows(&[("id", Keep), ("name", Keep), ("account", Keep)]),
+        )],
+        "list" | "search" if a.has("json") => &[("notes", Output)],
+        "list" | "search" => &[("notes", Rows(SUMMARY))],
+        "get" if a.has("json") => &[("note", Output)],
+        "get" => &[(
+            "note",
+            Object(&[
+                ("id", Keep),
+                ("name", Keep),
+                ("folder", Keep),
+                ("created", Keep),
+                ("modified", Keep),
+                ("body", Keep),
+                ("bodyHtml", Keep),
+                ("bodyMarkdown", Keep),
+            ]),
+        )],
+        _ => unreachable!(),
+    };
+    output::print(a, op, client.request(method, &path, payload, fields)?)
 }

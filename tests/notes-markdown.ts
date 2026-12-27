@@ -166,4 +166,23 @@ for(const marker of ["*","_"]){
    }
  }
 }
+// Code copied from a nested document may be less indented than its fence.
+for (const fence of ["~~~", "\u0060\u0060\u0060"]) {
+  for (const indent of ["", " ", "  ", "   "]) {
+    for (const line of ["x", " x", "  x", "   x", "    x", "\tx", " \tx", "  <a>&", "  one\n two\n   three"]) {
+      const block = indent+fence+"ts\n"+line+"\n"+indent+fence;
+      cases.add(block);
+      cases.add("Before\n\n"+block+"\n\nAfter");
+    }
+  }
+}
+for(const indent of [" ", "  ", "   "]) {
+  const ticks="\u0060".repeat(3);
+  const open=indent+ticks+"rust";
+  for(const end of [ticks, " "+ticks, indent+ticks+" ", ticks+"\u0060", ""]){
+    for(const newline of ["\n","\r\n"]){
+      cases.add([open, "  line"," x","\ty",end].join(newline));
+    }
+  }
+}
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));

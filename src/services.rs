@@ -101,9 +101,16 @@ pub(crate) fn profile_base<'a>(credentials: &'a Value, service: &str) -> Result<
 
 /// A non-JSON response (for example a proxy's HTML error page) leaves the
 /// caller to interpret the status. Decode bytes like fetch().text() first.
-pub(crate) fn response_json(body: &mut ureq::Body, limit: u64) -> Option<Value> {
+pub(crate) fn response_json(
+    body: &mut ureq::Body,
+    limit: u64,
+    fields: fields::Fields,
+) -> Option<Value> {
     let bytes = body.with_config().limit(limit).read_to_vec().ok()?;
-    parse_bounded(fetch_text(&bytes).as_bytes()).ok()
+    let text = fetch_text(&bytes);
+    fields::Shape::Object(fields)
+        .read(text.trim_start_matches([' ', '\r', '\n', '\t']))
+        .ok()
 }
 
 pub fn encode_component(r: &str) -> String {

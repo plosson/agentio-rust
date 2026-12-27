@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
@@ -16,6 +17,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   assert.equal(req.headers.get("accept"),"application/json");
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
+  if(mode==="deep-note")return new Response('{"note":'+JSON.stringify(note).slice(0,-1)+',"attachments":'+"[".repeat(800)+"0"+"]".repeat(800)+"}}");
+  if(mode==="metadata"){
+    if(path==="/health")return metadataResponse({ok:true,platform:"darwin",version:3,extra:"@extra@"});
+    if(path==="/v1/folders")return metadataResponse({folders:[{id:"f",name:"Team",extra:"@extra@"}],extra:"@extra@"});
+    if(req.method==="DELETE")return metadataResponse({id:"removed",extra:"@extra@"});
+    const result={...note,extra:"@extra@"};
+    return metadataResponse({note:result,notes:[result],extra:"@extra@"});
+  }
+  if(mode==="metadata-error")return metadataResponse({error:"ValidationError",issues:{fieldErrors:{folder:["invalid"]},extra:"@extra@"},extra:"@extra@"},422);
   if(mode==="moved"){
     if(!u.search)return new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});
     return Response.json(req.method==="DELETE"?{id:"removed"}:{note});
@@ -76,6 +86,11 @@ async function compare(args:string[],scenario="",input="",ok=true){
   const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
   assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(key,"***")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(scenario==="metadata"&&args[0]==="update"){
+    assert.equal(actual.calls.length,1);
+    assert.equal(actual.calls[0][0],"PATCH");
+    assert.deepEqual(JSON.parse(actual.calls[0][3]),args.includes("--title")?{name:"Renamed"}:{folder:"Archive"});
+  }
   if(args.includes("interrupted")&&args[0]!=="profile")assert.equal(actual.calls.length,1);
   count++;
 }
@@ -88,6 +103,18 @@ for(const mode of ["missing","empty","PermissionDenied","NotesError","Unauthoriz
 for(const flags of [["--api-key"," "],["--url",""],["--url","file:///tmp"]])
   await compare([...setup,"--profile","bad",...flags],"","",false);
 const create=["create","--title"," Project "],update=["update",id];
+for(const flags of [[],["--json"]]){
+  for(const args of [[...update,"--folder","Archive"],[...update,"--title","Renamed"],create,["delete",id],["get",id],["list"],["folders"]])
+    await compare([...args,...flags],"metadata");
+  await compare([...update,"--folder","Bad",...flags],"metadata-error","",false);
+}
+await compare([...setup,"--profile","metadata"],"metadata");
+for(const format of ["text","html","markdown"])await compare(["get",id,"--format",format],"deep-note");
+await compare([...update,"--folder","Archive","--json"],"deep-note");
+for(const body of ["  ```js\n x\n  y\n  ```","   ```\n\tkeep\n   ```"]){
+  await compare([...create,"--body",body]);
+  await compare([...update,"--body",body]);
+}
 await compare([...setup,"--profile","version"],"version");
 for(const cmd of [["get",id],create,[...update,"--title","typed"],["folders"],["list"]]){
   await compare(cmd,"typed");

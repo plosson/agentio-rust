@@ -105,14 +105,35 @@ impl<'a> Client<'a> {
         }
     }
 
-    pub fn request(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Value,
+        fields: Fields,
+    ) -> Result<Value> {
         let base = self.base;
         let key = (path != "/health").then_some(self.key);
         let mut res=crate::services::request_following_redirects(method,&format!("{base}{path}"),key,&payload,"application/json",std::time::Duration::from_secs(60),crate::services::FETCH_REDIRECT_LIMIT)
             .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach the Notes server at {base}\nSuggestion: Check the URL, your network or Tailscale, and that the server is running on the Mac")))?;
         let status = res.status();
-        let data =
-            crate::services::response_json(res.body_mut(), 128 * 1024 * 1024).unwrap_or_default();
+        // A successful write can include the entire note and its attachments.
+        // Validate the response before trusting the summary, without treating
+        // unrelated metadata as a failed write or submitting it again.
+        let fields = if status.is_success() {
+            fields
+        } else {
+            &[
+                ("error", Keep),
+                ("message", Keep),
+                (
+                    "issues",
+                    Object(&[("formErrors", Keep), ("fieldErrors", Keep)]),
+                ),
+            ]
+        };
+        let data = crate::services::response_json(res.body_mut(), 128 * 1024 * 1024, fields)
+            .unwrap_or_default();
         if !status.is_success() {
             return Err(self.error(status.as_u16(), &data));
         }
@@ -126,7 +147,12 @@ impl<'a> Client<'a> {
     }
 
     pub fn health(&self) -> Result<String> {
-        let data = self.request("GET", "/health", Value::Null)?;
+        let data = self.request(
+            "GET",
+            "/health",
+            Value::Null,
+            &[("ok", Keep), ("platform", Keep), ("version", Keep)],
+        )?;
         let base = self.base;
         if data["ok"] != true || !data["platform"].is_string() {
             return Err(config(format!(

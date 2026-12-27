@@ -215,11 +215,49 @@ fn outside_tasks(input: &str, opts: Options) -> std::collections::HashSet<usize>
     outside
 }
 
-// CommonMark removes the opening fence's indentation from every code line.
-// Marked does this only for backticks. Move a tilde opener left without
-// changing the body or the surrounding list/quote markers.
+// CommonMark removes up to the opening indentation in columns. Marked
+// removes exactly that many whitespace characters, only when all are
+// present. Give the parser a space prefix to consume on affected lines,
+// keeping the original fence boundaries and the code itself intact.
+fn backtick_layout(block: &str, indent: usize, out: &mut String) {
+    let width = block.bytes().take_while(|&b| b == b'`').count();
+    let mut lines = block.split_inclusive('\n');
+    out.push_str(lines.next().unwrap());
+    for line in lines {
+        let marker = line.trim_start_matches(' ');
+        if line.len() - marker.len() <= 3
+            && marker.bytes().take_while(|&b| b == b'`').count() >= width
+            && marker
+                .trim_start_matches('`')
+                .trim_matches([' ', '\t', '\r', '\n'])
+                .is_empty()
+        {
+            out.push_str(line);
+            continue;
+        }
+        let count = line
+            .chars()
+            .take(indent)
+            .take_while(|&c| c != '\n' && c != '\r' && crate::cli::js_space(c))
+            .count();
+        let skip = if count == indent {
+            line.char_indices()
+                .nth(indent)
+                .map_or(line.len(), |(i, _)| i)
+        } else {
+            0
+        };
+        out.push_str(&"   "[..indent]);
+        out.push_str(&line[skip..]);
+    }
+}
+
+// Marked preserves all indentation within tilde fences.
 fn block_layout(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
-    if !input.contains(" ~~~") && !(input.contains('>') && input.contains("\n    ")) {
+    if !input.contains(" ~~~")
+        && !input.contains(" ```")
+        && !(input.contains('>') && input.contains("\n    "))
+    {
         return input.into();
     }
     let mut result = String::new();
@@ -238,6 +276,16 @@ fn block_layout(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
                 let start = input[..span.start].trim_end_matches(' ').len();
                 result.push_str(&input[cursor..start]);
                 cursor = span.start;
+            }
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)))
+                if items == 0 && quotes == 0 && input[span.start..].starts_with("```") =>
+            {
+                let indent = span.start - input[..span.start].trim_end_matches(' ').len();
+                if (1..=3).contains(&indent) {
+                    result.push_str(&input[cursor..span.start]);
+                    cursor = span.end;
+                    backtick_layout(&input[span], indent, &mut result);
+                }
             }
             // In a quoted list Marked keeps an indented sublist inside
             // the quote even if the continuation omits its '>' marker.
