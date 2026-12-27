@@ -317,7 +317,20 @@ for(const flow of ["qr","phone","bad-request","rate-overlimit","forbidden","feat
   pairing.push({flow,states});
   await pair.cancel();
 }
+const pairingCloses=[];
+for(const flow of ["qr","phone"]){
+  for(const code of [undefined,401,403,408,440]){
+    const pair=await plugin.pair("demo",flow==="qr"?{}:{phone:"33600000000"},fakeHost());
+    fake.last.emit("connection.update",{qr:"pending"});
+    await tick();
+    assert.equal(pair.status().state,"waiting");
+    fake.last.close(code);
+    await tick();
+    pairingCloses.push({flow,code,status:pair.status()});
+    await pair.cancel();
+  }
+}
 const blank=new Uint8Array(32);
 const node=generateRegistrationNode({registrationId:1,signedPreKey:{keyId:1,keyPair:{public:blank},signature:blank},signedIdentityKey:{public:blank}} as any,config);
 const companion={online:config.markOnlineOnConnect,deviceProps:Buffer.from(node.devicePairingData!.deviceProps!).toString("base64")};
-console.log(JSON.stringify({me,steps,connections,pairing,companion}));
+console.log(JSON.stringify({me,steps,connections,pairing,pairingCloses,companion}));

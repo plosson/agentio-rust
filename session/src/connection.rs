@@ -71,7 +71,12 @@ impl Connection {
     }
 
     fn disconnected(&mut self) {
-        if matches!(self.phase, Phase::Open) {
+        // The SDK emits Disconnected only for unexpected transport loss.
+        // A pending challenge belongs to the lost socket. PairSuccess clears
+        // link before the normal post-scan restart.
+        if self.link.is_some() {
+            self.phase = Phase::Stopped;
+        } else if matches!(self.phase, Phase::Open) {
             self.phase = Phase::Connecting;
         }
     }
@@ -88,15 +93,19 @@ impl Connection {
             }
             _ => None,
         };
+        self.close(cause)
+    }
+
+    fn close(&mut self, cause: Option<Terminal>) -> bool {
         self.phase = match cause {
             Some(
                 Terminal::Conflict(ConflictKind::DeviceRemoved)
                 | Terminal::StreamErrorCode(401)
                 | Terminal::ConnectFailure(Reason::LoggedOut | Reason::UnknownLogout),
             ) => Self::logged_out(),
-            Some(Terminal::Conflict(ConflictKind::Replaced) | Terminal::StreamErrorCode(440)) => {
-                Phase::Replaced
-            }
+            Some(
+                Terminal::Conflict(ConflictKind::Replaced) | Terminal::StreamErrorCode(409 | 440),
+            ) => Phase::Replaced,
             Some(
                 Terminal::ConnectFailure(Reason::AccountLocked) | Terminal::StreamErrorCode(403),
             ) => Self::forbidden(),
@@ -167,6 +176,15 @@ impl Connection {
                 Event::PairError(_) if self.link.is_some() => {
                     self.phase = Phase::Closed("WhatsApp pairing failed")
                 }
+                // Stream errors can arrive while the SDK is still retrying,
+                // without ever reaching the run-completion callback.
+                Event::StreamError(error) => match error.code.parse::<u16>() {
+                    Ok(code @ (401 | 403 | 409 | 440)) => {
+                        return self.close(Some(Terminal::StreamErrorCode(code)));
+                    }
+                    Ok(408) if self.link.is_some() => self.phase = Phase::Expired,
+                    _ => {}
+                },
                 Event::Disconnected(_) => self.disconnected(),
                 _ => {}
             },
@@ -238,9 +256,6 @@ impl Connection {
 #[test]
 fn reconnect_and_expire() {
     let mut c = Connection::default();
-    c.challenge(json!({"state":"pairing","qr":"private"}));
-    c.disconnected();
-    assert_eq!(c.status(false)["state"], "pairing");
     c.connected(Some("+123".into()));
     assert_eq!(
         c.status(true),
@@ -343,6 +358,7 @@ fn phone_link_survives_qr_rotation_until_open() {
             .error("sensitive diagnostic".into())
             .build(),
     );
+    c.disconnected();
     for stale in [&code, &exhausted, &failure] {
         c.event(stale);
         assert_eq!(c.status(false), json!({"state":"connecting"}));
@@ -370,4 +386,47 @@ fn resumed_device_keeps_account_during_reconnect() {
     c.connected(Some("+33600000000".into()));
     c.disconnected();
     assert_eq!(c.status(false), waiting);
+}
+
+#[test]
+fn transport_loss_invalidates_pending_links_and_allows_late_timeout() {
+    use whatsapp_rust::wacore::net::DisconnectReason;
+    use whatsapp_rust::wacore::types::events::{Disconnected, StreamError};
+    let lost = Event::Disconnected(
+        Disconnected::builder()
+            .reason(DisconnectReason::StreamEnded)
+            .build(),
+    );
+    let stream = |code: &str| Event::StreamError(StreamError::builder().code(code.into()).build());
+    for (link, key) in [(Link::Qr, "qr"), (Link::Phone, "code")] {
+        for timeout_first in [true, false] {
+            let mut c = Connection::pairing(link);
+            c.challenge(json!({"state":"pairing", (key):"private"}));
+            if timeout_first {
+                c.event(&stream("408"));
+            }
+            c.event(&lost);
+            c.challenge(json!({"state":"pairing", (key):"stale"}));
+            c.connected(None);
+            if !timeout_first {
+                assert_eq!(
+                    c.status(true),
+                    json!({"state":"closed","detail":"the connection closed (no code)"})
+                );
+                c.event(&stream("408"));
+            }
+            assert_eq!(c.status(true), json!({"state":"expired"}));
+        }
+    }
+    let mut c = Connection::default();
+    c.connected(Some("+123".into()));
+    c.event(&stream("408"));
+    c.event(&lost);
+    assert_eq!(c.status(false)["state"], "connecting");
+    c.connected(Some("+123".into()));
+    assert!(c.require_open(true).is_ok());
+    c.event(&stream("440"));
+    c.event(&lost);
+    assert_eq!(c.status(false)["state"], "replaced");
+    assert!(c.require_open(true).is_err());
 }

@@ -407,6 +407,7 @@ async fn run() -> Result<(), Failure> {
             &[
                 EventKind::LoggedOut,
                 EventKind::StreamReplaced,
+                EventKind::StreamError,
                 EventKind::ConnectFailure,
                 EventKind::PairingQrCode,
                 EventKind::PairingCode,

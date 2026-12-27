@@ -131,6 +131,42 @@ async fn check_companion(recording: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+fn check_pairing_closes(recording: &Value) {
+    use connection::{Connection, Link};
+    use whatsapp_rust::wacore::net::DisconnectReason;
+    use whatsapp_rust::wacore::types::events::{Disconnected, StreamError};
+    let cases = recording["pairingCloses"].as_array().unwrap();
+    assert_eq!(cases.len(), 10);
+    for case in cases {
+        let (link, key) = match s(case, "flow") {
+            "qr" => (Link::Qr, "qr"),
+            "phone" => (Link::Phone, "code"),
+            _ => panic!("unknown pairing method"),
+        };
+        let mut state = Connection::pairing(link);
+        state.challenge(json!({"state":"pairing", (key):"pending"}));
+        if let Some(code) = case["code"].as_u64() {
+            state.event(&Event::StreamError(
+                StreamError::builder().code(code.to_string()).build(),
+            ));
+        }
+        state.event(&Event::Disconnected(
+            Disconnected::builder()
+                .reason(DisconnectReason::StreamEnded)
+                .build(),
+        ));
+        let status = state.status(false);
+        // Translate worker status as the daemon does for pairing polls.
+        let actual = match s(&status, "state") {
+            "needs_pairing" | "closed" | "replaced" => {
+                json!({"state":"error","message":status["detail"]})
+            }
+            _ => status,
+        };
+        assert_eq!(actual, case["status"], "{case}");
+    }
+}
+
 fn check_pairing(recording: &Value) {
     use connection::{Connection, Link};
     use whatsapp_rust::pair_code::PairCodeRejection;
@@ -190,6 +226,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
     use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LoggedOut, StreamReplaced};
     check_companion(&recording).await?;
     check_pairing(&recording);
+    check_pairing_closes(&recording);
     let cases = recording["connections"].as_array().unwrap();
     assert_eq!(cases.len(), 4);
     for case in cases {
