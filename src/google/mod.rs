@@ -942,34 +942,54 @@ fn setup_choice(label: &str, choices: [(&str, &str); 2]) -> Result<String> {
     }))
 }
 
-// The SDK validates Chat access with a temporary OAuth client. Its refresh
-// is local to the probe. The vault receives the original sign-in grant.
-fn check_chat_access(credentials: &Value) -> Result<()> {
+// A Google SDK client can renew a grant for its own validation request.
+// Keep this separate from the profile lifecycle, which owns vault writes.
+// This also applies to the Chat access check before setup saves its grant.
+fn probe_access(id: &str, credentials: &Value, base: &str, path: &str) -> Result<Value> {
     use crate::lifecycle::Refresh;
-    let base = oauth_endpoint("https://chat.googleapis.com");
-    let probe =
-        |grant: &Value| {
-            Client::from_credentials("gchat", grant, base.trim_end_matches('/'))
-                .request_with_status("GET", "/v1/spaces?pageSize=1", Value::Null)
-        };
+    let access = access_field(id);
+    let camel = access == "accessToken";
+    let expiry = if camel { "expiryDate" } else { "expiry_date" };
+    let secret = if camel {
+        "refreshToken"
+    } else {
+        "refresh_token"
+    };
+    let renew = |c: &Value| refresh(c, Refresh::Forced, camel);
+    let probe = |grant: &Value| {
+        Client::from_credentials(id, grant, base).request_with_status("GET", path, Value::Null)
+    };
     let refreshed;
-    let grant = if Refresh::Local.due(credentials.get("expiryDate"), false) {
-        refreshed = refresh_camel(credentials, Refresh::Forced)?
-            .ok_or_else(|| config("No refresh token is set."))?;
+    let expiring =
+        js_truthy(&credentials[expiry]) && Refresh::Local.due(credentials.get(expiry), false);
+    let grant = if expiring || (!js_truthy(&credentials[access]) && js_truthy(&credentials[secret]))
+    {
+        refreshed = renew(credentials)?.ok_or_else(|| config("No refresh token is set."))?;
         &refreshed
     } else {
         credentials
     };
     match probe(grant) {
-        Ok(_) => Ok(()),
-        Err((401 | 403, error)) if !js_truthy(&grant["expiryDate"]) => {
-            let Some(retry) = refresh_camel(grant, Refresh::Forced)? else {
+        Ok(value) => Ok(value),
+        Err((401 | 403, error)) if !js_truthy(&grant[expiry]) => {
+            let Some(retry) = renew(grant)? else {
                 return Err(error);
             };
-            probe(&retry).map(|_| ()).map_err(|(_, e)| e)
+            probe(&retry).map_err(|(_, e)| e)
         }
         Err((_, error)) => Err(error),
     }
+}
+
+fn check_chat_access(credentials: &Value) -> Result<()> {
+    let base = oauth_endpoint("https://chat.googleapis.com");
+    probe_access(
+        "gchat",
+        credentials,
+        base.trim_end_matches('/'),
+        "/v1/spaces?pageSize=1",
+    )
+    .map(|_| ())
 }
 
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
@@ -1553,6 +1573,10 @@ pub fn validate(id: &str, c: &Value) -> Result<Option<Value>> {
         "gchat" => "https://chat.googleapis.com",
         _ => "https://www.googleapis.com",
     };
+    #[cfg(test)]
+    let endpoint = oauth_endpoint(host);
+    #[cfg(test)]
+    let host = endpoint.trim_end_matches('/');
     validate_at(id, c, host)
 }
 
@@ -1583,28 +1607,24 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<Option<Value>> {
             query("/drive/v3/files", &params)
         }
     };
-    let v = Client::from_credentials(id, c, base)
-        .request("GET", &path, Value::Null)
-        .map_err(|mut err| {
-            // Only status probes have fixed paths and queries. Other requests
-            // can include private search terms or resource names.
-            if err.1.starts_with("getaddrinfo ") {
-                err.1 = format!("request to {base}{path} failed, reason: {}", err.1);
+    let v = probe_access(id, c, base, &path).map_err(|mut err| {
+        // Only status probes have fixed paths and queries. Other requests
+        // can include private search terms or resource names.
+        if err.1.starts_with("getaddrinfo ") {
+            err.1 = format!("request to {base}{path} failed, reason: {}", err.1);
+        }
+        // A revoked grant needs a new login. Retrying it as a transient
+        // validation failure would trigger another OAuth exchange.
+        if err.1.contains("invalid_grant") || err.1.contains("Token has been expired or revoked") {
+            err.1 = "refresh token expired, re-authenticate".into();
+        }
+        for field in ["refreshToken", "refresh_token"] {
+            if let Some(secret) = c[field].as_str().filter(|s| !s.is_empty()) {
+                err.1 = err.1.replace(secret, "[redacted]");
             }
-            // A revoked grant needs a new login. Retrying it as a transient
-            // validation failure would trigger another OAuth exchange.
-            if err.1.contains("invalid_grant")
-                || err.1.contains("Token has been expired or revoked")
-            {
-                err.1 = "refresh token expired, re-authenticate".into();
-            }
-            for field in ["refreshToken", "refresh_token"] {
-                if let Some(secret) = c[field].as_str().filter(|s| !s.is_empty()) {
-                    err.1 = err.1.replace(secret, "[redacted]");
-                }
-            }
-            err
-        })?;
+        }
+        err
+    })?;
     let label = |value: &Value, fallback: &str| {
         if js_truthy(value) {
             value.clone()
@@ -1687,6 +1707,12 @@ mod comparison {
             json!({"retry":crate::status::retry(&result),"result":result})
         );
     }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_google_dashboard() {
+        compare("tests/google-dashboard.ts")
+    }
+
     #[test]
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_validation() {

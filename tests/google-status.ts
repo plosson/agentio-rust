@@ -282,7 +282,7 @@ try{
   assert(!rejected.detail.includes("synthetic-refresh")&&!rejected.detail.includes("test-secret"));
   status=403;
   body={error:{message:"Denied for synthetic-refresh"}};
-  const sanitized=await rust("gdrive",{accessToken:token,refreshToken:"synthetic-refresh"});
+  const sanitized=await rust("gdrive",{accessToken:token,refreshToken:"synthetic-refresh",expiryDate:Date.now()+3600000});
   assert.equal(sanitized.result.error,"Denied for [redacted]");
   body={error:{message:"Denied for "+token}};
   assert.equal((await rust("gmail",{access_token:token})).result.error,"Service returned HTTP 403");

@@ -81,6 +81,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 ### Dashboard status
 
+[Google status and renewal](../tests/google-dashboard.ts) compares both the CLI and the dashboard for all nine Google services. The local provider accepts replacement access tokens and rejects the original ones. The comparison covers missing access tokens, missing expiry dates, fresh and stale grants and revoked authorization. It checks request order, status rows and the decrypted vault after each report, including whether a temporary Google SDK renewal changed the saved grant.
+
 [Account status](../tests/account-status.ts) compares both daemons against the same local providers for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks aggregate reports with and without provider validation and individual reports for successful and denied requests. It compares the provider requests as well as the returned rows. The test explicitly checks one difference for malformed Higgsfield credentials. Rust omits the account label when there is no separator between the public ID and secret.
 
 [Offline status](../tests/offline-status.ts) compares dashboard reports for unreachable providers, SQL connection diagnostics, older account formats and incomplete profiles. [Profile probes](../tests/profile-probes.ts) cover eight more services with local providers. [Built-in status](../tests/builtin-status.ts) compares capabilities and missing or blank credentials across all 33 services. These tests exercise the daemon HTTP API using disposable vaults and do not authenticate with live accounts.
