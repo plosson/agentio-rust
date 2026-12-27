@@ -22,6 +22,9 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
   writeFileSync(home+"/vault.path",file);
   writeFileSync(file,seed,{mode:0o600});
   let name="",reject=false,challenge="";
+  // Exercise both the identity lookup and the first player command after
+  // refresh with the same header encoding as the CLI's imported profiles.
+  const access=(stage:string)=>stage+"-access"+(name==="writer"?"-éÿ":"");
   const calls:string[]=[];
   const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const u=new URL(req.url);
@@ -34,15 +37,15 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
         challenge=createHash("sha256").update(fields.get("code_verifier")!).digest("base64url");
         if(reject)return Response.json({error:"invalid_grant"},{status:400});
         // Short lifetime forces the daemon to refresh on the next command.
-        return Response.json({access_token:"initial-access",refresh_token:name==="reader"?123:"first-refresh",
+        return Response.json({access_token:access("initial"),refresh_token:name==="reader"?123:"first-refresh",
           expires_in:60,scope:"user-read-private user-read-playback-state"});
       }
       assert.equal(fields.get("grant_type"),"refresh_token");
       assert.equal(fields.get("refresh_token"),name==="reader"?"123":"first-refresh");
-      return Response.json({access_token:"fresh-access",expires_in:3600,
+      return Response.json({access_token:access("fresh"),expires_in:3600,
         ...(name==="reader"?{}:{refresh_token:"second-refresh"})});
     }
-    assert.equal(req.headers.get("authorization"),"Bearer "+(u.pathname==="/me"?"initial-access":"fresh-access"));
+    assert.equal(req.headers.get("authorization"),"Bearer "+access(u.pathname==="/me"?"initial":"fresh"));
     if(u.pathname==="/me")return Response.json({id:"next-"+name,display_name:"New account"});
     if(u.pathname==="/me/player/devices")return Response.json({devices:[{id:"studio",name:"Studio",type:"Computer",is_active:true}]});
     assert.equal(u.pathname,"/me/player/pause");
@@ -100,6 +103,7 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
         const renewed=await snapshot();
         assert(Date.parse(renewed.authorizedAt)>=start);
         assert.equal(renewed.userId,"next-"+name);
+        assert.equal(renewed.accessToken,access("initial"));
         assert.equal(renewed.refreshToken,profile.readOnly?123:"first-refresh");
         assert.equal(renewed.extra,"keep");
         assert.equal(renewed.readOnly,!!profile.readOnly);
@@ -109,7 +113,7 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
         assert.equal(rotated.authorizedAt,renewed.authorizedAt);
         assert.deepEqual(rotated.scopes,renewed.scopes);
         assert.equal(rotated.refreshToken,profile.readOnly?123:"second-refresh");
-        assert.equal(rotated.accessToken,"fresh-access");
+        assert.equal(rotated.accessToken,access("fresh"));
         await invoke(["spotify","player","pause","--profile",name],!profile.readOnly);
         assert.deepEqual(calls.map(s=>s.split("?")[0]),profile.readOnly?[]:["GET /me/player/devices","PUT /me/player/pause"]);
         const response=await fetch(url+"/v1/profiles/spotify/"+name+"/credentials?refresh=false",

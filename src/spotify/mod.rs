@@ -167,6 +167,12 @@ impl Api<'_> {
         #[cfg(test)]
         let url = auth::fixture_url(&url);
         let auth = format!("Bearer {}", self.token);
+        let auth = services::fetch_header(&auth).ok_or_else(|| {
+            Error(
+                "NETWORK_ERROR",
+                "Could not reach Spotify: Header 'Authorization' has invalid value".into(),
+            )
+        })?;
         let cover = method == "COVER";
         let original = if cover { "PUT" } else { method };
         let mut attempts = 0;
@@ -181,7 +187,7 @@ impl Api<'_> {
                             let req =
                                 $r.header("Accept", if cover { "*/*" } else { "application/json" });
                             let req = if authorized {
-                                req.header("Authorization", &auth)
+                                req.header("Authorization", auth.as_ref())
                             } else {
                                 req
                             };
@@ -199,6 +205,16 @@ impl Api<'_> {
                                 req
                             }
                         }};
+                    }
+                    // ureq requires ASCII authorization. Preserve Fetch's header bytes
+                    // while keeping redirects and the remaining timeout under fetch().
+                    if authorized && !auth.is_ascii() {
+                        let request = req!(hyper::Request::builder().method(verb).uri(url));
+                        return services::byte_auth::send(
+                            request,
+                            body.filter(|_| verb == original),
+                            client.config().timeouts().global,
+                        );
                     }
                     match (verb, body) {
                         ("GET", _) => req!(client.get(url)).call(),

@@ -13,16 +13,20 @@ const devices=[
 ];
 const song="spotify:track:one",episode="spotify:episode:two";
 let mode="",attempt=0;
-const calls:{method:string,path:string,auth:string|null,body:string}[]=[];
+const calls:{method:string,path:string,auth:string|null,body:string,type:string|null,accept:string|null}[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const body=await req.text();
-  calls.push({method:req.method,path:u.pathname+u.search,auth:req.headers.get("authorization"),body});
+  calls.push({method:req.method,path:u.pathname+u.search,auth:req.headers.get("authorization"),body,
+    type:req.headers.get("content-type"),accept:req.headers.get("accept")});
+  if(mode==="redirect"&&u.pathname==="/me/player/play"){
+    return Response.redirect(server.url.origin+"/moved",307);
+  }
   if(mode.startsWith("denied:")&&u.pathname==="/me")return Response.json({id:"owner"});
   if(mode.startsWith("denied:"))return new Response(mode.slice(7),{status:403});
   if(mode==="imported"){
     const bearer=req.headers.get("authorization");
-    if(bearer!=="Bearer 123456"&&bearer!=="Bearer legacy-token"){
+    if(bearer!=="Bearer 123456"&&bearer!=="Bearer legacy-token"&&bearer!=="Bearer fixture-éÿ"){
       return Response.json({error:{message:"Invalid access token"}},{status:401});
     }
     if(u.pathname==="/me")return Response.json({id:"owner",display_name:"Demo"});
@@ -48,6 +52,7 @@ try{
     viewer:{...common,accessToken:"fixture-viewer",readOnly:true},
     stale:{...common,accessToken:"fixture-old",refreshToken:"fixture-refresh",expiryDate:1,readOnly:false}};
   const imported=[
+    ["accent","fixture-éÿ",true],["wide","fixture-東京",false],
     ["numeric",123456,true],["single",["legacy-token"],true],
     ["missing",undefined,false],["null",null,false],["empty","",false],["disabled",false,false],
   ] as const;
@@ -85,6 +90,12 @@ try{
     if(mode==="imported"){
       const [,value,accepted]=imported.find(([name])=>command.includes(name))!;
       assert.equal(expected.status===0,accepted);
+      if(command.includes("wide")){
+        assert.deepEqual(expected.calls,[]);
+        assert.equal(JSON.parse(expected.out).code,"NETWORK_ERROR");
+        count++;
+        return;
+      }
       const target=command[0]==="account"?"/me":"/me/player/devices";
       assert.deepEqual(expected.calls.map(c=>c.path),[target]);
       assert.equal(expected.calls[0].auth,("Bearer "+String(value)).trim());
@@ -128,8 +139,12 @@ try{
       for(const p of params)assert.equal(p.get("device_id"),command.includes("Office")?"other":"desk + 1");
     }
     if(command[0]==="play"&&writes)assert.deepEqual(JSON.parse(sent[0].body),{uris:[song],position_ms:63000});
+    if(mode==="redirect"){
+      assert.equal(sent[1].path,"/moved");
+      assert.deepEqual({...sent[0],path:"/moved"},sent[1]);
+    }
     if(command[0]==="transfer"&&writes)assert.deepEqual(JSON.parse(sent[0].body),{device_ids:["phone"],play:true});
-    const token=command.includes("stale")?"new":command.includes("viewer")?"viewer":"demo";
+    const token=command.includes("stale")?"new":command.includes("viewer")?"viewer":command.includes("accent")?"éÿ":"demo";
     for(const request of playback)assert.equal(request.auth,"Bearer fixture-"+token);
     if(mode==="lost"){
       assert.match(expected.err,/Available devices:[\s\S]*Office/);
@@ -163,7 +178,7 @@ try{
   for(const [name] of imported){
     for(const op of ["account","devices"])await check([op,"--profile",name,"--json"],0,"imported");
   }
-  for(const name of ["demo","viewer","stale"]){
+  for(const name of ["demo","viewer","stale","accent"]){
     const profile=["--profile",name],allowed=name==="viewer"?0:1;
     await check(["queue",...profile,"add",song,episode],allowed*2);
     await check(["queue","add","-","--device","Office",...profile],allowed*2,"",song+"\r\n"+episode+"\n");
@@ -173,6 +188,11 @@ try{
     await check(["pause","--device","cafe",...profile],0);
   }
   const queue=["queue","add","--profile","demo"];
+  await check(["play",song,"--position","1:03","--profile","accent"],2,"redirect");
+  await check(["queue","add","--profile","accent",song],2,"retry");
+  await check(["queue","add","--profile","accent",song,episode],2,"lost");
+  await check(["playlist","replace",mix,song,"--yes","--profile","accent"],1);
+  await check(["playlist","delete",mix,"--yes","--profile","accent"],1);
   await check([...queue,song,episode,song],2,"lost");
   await check([...queue,song],1,"premium");
   await check([...queue,song],2,"retry");
