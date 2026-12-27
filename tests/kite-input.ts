@@ -155,6 +155,13 @@ async function check(command:string,input="",kind="invalid"){
    if(kind==="legacy"){assert.equal(b.status,5);assert(!b.calls.some(c=>c[0]==="POST"&&c[1].startsWith("/api/")))}
    if(kind==="invalid"){assert.equal(b.status,1);assert.equal(b.calls.length,1)}
    if(kind==="success"){assert.equal(b.status,0);assert(b.calls.some(c=>c[1].startsWith("/api/artifacts")))}
+   if(kind==="success" && /^canvas (resize|connect|disconnect|ops) /.test(command) && !command.includes("--dry-run")){
+     const writes=b.calls.filter(c=>c[0]==="POST" && c[1].startsWith("/api/"));
+     assert.equal(writes.length,1);
+     assert.equal(writes[0][1],"/api/artifacts/art_a/canvas/ops");
+     assert.equal(writes[0][2].baseVersion,4);
+     assert.equal(writes[0][2].ops.length,command.startsWith("canvas ops ")?2:1);
+   }
    if(kind==="denied"){assert.equal(b.status,2);assert.equal(b.calls.length,2)}
  }catch(e){failures++;console.error(command,JSON.stringify(b).slice(0,600),JSON.stringify(r).slice(0,600))}
 }
@@ -214,6 +221,10 @@ try{
    ["publish "+file+" --summary-file "+summary+" --description hi",""],
    ["canvas create - --description hi",'{"nodes":[],"edges":[]}'],
    ["canvas ops art_a - --dry-run",'{"baseVersion":3,"ops":[{"op":"delete","id":"n"}]}'],
+   ["canvas ops art_a -",'{"baseVersion":4,"ops":[{"op":"move","id":"n","x":1,"y":2},{"op":"delete","id":"m"}]}'],
+   ["canvas resize art_a n 320 140.5",""],
+   ["canvas connect art_a n m --label next --from-side right --to-side left --arrow end --dotted --base-version 4",""],
+   ["canvas disconnect art_a edge1 --base-version 4",""],
    ["canvas add art_a --doc art_a --width 316 --view preview --fill #fff --icon lucide:book",""],
    ["canvas update art_a n --icon-svg - --font-size 1e1","<svg></svg>"],
    ["canvas theme art_a --from - --grid dots",'{"node":{"fill":"#abc"}}'],

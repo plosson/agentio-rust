@@ -1,0 +1,47 @@
+# Built-in service command coverage
+
+The Docker audit of Agentio 3.61.1 at Rust revision `86d9827` with the expanded Kite cases exercised a successful path for each of the 405 service commands in [the catalog](../catalog.json). The reference was [Bun revision cfa5d7a](https://github.com/PLOSSON/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56).
+
+The CLI column counts commands run through the Rust executable. The fixture column counts commands run through the Rust test binary, which can route provider calls to local servers. Some fixtures call a handler directly after parsing its arguments. The Gmail export fixture runs in Chromium and checks text extracted from the resulting PDF.
+
+For this audit a disposable Docker build recorded canonical command names on successful handler returns. It skipped help and dry runs and counted `secrets exec` only when the child succeeded. The log covered 404 distinct commands. The separate PDF test covered `gmail export`. The counters existed only in the audit container. Run [check.sh](../check.sh) to execute the underlying suites.
+
+| Service | Commands | CLI | Fixture | Tests |
+| --- | ---: | ---: | ---: | --- |
+| chatgpt | 1 | 1 | 0 | [chatgpt.sh](../tests/chatgpt.sh) |
+| claude | 12 | 1 | 11 | [claude.ts](../tests/claude.ts), [artifact-cli.ts](../tests/artifact-cli.ts) |
+| confluence | 8 | 0 | 8 | [confluence.ts](../tests/confluence.ts) |
+| discourse | 3 | 3 | 0 | [discourse.ts](../tests/discourse.ts) |
+| dropbox | 11 | 0 | 11 | [dropbox.ts](../tests/dropbox.ts) |
+| elastic | 12 | 12 | 0 | [elastic.ts](../tests/elastic.ts) |
+| falco | 16 | 0 | 16 | [falco-cli.ts](../tests/falco-cli.ts), [falco-peppol.ts](../tests/falco-peppol.ts) |
+| gcal | 9 | 0 | 9 | [calendar.ts](../tests/calendar.ts) |
+| gchat | 9 | 0 | 9 | [chat.ts](../tests/chat.ts) |
+| gdocs | 7 | 0 | 7 | [docs.ts](../tests/docs.ts) |
+| gdrive | 15 | 0 | 15 | [drive.ts](../tests/drive.ts) |
+| github | 2 | 0 | 2 | [github.ts](../tests/github.ts) |
+| gmail | 19 | 0 | 19 | [gmail.ts](../tests/gmail.ts), [PDF test](../src/google/gmail/pdf.rs) |
+| gscript | 8 | 0 | 8 | [script.ts](../tests/script.ts) |
+| gsheets | 12 | 0 | 12 | [workspace.ts](../tests/workspace.ts) |
+| gslides | 7 | 0 | 7 | [workspace.ts](../tests/workspace.ts) |
+| gtasks | 12 | 0 | 12 | [tasks.ts](../tests/tasks.ts) |
+| higgsfield | 8 | 0 | 8 | [higgsfield.ts](../tests/higgsfield.ts) |
+| jev | 3 | 0 | 3 | [jev.ts](../tests/jev.ts) |
+| jira | 8 | 0 | 8 | [jira.ts](../tests/jira.ts) |
+| kite | 39 | 39 | 0 | [kite-cli.ts](../tests/kite-cli.ts), [kite-input.ts](../tests/kite-input.ts), [kite-service.ts](../tests/kite-service.ts) |
+| memory | 5 | 5 | 0 | [memory.ts](../tests/memory.ts) |
+| metube | 6 | 6 | 0 | [metube.ts](../tests/metube.ts) |
+| notes | 7 | 7 | 0 | [notes.ts](../tests/notes.ts) |
+| pagerio | 1 | 1 | 0 | [pagerio.ts](../tests/pagerio.ts) |
+| picsi | 2 | 0 | 2 | [picsi.ts](../tests/picsi.ts) |
+| recommand | 64 | 64 | 0 | [recommand.ts](../tests/recommand.ts) |
+| revolut | 17 | 0 | 17 | [revolut-cli.ts](../tests/revolut-cli.ts) |
+| rss | 3 | 3 | 0 | [rss.ts](../tests/rss.ts) |
+| secrets | 6 | 6 | 0 | [secrets.ts](../tests/secrets.ts), [secrets-exec.ts](../tests/secrets-exec.ts) |
+| slack | 24 | 0 | 24 | [slack.ts](../tests/slack.ts) |
+| spotify | 42 | 0 | 42 | [spotify-commands.ts](../tests/spotify-commands.ts) |
+| sql | 1 | 1 | 0 | [sql.ts](../tests/sql.ts) |
+| whatsapp | 6 | 6 | 0 | [whatsapp-cli.ts](../tests/whatsapp-cli.ts) |
+| **Total** | **405** | **155** | **250** | |
+
+This measures whether each command completed at least once with test data. It does not establish that every option, provider response, live grant or device works. The [dispatch tests](../tests/dispatch.ts) separately compare all commands with an empty vault and denied hub access. Profile management and global commands are outside the 405-command count.

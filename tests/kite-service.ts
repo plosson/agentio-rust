@@ -135,6 +135,13 @@ async function compare(args:string[],scenario=""){
     return {code,out,err,calls:calls.slice(),timedOut,saved};
   }
   const expected=await run(["bun","../src/index.ts"]),actual=await run(["./target/release/agentio"]);
+  if(args[1]==="delete" || (args[1]==="canvas" && args[2]==="versions" && args[3]!=="get")){
+    assert.equal(expected.code,0,expected.err);
+    const operation=args[1]==="delete"
+      ? ["DELETE","/api/artifacts/art_a?confirm=true"]
+      : ["GET","/api/artifacts/art_a/versions"];
+    assert.deepEqual(expected.calls.map(c=>c.slice(0,2)),[operation]);
+  }
   if(scenario.startsWith("library-"))assert.equal(expected.timedOut,false,scenario);
   cases++;
   try{assert.deepEqual(actual,expected)}
@@ -142,6 +149,9 @@ async function compare(args:string[],scenario=""){
 }
 try{
   for(const flags of [[],["--json"]]){
+    await compare(["kite","delete","art_a","--confirm",...flags]);
+    await compare(["kite","canvas","versions","art_a",...flags],"history-ok");
+    await compare(["kite","canvas","versions","list","art_a",...flags],"history-ok");
     for(const scenario of ["history-edges","history-old","history-bad","history-invalid"]){
       await compare(["kite","canvas","versions","get","art_a","1","--out",home+"/old.canvas",...flags],scenario);
     }
