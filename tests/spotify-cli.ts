@@ -28,6 +28,8 @@ const cases=[
   "library list --type invalid","library save spotify:local:example",
   "get abc","get abc --type track","get spotify:unknown:abc",
   "get spotify:local:abc","get https://example.test/track/abc",
+  "get 0123456789abcd --type local","get spotify:user:0123456789abcd --type user",
+  "get short --type user","get https://open.spotify.com/user/0123456789abcd --type user",
   "get spotify:artist:demo --type album","get https://open.spotify.com/track/id --type artist",
   "search demo --offset 999","search demo --limit 0","history --after invalid",
   "top artists --range invalid","player volume 101","player repeat invalid",
@@ -35,7 +37,12 @@ const cases=[
 ];
 const denied=["library save spotify:track:test","library remove spotify:album:test",
   "playlist create demo","playlist add demo spotify:track:id","playlist dedupe demo --dry-run",
-  "player pause","player volume 20","player transfer demo"];
+  "playlist update demo --name renamed","playlist remove demo spotify:track:id",
+  "playlist reorder demo --from 2 --to 1","playlist delete demo --yes",
+  "playlist replace demo spotify:track:id --yes",
+  "player pause","player volume 20","player transfer demo","player play","player next",
+  "player previous","player shuffle on","player repeat track","player seek 1:00",
+  "player queue add spotify:track:test"];
 let failed=0;
 for(const c of [...cases,...denied]) {
   const viewer=denied.includes(c);

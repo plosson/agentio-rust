@@ -679,6 +679,13 @@ try{
     for(const [kind,item] of Object.entries(catalog)){
       await check(["get"," 0123456789abcd ","--type",kind+"s",...flags],"payload:"+JSON.stringify(item));
     }
+    const user={id:"0123456789abcd",uri:"spotify:user:0123456789abcd",display_name:"Test",followers:{total:42}};
+    for(const kind of ["user","users","audio-features","Track"]){
+      await check(["get",user.id,"--type",kind,...flags],"payload:"+JSON.stringify(user));
+    }
+    await check(["get",user.id,"--type","local",...flags]);
+    await check(["get",user.uri,"--type","user",...flags]);
+    await check(["get",user.id,"--type","user",...flags],"forbidden");
     await check(["get",song,"--type","tracks",...flags]);
     await check(["get","short","--type","tracks",...flags]);
     for(const k of ["tracks","albums","shows","episodes","artists","playlists","audiobooks"])await check(["library","list","--type",k,...flags]);

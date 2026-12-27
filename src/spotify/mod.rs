@@ -333,7 +333,7 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
                 "Bare Spotify ID requires a known type: {s}\nSuggestion: Pass a URI (spotify:track:…) or an open.spotify.com URL, or use a command that implies the type"
             )));
         }
-        if !bare_id(s) || !valid_type(allowed[0]) {
+        if !bare_id(s) {
             return Err(invalid(format!("Malformed Spotify ID: {s}")));
         }
         (allowed[0].to_owned(), s.to_owned(), "ID")
@@ -359,6 +359,19 @@ fn path_id(id: &str) -> Result<&str> {
         return Err(invalid(format!("Malformed Spotify ID: {id}")));
     }
     Ok(id)
+}
+
+fn catalog_path(kind: &str, id: &str) -> Result<String> {
+    // The type supplied for a bare ID must stay within one resource segment.
+    if kind.is_empty()
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(invalid(format!("Malformed Spotify type: {kind}")));
+    }
+    let suffix = if kind.ends_with('s') { "" } else { "s" };
+    Ok(format!("/{kind}{suffix}/{id}"))
 }
 
 fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
@@ -502,24 +515,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             Ok(())
         }
         "get" => {
-            let input = a.arg(0)?.trim_matches(js_space);
-            // Bun accepts plural catalog resources for bare IDs and returns
-            // the unmodified item. URI and URL types still match exactly.
-            if let Some(resource) = a.get("type")
-                && resource.strip_suffix('s').is_some_and(valid_type)
-                && bare_id(input)
-            {
-                let path = format!("/{resource}/{input}");
-                let doc = api.projected_as("GET", &path, None, None)?;
-                if a.has("json") || !a.has("uris-only") {
-                    println!("{}", doc.render_part(&doc.value, true));
-                } else if js_truthy(&doc.value["uri"]) {
-                    println!("{}", doc.display(&js_field(&doc.value, "uri")));
-                }
-                return Ok(());
-            }
             let (k, id) = reference(
-                input,
+                a.arg(0)?,
                 &a.get("type")
                     .filter(|s| !s.is_empty())
                     .into_iter()
@@ -531,7 +528,19 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 ));
             }
             let id = path_id(&id)?;
-            let mut doc = api.document(&format!("/{k}s/{id}"))?;
+            let path = catalog_path(&k, id)?;
+            if !valid_type(&k) {
+                // A bare ID can name a resource without a catalog formatter.
+                // Keep all provider fields, including for plural types.
+                let doc = api.projected_as("GET", &path, None, None)?;
+                if a.has("json") || !a.has("uris-only") {
+                    println!("{}", doc.render_part(&doc.value, true));
+                } else if js_truthy(&doc.value["uri"]) {
+                    println!("{}", doc.display(&js_field(&doc.value, "uri")));
+                }
+                return Ok(());
+            }
+            let mut doc = api.document(&path)?;
             let result = detail(doc.value.take(), &k)?;
             output::document(a, &doc, &k, &result)
         }
@@ -557,6 +566,9 @@ fn identifiers_in_paths_and_request_data() {
         assert_eq!(path_id(value).unwrap(), value);
     }
     assert!(reference("invalid-bare-id-1234", &["track"]).is_err());
+    for kind in ["", "me/player", "users?query", "tracks#extra", "a%2Fb"] {
+        assert!(catalog_path(kind, "0123456789abcd").is_err());
+    }
 }
 
 #[test]
