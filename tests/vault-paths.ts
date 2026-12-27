@@ -37,6 +37,34 @@ async function exercise(cmd:string[]){
       delete env.AGENTIO_TOKEN;
     }
     assert(!existsSync(home+"/missing"));
+    // Discovery is optional. Only commands that need the current selection
+    // should surface a pointer read error, and only after argument parsing.
+    for(const mode of ["directory","bytes","stale","empty","corrupt"]){
+      rmSync(pointer,{force:true});
+      if(mode==="directory")mkdirSync(pointer);
+      if(mode==="bytes")writeFileSync(pointer,Buffer.concat([Buffer.from(home+"/bad"),Buffer.from([255,10])]));
+      if(mode==="stale")writeFileSync(pointer,home+"/missing\n");
+      if(mode==="empty")writeFileSync(pointer,"\ufeff \n");
+      if(mode==="corrupt"){
+        writeFileSync(home+"/corrupt","invalid");
+        writeFileSync(pointer,home+"/corrupt\n");
+      }
+      for(const args of [
+        ["unknown-service"],["unknown-service","--help"],["unknown-service","--bad"],
+        ["vault","status"],["vault","status","--json"],["status","--no-test","--json"],
+        ["profile","list"],["secrets","list","--json"],["vault","export","--all"],
+        ["gmail","profile","update","--profile","demo","--read-only"],
+        ["gmail","list","--help"],["gmail","list","--bad"],["gdocs","update","id"],
+        ["gdocs","update","id","--content","hi"],["jev","yesno","Q","--state","ok","--json"],
+        ["vault","set","absent"],["skill","--list"],["usage","--json"],["doctor"]
+      ])run(...args);
+      assert.equal(readFileSync(file,"utf8"),encrypted);
+      if(mode==="directory"){
+        run("vault","set",file,"--passphrase","incorrect fixture passphrase");
+        run("vault","set",file);
+        rmSync(pointer,{recursive:true});
+      }
+    }
     for(const path of ["\uFEFF"+file+" \r\n",file+"\u0085","\uFEFF\n"]){
       writeFileSync(pointer,path);
       status();

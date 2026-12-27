@@ -8,8 +8,35 @@ pub use crate::passphrase::get as stored_password;
 /// passkeys. The pointer is text shared with Bun, including its trim rules.
 /// Keep a missing file distinct from an existing, empty pointer.
 pub(crate) fn read_pointer(home: &Path) -> std::io::Result<String> {
-    let path = fs::read_to_string(home.join("vault.path"))?;
+    let bytes = fs::read(home.join("vault.path"))?;
+    let path = String::from_utf8_lossy(&bytes);
+    // Report a missing path as Bun decodes it, but never let damaged
+    // bytes select an existing file via replacement characters.
+    if matches!(path, std::borrow::Cow::Owned(_)) && Path::new(path.trim_matches(js_space)).exists()
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     Ok(path.trim_matches(js_space).to_owned())
+}
+
+#[test]
+fn malformed_pointer_cannot_select_an_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("vault-�");
+    let mut bytes = dir
+        .path()
+        .join("vault-")
+        .as_os_str()
+        .as_encoded_bytes()
+        .to_vec();
+    bytes.push(255);
+    fs::write(dir.path().join("vault.path"), bytes).unwrap();
+    assert_eq!(read_pointer(dir.path()).unwrap(), target.to_str().unwrap());
+    fs::write(&target, b"unrelated").unwrap();
+    assert_eq!(
+        read_pointer(dir.path()).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
 }
 
 // The schema version is a JSON number. Keep strings distinct from numbers.

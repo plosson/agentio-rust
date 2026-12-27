@@ -167,12 +167,12 @@ fn run(
                 Err(_) => routing::root(cat, args).map(|_| ()),
             };
         }
-        if home.join("vault.path").exists() {
-            return mcp::dynamic(
-                mcp::Backend::Local(&mut store::Store::open(home.clone(), &Args::default())?),
-                cat,
-                args,
-            );
+        // Local discovery is best effort too. Failure to load definitions
+        // leaves the root parser in charge of unknown commands and help.
+        if home.join("vault.path").exists()
+            && let Ok(mut store) = store::Store::open(home.clone(), &Args::default())
+        {
+            return mcp::dynamic(mcp::Backend::Local(&mut store), cat, args);
         }
     }
     if routing::route(cat, args)? {
@@ -214,12 +214,22 @@ fn run(
     // Discovery and dispatch must use the same token snapshot. A malformed
     // token still selects remote mode and reports its own configuration error.
     let remote = !matches!(hub, Ok(None));
-    let path = vault::read_pointer(&home).ok();
-    let path = path.as_deref().filter(|s| !s.is_empty());
+    // Keep a read failure until the command actually needs the pointer.
+    // Syntax, help and update input validation must retain precedence.
+    let selection = if remote {
+        Ok(None)
+    } else {
+        store::selected_path(&home).map(|p| p.filter(|s| !s.is_empty()))
+    };
+    let path = selection.as_ref().ok().and_then(|p| p.as_deref());
     let configured = remote || path.is_some_and(|p| Path::new(p).exists());
+    let unavailable = || match &selection {
+        Err(e) => Error(Error::PRE_ACTION_IO, e.1.clone()),
+        Ok(_) => no_vault(),
+    };
     if args.is_empty() || args == ["--"] {
         if !configured {
-            return Err(no_vault());
+            return Err(unavailable());
         }
         update::maybe(&[] as &[&str]);
         streams::help(cat["help"][""].as_str().unwrap());
@@ -232,7 +242,7 @@ fn run(
         }
         update::maybe(&options.path);
         if !configured {
-            return Err(no_vault());
+            return Err(unavailable());
         }
         eprintln!("Checking profile credentials...\n");
         return status::reauth(home, &options, cat);
@@ -241,7 +251,7 @@ fn run(
         let options = catalog::parse_hidden(cat, args)?;
         update::maybe(&options.path);
         if !configured {
-            return Err(no_vault());
+            return Err(unavailable());
         }
         if options.has("list") {
             println!("{}", catalog::skill(cat, "--list").unwrap());
@@ -279,7 +289,7 @@ fn run(
             );
             std::process::exit(1)
         }
-        return Err(no_vault());
+        return Err(unavailable());
     }
     let mut a = Args::parse(cat, args)?;
     // A replacement process must inherit the original, unread stdin.
@@ -294,7 +304,7 @@ fn run(
         })
         && a.path != ["daemon", "status"]
     {
-        return Err(no_vault());
+        return Err(unavailable());
     }
     if a.path == ["status"] {
         if a.has("json") {
@@ -317,7 +327,7 @@ fn run(
     }
     if external {
         if !configured {
-            return Err(no_vault());
+            return Err(unavailable());
         }
         return external::run(cat, home, &a, hub);
     }
@@ -392,13 +402,13 @@ fn run(
         return usage::report(Path::new(path), &a);
     }
     if a.path == ["doctor"] {
-        return status::doctor(&home, path, &a);
+        return status::doctor(&home, selection?.as_deref(), &a);
     }
     if a.path[0] == "daemon" {
         return daemon::run(&home, path, &a, cat, daemon_password);
     }
     if a.path == ["vault", "status"] {
-        return vault::status(&home, path, a.has("json"));
+        return vault::status(&home, selection?.as_deref(), a.has("json"));
     }
     if a.path == ["vault", "reset"] {
         if !confirm_wipe(
@@ -489,7 +499,13 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         1
     };
     if let Err(error) = run(&mut cat, args, daemon_password) {
-        let unlabelled = error.0 == "UNKNOWN_ERROR";
+        // Shared pre-action errors occur before the Jev action's exit override.
+        let failure = if error.0 == Error::PRE_ACTION_IO {
+            1
+        } else {
+            failure
+        };
+        let unlabelled = matches!(error.0, "UNKNOWN_ERROR" | Error::PRE_ACTION_IO);
         let code = error.public_code();
         let message = error.1;
         if code == "PROMPT_CLOSED" {

@@ -80,17 +80,19 @@ pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
     Error("UNKNOWN_ERROR", detail)
 }
 
+pub(crate) fn read_error(path: &Path, e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::IsADirectory {
+        Error(
+            "UNKNOWN_ERROR",
+            "EISDIR: illegal operation on a directory, read".into(),
+        )
+    } else {
+        file_error(path, "open", e)
+    }
+}
+
 pub(crate) fn input_bytes(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).map_err(|e| {
-        if e.kind() == io::ErrorKind::IsADirectory {
-            Error(
-                "UNKNOWN_ERROR",
-                "EISDIR: illegal operation on a directory, read".into(),
-            )
-        } else {
-            file_error(path, "open", e)
-        }
-    })
+    fs::read(path).map_err(|e| read_error(path, e))
 }
 
 pub(crate) fn input_file(path: impl AsRef<Path>) -> Result<String> {

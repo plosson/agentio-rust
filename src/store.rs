@@ -193,11 +193,11 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-fn selected_path(home: &Path) -> Result<Option<String>> {
+pub(crate) fn selected_path(home: &Path) -> Result<Option<String>> {
     match vault::read_pointer(home) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(paths::read_error(&home.join("vault.path"), e)),
     }
 }
 
@@ -232,16 +232,19 @@ pub(crate) fn select_vault(home: &Path, a: &Args) -> Result<()> {
             ),
         ));
     }
-    let previous = selected_path(home)?;
+    // Snapshot before prompting for the concurrency check, but verify the
+    // requested file before reporting errors reading the old selection.
+    let previous = selected_path(home);
     let pw = password(a, false)?;
     let _lock = writer_lock(home)?;
-    if selected_path(home)? != previous {
-        return Err(config("Vault changed while waiting for input"));
-    }
     let encoded = paths::input_file(&path)?;
     let data: Value = crypto::decrypt(encoded.trim_matches(js_space), &pw)
         .and_then(|plain| parse_bounded(&plain).ok())
         .ok_or_else(|| Error("AUTH_FAILED", format!("Could not decrypt {}\nSuggestion: Wrong passphrase, or the file is not an agentio vault",path.display())))?;
+    let previous = previous?;
+    if selected_path(home)? != previous {
+        return Err(config("Vault changed while waiting for input"));
+    }
     select_path(home, &path, &pw)?;
     if previous.as_deref().map(std::ffi::OsStr::new) == Some(path.as_os_str()) {
         println!("Vault unchanged: {}", path.display());
@@ -257,11 +260,7 @@ pub(crate) fn select_vault(home: &Path, a: &Args) -> Result<()> {
 
 pub fn reset(home: &Path, expected: Option<&str>) -> Result<()> {
     let _lock = writer_lock(home)?;
-    let current = match vault::read_pointer(home) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
+    let current = selected_path(home)?;
     if current.as_deref().filter(|s| !s.is_empty()) != expected {
         return Err(config("Vault changed while waiting for confirmation"));
     }
