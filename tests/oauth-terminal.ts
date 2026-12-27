@@ -28,6 +28,7 @@ const cases=[
   ["undo","codeX\x1f\r","code"],
   ["redo","code\x1f\x1e\r","code"],
   ["mid","ac\x1b[Db\r","abc"],
+  ["redraw","ac\x1b[D\x0cb\r","abc"],
   ["delete","demoXcode\x01\x06\x06\x06\x06\x1b[3~\r","democode"],
   ["unicode","dé🌍\x1b[D-\r","dé-🌍"],
   ["words","old value\x17code\r","old code"],
@@ -84,6 +85,7 @@ async function run(binary:string,[name,keys,expected]:readonly [string,string,st
     }
     assert.equal(await child.exited,0,binary+" "+name+" "+transcript.slice(-250));
     assert.equal(stage,2);
+    if(name==="redraw")assert.match(transcript,/\x1b\[1;1H\x1b\[0J[^\n]*Redirect URL \(or code\)/);
     const vault=JSON.parse(await decryptVault(readFileSync(home+"/vault.enc","utf8"),phrase));
     assert.deepEqual(vault.credentials.example[profile],{code:expected,label:"account"},binary+" "+name);
   }finally{child.kill()}

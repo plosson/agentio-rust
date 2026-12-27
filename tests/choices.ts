@@ -69,8 +69,9 @@ try{
    // Edit the actual database path using rxvt word navigation and deletion.
    const db=home+"/db"+index+".v2sqlite.ok";
    const editPath=home+"/db"+index+".sqlite\x1bOdv2\x1bOc.bad\x1bOd\x1b[3^\x7f\x1b[7$\x1b[8$.ok";
-   await choose(binary,"sql profile add --interactive --profile test"+index,
-     [["Database type","sQl\r"],["Database file path",editPath+"\r"]]);
+   const edited=await choose(binary,"sql profile add --interactive --profile test"+index,
+     [["Database type","sQl\r"],["Database file path",editPath+"\x02\x0c\x06\r"]]);
+   assert.match(edited,/\x1b\[1;1H\x1b\[0J[^\n]*Database file path/,"Ctrl+L must clear and redraw the question");
    assert(existsSync(db));
    const query=Bun.spawnSync([rust,"sql","query","SELECT 42 AS n","--profile","test"+index],{env:process.env});
    assert.equal(query.exitCode,0);

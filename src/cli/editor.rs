@@ -277,6 +277,7 @@ impl Line {
 /// block on the next key, even if a UTF-8 character spans two terminal reads.
 pub(crate) struct PendingPrompt {
     _restore: super::choice::Restore,
+    prompt: String,
     hidden_label: Option<String>,
     line: Line,
     partial: Zeroizing<Vec<u8>>,
@@ -308,6 +309,7 @@ impl PendingPrompt {
             eprint!("\x1b[s");
         }
         Ok(Self {
+            prompt: prompt.to_owned(),
             hidden_label,
             _restore: restore,
             line: Line::default(),
@@ -328,6 +330,7 @@ impl PendingPrompt {
         let mut input = self.partial.as_slice();
         let before = self.line.value.len();
         let mut append = self.line.cursor == before && self.line.sequence.is_empty();
+        let mut clear = false;
         let mut submitted = false;
         while let Some((&byte, rest)) = input.split_first() {
             match byte {
@@ -344,6 +347,7 @@ impl PendingPrompt {
                 break;
             }
             append &= matches!(byte, 32..=126 | 194..=244);
+            clear |= byte == 12 && self.line.sequence.is_empty();
             input = rest;
             self.line.key(byte, &mut input)?;
             if self.line.value.len() > 64 * 1024 {
@@ -357,6 +361,9 @@ impl PendingPrompt {
         self.partial.drain(..consumed);
         if self.hidden_label.is_none() {
             let mut output = io::stderr().lock();
+            if clear {
+                clear_visible(&mut output, &self.prompt)?;
+            }
             if append {
                 write!(output, "{}", &self.line.value[before..])?;
             } else {
@@ -606,6 +613,65 @@ fn prompt(label: &str, feedback: Feedback) -> Result<String> {
     }
 }
 
+// Ctrl+L clears the screen and establishes a new input origin. The next
+// redraw restores the edited line and its cursor without changing history.
+fn clear_visible(out: &mut impl Write, label: &str) -> io::Result<()> {
+    write!(out, "\x1b[1;1H\x1b[0J{label}\x1b[s")
+}
+
+// Each mask character occupies one cell. Horizontal CSI commands stop at
+// the margin, so use a row movement and an absolute column across wraps.
+struct MaskLayout {
+    base: usize,
+    columns: usize,
+}
+
+impl MaskLayout {
+    fn new(label: &str) -> Self {
+        let columns = rustix::termios::tcgetwinsize(io::stderr())
+            .map(|size| usize::from(size.ws_col))
+            .unwrap_or_default();
+        Self {
+            base: label.rsplit('\n').next().unwrap_or_default().width(),
+            columns,
+        }
+    }
+
+    fn finish_row(&self, out: &mut impl Write, width: usize) -> io::Result<()> {
+        // A terminal defers wrapping the last cell until the next printable
+        // character. Resolve it now so a cursor key can move back immediately.
+        if self.columns > 0 && (self.base + width).is_multiple_of(self.columns) {
+            write!(out, "\r\n")?;
+        }
+        Ok(())
+    }
+
+    fn move_to(&self, out: &mut impl Write, from: usize, to: usize) -> io::Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        if self.columns > 0 {
+            let row = (self.base + from) / self.columns;
+            let target = (self.base + to) / self.columns;
+            if row != target {
+                let direction = if target < row { 'A' } else { 'B' };
+                return write!(
+                    out,
+                    "\x1b[{}{direction}\x1b[{}G",
+                    row.abs_diff(target),
+                    (self.base + to) % self.columns + 1
+                );
+            }
+        }
+        write!(
+            out,
+            "\x1b[{}{}",
+            from.abs_diff(to),
+            if to < from { 'D' } else { 'C' }
+        )
+    }
+}
+
 fn edit_line(
     label: &str,
     feedback: Feedback,
@@ -620,6 +686,7 @@ fn edit_line(
     let has_default = default.is_some();
     let visible = matches!(feedback, Feedback::Visible | Feedback::Confirm);
     let tty = terminal && output.is_terminal();
+    let mask = (tty && feedback == Feedback::Masked).then(|| MaskLayout::new(label));
     let draw =
         |out: &mut io::StderrLock<'_>, line: &Line, default: Option<&str>| -> io::Result<()> {
             write!(out, "{label}")?;
@@ -634,8 +701,10 @@ fn edit_line(
                 }
             } else if let Some(s) = default {
                 write!(out, "[{s}] ")?;
-            } else if tty && feedback == Feedback::Masked {
-                write!(out, "{}", "*".repeat(line.value.encode_utf16().count()))?;
+            } else if let Some(layout) = &mask {
+                let width = line.value.encode_utf16().count();
+                write!(out, "{}", "*".repeat(width))?;
+                layout.finish_row(out, width)?;
             }
             Ok(())
         };
@@ -674,6 +743,11 @@ fn edit_line(
         let escaped = !line.sequence.is_empty();
         let before = line.value.len();
         let at_end = line.cursor == before;
+        if matches!(first, b'\n' | b'\r' | 3)
+            && let Some(layout) = &mask
+        {
+            layout.move_to(&mut output, position, masked)?;
+        }
         match first {
             b'\n' | b'\r' => {
                 if terminal {
@@ -722,6 +796,10 @@ fn edit_line(
             }
             8 | 127 if !escaped && line.value.is_empty() && default.is_some() => {
                 default = None;
+            }
+            12 if !escaped && tty && visible => {
+                line.pasted = false;
+                clear_visible(&mut output, label)?;
             }
             b'\t' if !escaped && feedback == Feedback::Confirm => {
                 let next = if line.value.starts_with(['y', 'Y']) {
@@ -794,25 +872,21 @@ fn edit_line(
             position = cursor;
             continue;
         }
+        let layout = mask.as_ref().expect("masked terminal");
         if width != masked {
-            if position < masked {
-                write!(output, "\x1b[{}C", masked - position)?
-            }
             if width > masked {
-                write!(output, "{}", "*".repeat(width - masked))?
+                layout.move_to(&mut output, position, masked)?;
+                write!(output, "{}", "*".repeat(width - masked))?;
+                layout.finish_row(&mut output, width)?;
             } else {
-                write!(output, "\x1b[{}D\x1b[K", masked - width)?
+                layout.move_to(&mut output, position, width)?;
+                write!(output, "\x1b[J")?;
             }
             position = width;
             masked = width;
         }
         if cursor != position {
-            write!(
-                output,
-                "\x1b[{}{}",
-                cursor.abs_diff(position),
-                if cursor < position { "D" } else { "C" }
-            )?;
+            layout.move_to(&mut output, position, cursor)?;
             position = cursor;
         }
     }

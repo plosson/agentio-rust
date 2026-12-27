@@ -19,8 +19,9 @@ async function run(binary:string){
     const child=Bun.spawnSync([rust,...args],{env,timeout:3500});
     assert.equal(child.exitCode,0,"Concurrent command failed or blocked on the vault lock");
   }
-  async function tty(args:string,steps:Step[],success=true){
-    const child=Bun.spawn(["script","-qec",binary+" vault "+args,"/dev/null"],{
+  async function tty(args:string,steps:Step[],success=true,columns=0){
+    const size=columns?"stty cols "+columns+" rows 20; ":"";
+    const child=Bun.spawn(["script","-qec",size+binary+" vault "+args,"/dev/null"],{
       env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:14000});
     let transcript="",cursor=0,index=0;
     try{
@@ -80,6 +81,13 @@ async function run(binary:string){
   assert.equal(pointer(),home+"/custom.enc");
   assert.equal((await read(pointer(),phrase)).version,1);
   const old=pointer();
+  // Return from the second mask row to correct the first character, then
+  // submit with the cursor at the start. The next output belongs below it.
+  const wrapped=await tty("set "+old,[["Vault passphrase",phrase.slice(1)+"\x01f\x05\x01\r"]],true,32);
+  assert.match(wrapped,/\x1b\[\d+A/,"wrapped mask never moved up");
+  assert.match(wrapped,/\x1b\[\d+B/,"wrapped mask never moved down");
+  // Shrink a long mask back to the first row and type across the margin again.
+  await tty("set "+old,[["Vault passphrase",phrase+"-extra\x01\x06\x0b"+phrase.slice(1)+"\r"]],true,32);
   // Correct a missing character in the middle and remove an extra one
   // without retyping the whole passphrase or exposing its contents.
   const insert=phrase.slice(0,-3)+phrase.slice(-2)+"\x1b[D\x1b[D"+phrase.at(-3)+"\r";
