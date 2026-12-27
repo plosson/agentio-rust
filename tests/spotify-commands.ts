@@ -197,7 +197,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       headers:{"content-type":mode.endsWith("-text")?"text/plain":"application/json"}});
   }
   if(mode==="large-error")return Response.json({extra:"x".repeat(70000),error:{message:"Failure after metadata"}},{status:400});
-  if(mode==="large-quota")return fail(429,"x".repeat(70000)+"QUOTA_EXCEEDED");
+  if(mode==="large-quota" || (mode==="large-throttle" && calls.length===1)){
+    const marker=mode==="large-quota"?"qUoTa_ExCeEdEd":"slow down";
+    return fail(429,"x".repeat(32*1024*1024)+marker);
+  }
   if(mode==="invalid-utf8")return new Response(Buffer.concat([Buffer.from('{"id":"owner","display_name":"A'),Buffer.from([255]),Buffer.from('B"}')]),{headers:{"Content-Type":"application/json"}});
   if(path.endsWith("/images")){
     calls.at(-1).mime=req.headers.get("content-type");
@@ -420,6 +423,10 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.deepEqual(requests[2],requests[1]);
     }
     if(scenario==="large-quota")assert.equal(requests.length,1);
+    if(scenario==="large-throttle"){
+      assert.equal(requests.length,2);
+      assert.deepEqual(requests[0],requests[1]);
+    }
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
       const expectedBytes=preserve?previous:
@@ -844,6 +851,8 @@ try{
       ["playlist","add",list,song],["playlist","remove",list,song],["playlist","cover",list,"--set",cover]])
       await check(args,scenario);
   }
+  for(const scenario of ["large-quota","large-throttle"])
+    await check(["library","save",song],scenario);
   for(const scenario of ["move-cross","move-loop","move-retry","move-failed","large-quota","large-error","invalid-utf8"])
     await check(["account","--json"],scenario);
   rmSync(dir,{recursive:true,force:true});

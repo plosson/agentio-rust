@@ -8,6 +8,62 @@ pub(super) fn invalid_response(raw: &str, err: &serde_json::Error, token: &str) 
     Error("UNKNOWN_ERROR", message)
 }
 
+// A 429 may include a large diagnostic, but only the literal marker matters.
+// Consume the complete response before deciding whether to replay a write.
+pub(super) fn check_quota(mut body: impl std::io::Read) -> Result<()> {
+    const MARKER: &[u8] = b"QUOTA_EXCEEDED";
+    let mut buffer = [0; 16384];
+    let mut matched = 0;
+    loop {
+        let n = body
+            .read(&mut buffer)
+            .map_err(|e| services::response_read_error(e.into(), "Spotify"))?;
+        if n == 0 {
+            break;
+        }
+        if matched == MARKER.len() {
+            continue;
+        }
+        for &byte in &buffer[..n] {
+            let byte = byte.to_ascii_uppercase();
+            // Q occurs only at the start, so no other prefix can overlap.
+            if byte == MARKER[matched] {
+                matched += 1;
+                if matched == MARKER.len() {
+                    break;
+                }
+            } else {
+                matched = usize::from(byte == MARKER[0]);
+            }
+        }
+    }
+    if matched == MARKER.len() {
+        return Err(Error(
+            "QUOTA_EXCEEDED",
+            "Spotify API quota exceeded for this app\nSuggestion: Wait for the quota window to reset, or reduce request volume".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn quota_across_reads_requires_a_complete_response() {
+    use std::io::{ErrorKind, Read};
+    let prefix = &b"QQuota_exc"[..];
+    let suffix = &b"EEDED"[..];
+    let split = prefix.chain(suffix);
+    assert_eq!(check_quota(split).unwrap_err().0, "QUOTA_EXCEEDED");
+    check_quota(prefix).unwrap();
+    struct Cut;
+    impl Read for Cut {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::UnexpectedEof.into())
+        }
+    }
+    let cut = prefix.chain(suffix).chain(Cut);
+    assert_eq!(check_quota(cut).unwrap_err().0, "UNKNOWN_ERROR");
+}
+
 // The API sometimes sends an array or a numeric status in place of
 // error.message. Follow the fallback order and string conversion in Bun.
 pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
@@ -55,15 +111,6 @@ pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
         .iter()
         .any(|s| reason.to_ascii_lowercase().contains(s));
     match status {
-        429 if lower.contains("quota_exceeded") => suggestion(
-            "QUOTA_EXCEEDED",
-            "Spotify API quota exceeded for this app",
-            "Wait for the quota window to reset, or reduce request volume",
-        ),
-        429 => Error(
-            "RATE_LIMITED",
-            "Spotify rate limit exceeded after 3 retries".into(),
-        ),
         403 if lower.contains("premium_required") || provider_code.contains("premium_required") => {
             suggestion(
                 "PREMIUM_REQUIRED",

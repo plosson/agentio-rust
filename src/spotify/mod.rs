@@ -215,8 +215,25 @@ impl Api<'_> {
             if matches!(status, 202 | 204) {
                 return Ok(Value::Null.into());
             }
-            // The 429 body distinguishes an exhausted quota from a temporary
-            // throttle. If it is incomplete, do not replay a possible write.
+            if status == 429 {
+                errors::check_quota(response.body_mut().as_reader())?;
+                if attempts >= 3 {
+                    return Err(Error(
+                        "RATE_LIMITED",
+                        "Spotify rate limit exceeded after 3 retries".into(),
+                    ));
+                }
+                let retry = response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(numeric_option)
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(1.);
+                std::thread::sleep(services::timer_delay(retry * 1000.));
+                attempts += 1;
+                continue;
+            }
             let shape = if (200..300).contains(&status) {
                 selection.as_ref()
             } else {
@@ -238,18 +255,6 @@ impl Api<'_> {
                 // Providers may JSON-escape a token in the diagnostic.
                 if !self.token.is_empty() {
                     err.1 = err.1.replace(self.token, "[token]");
-                }
-                if err.0 == "RATE_LIMITED" && attempts < 3 {
-                    let retry = response
-                        .headers()
-                        .get("Retry-After")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(numeric_option)
-                        .filter(|x| x.is_finite())
-                        .unwrap_or(1.);
-                    std::thread::sleep(services::timer_delay(retry * 1000.));
-                    attempts += 1;
-                    continue;
                 }
                 return Err(err);
             }
