@@ -52,11 +52,11 @@ fn strike(s: &str) -> Option<(usize, usize)> {
     (run(&s[close..], '~') == n && !s[..close].ends_with(' ')).then_some((close + n, n))
 }
 
-fn write(mut s: &str, marker: char, caption: bool, out: &mut String) {
+fn write(mut s: &str, caption: bool, out: &mut String) {
     while !s.is_empty() {
-        let span = if s.starts_with(marker) {
-            pair(s, marker)
-                .map(|(end, width)| (end, width, if width == 1 { "em" } else { "strong" }))
+        let ch = s.chars().next().unwrap();
+        let span = if matches!(ch, '*' | '_') {
+            pair(s, ch).map(|(end, width)| (end, width, if width == 1 { "em" } else { "strong" }))
         } else {
             strike(s).map(|(end, width)| (end, width, "del"))
         };
@@ -67,41 +67,56 @@ fn write(mut s: &str, marker: char, caption: bool, out: &mut String) {
                 out.push_str(inner);
             } else {
                 out.push_str(&format!("<{tag}>"));
-                write(inner, marker, false, out);
+                write(inner, false, out);
                 out.push_str(&format!("</{tag}>"));
             }
             s = &s[end..];
         } else {
-            let ch = s.chars().next().unwrap();
-            out.push(ch);
+            if ch == '&' && !caption {
+                out.push_str("&amp;");
+            } else {
+                out.push(ch);
+            }
             s = &s[ch.len_utf8()..];
         }
     }
 }
 
-// Limit rescanning and recursion on unusually long runs. Only plain words
+// Limit rescanning and recursion on unusually long runs. Only words, commas, ampersands
 // and delimiter runs can take this path. Links, HTML and escapes remain
 // with the main inline parser.
-pub(super) fn overlapping(s: &str, width: usize, caption: bool) -> Option<String> {
+fn simple_marker(s: &str) -> Option<char> {
     let marker = s.chars().next()?;
     if s.len() > 4096 || !matches!(marker, '*' | '_') || !s.ends_with(marker) {
         return None;
     }
-    if s.matches([marker, '~']).take(65).count() > 64 {
+    if s.matches(['*', '_', '~']).take(65).count() > 64 {
         return None;
     }
     if !s
         .chars()
-        .all(|c| c == marker || c == '~' || c == ' ' || c.is_alphanumeric())
+        .all(|c| matches!(c, '*' | '_' | '~' | ' ' | ',' | '&') || c.is_alphanumeric())
     {
         return None;
     }
+    Some(marker)
+}
+
+// CommonMark treats a tilde as punctuation next to an underscore. Marked
+// can see a single outer token where CommonMark emits several siblings.
+pub(super) fn caption(s: &str) -> Option<&str> {
+    let (end, width) = pair(s, simple_marker(s)?)?;
+    (end == s.len()).then(|| &s[width..end - width])
+}
+
+pub(super) fn overlapping(s: &str, width: usize, caption: bool) -> Option<String> {
+    let marker = simple_marker(s)?;
     if pair(s, marker) == Some((s.len(), width)) {
         // Keep CommonMark events when both parsers agree on this layer.
         // For alt text only the outer delimiter is removed.
         return caption.then(|| s[width..s.len() - width].to_owned());
     }
     let mut out = String::new();
-    write(s, marker, caption, &mut out);
+    write(s, caption, &mut out);
     Some(out)
 }

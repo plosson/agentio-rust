@@ -333,6 +333,35 @@ fn continuation<'a>(input: &'a str, indents: &[usize], quoted: bool) -> &'a str 
     }
 }
 
+// Marked uses the top-level inline token's text for an image description.
+// Keep nested markup literal and let the image renderer escape it once.
+fn caption_text<'a>(tag: &Tag<'_>, source: &'a str) -> Option<&'a str> {
+    let width = match tag {
+        Tag::Emphasis => 1,
+        Tag::Strong => 2,
+        Tag::Strikethrough => 1 + usize::from(source.starts_with("~~")),
+        Tag::Image { .. } | Tag::Link { .. } => {
+            let label = source.strip_prefix('!').unwrap_or(source).strip_prefix('[')?;
+            let mut depth = 0;
+            let mut chars = label.char_indices();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '[' => depth += 1,
+                    ']' if depth == 0 => return Some(&label[..i]),
+                    ']' => depth -= 1,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        _ => return None,
+    };
+    source.get(width..source.len().checked_sub(width)?)
+}
+
 pub(super) fn render(input: &str) -> String {
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let layout = block_layout(input, opts);
@@ -361,7 +390,6 @@ pub(super) fn render(input: &str) -> String {
         }
         let (event, range) = parser.next()?;
         match &event {
-            Event::Start(Tag::Image { .. }) => image_depth += 1,
             Event::End(TagEnd::Image) => image_depth -= 1,
             Event::Start(tag @ (Tag::Emphasis | Tag::Strong))
                 if let Some(fragment) = super::emphasis::overlapping(
@@ -373,6 +401,26 @@ pub(super) fn render(input: &str) -> String {
                 let end = Event::End(tag.to_end());
                 parser.find(|(e, span)| *e == end && *span == range);
                 return Some((Event::InlineHtml(fragment.into()), None));
+            }
+            Event::Start(tag)
+                if image_depth != 0
+                    && let Some(text) = caption_text(tag, &input[range.clone()]) =>
+            {
+                let end = Event::End(tag.to_end());
+                parser.find(|(e, span)| *e == end && *span == range);
+                return Some((Event::Text(text.into()), None));
+            }
+            Event::Start(tag @ Tag::Image { .. }) => {
+                image_depth += 1;
+                if let Some(label) = caption_text(tag, &input[range.clone()])
+                    && let Some(alt) = super::emphasis::caption(label)
+                {
+                    // Keep the image events so the normal renderer handles
+                    // the destination, title and escaping of the caption.
+                    let end = Event::End(TagEnd::Image);
+                    while parser.next_if(|(e, span)| *e != end || *span != range).is_some() {}
+                    pending = Some(Event::Text(alt.into()));
+                }
             }
             Event::Start(Tag::BlockQuote(_)) => quotes += 1,
             Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,

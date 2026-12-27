@@ -166,6 +166,28 @@ for(const marker of ["*","_"]){
    }
  }
 }
+// The caption renderer reads each top-level token's text. Formatting
+// inside that token belongs to the caption, including the delimiters.
+for(const text of [
+  "a _quiet_ moment", "a **bright** day", "Café ~~closed~~ today", "~~old~~ & _new_",
+  "a `code` sample", "a <b>bold</b> label", "Hello, **世界**!", "a \\*literal\\*",
+  "one &amp; two", 'a "quoted" word', "a _second_\nline", "a **bold** & <br> _light_"
+]){
+  for(const label of ["**"+text+"**","_"+text+"_","~~"+text+"~~","~"+text+"~",
+                       "["+text+"](page)","!["+text+"](icon)"]){
+    cases.add("![Before "+label+" after](cover)");
+    cases.add("- [ ] !["+label+"](icon)");
+  }
+}
+for(const body of ["_~~closed~~_", "_~~closed~~ and _open__", "*~~new~~ & *old**"]){
+  cases.add("!["+body+"](cover 'title')");
+  cases.add("[!["+body+"](cover)](destination)");
+}
+for(const text of ["_one_", "__one__", "one, two", "one & two", "one **and** two"]){
+  const body="***"+text+"** and *three**";
+  cases.add(body);
+  cases.add("!["+body+"](cover)");
+}
 // Code copied from a nested document may be less indented than its fence.
 for (const fence of ["~~~", "\u0060\u0060\u0060"]) {
   for (const indent of ["", " ", "  ", "   "]) {
