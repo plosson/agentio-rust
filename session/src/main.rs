@@ -63,6 +63,45 @@ fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failu
     db.transaction(|db| import_history(db, h, own))
 }
 
+// A direct conversation can identify the other account through the first
+// receipt on an outgoing message. Never use incoming or group receipts.
+fn history_mapping(chat: &wa::Conversation) -> Option<(&str, &str)> {
+    if chat.id.ends_with("@s.whatsapp.net") {
+        return Some((chat.lid_jid.as_deref()?, &chat.id));
+    }
+    if !chat.id.ends_with("@lid") {
+        return None;
+    }
+    let pn = chat.pn_jid.as_deref().filter(|s| !s.is_empty()).or_else(|| {
+        chat.messages.iter().find_map(|item| {
+            let message = item.message.as_option()?;
+            if message.key.as_option()?.from_me != Some(true) {
+                return None;
+            }
+            let jid = message.user_receipt.first()?.user_jid.as_str();
+            jid.ends_with("@s.whatsapp.net").then_some(jid)
+        })
+    })?;
+    Some((&chat.id, pn))
+}
+
+fn business_name(message: &wa::WebMessageInfo) -> Option<(&str, &str)> {
+    use wa::web_message_info::StubType;
+    if !matches!(
+        message.message_stub_type,
+        Some(StubType::BIZ_PRIVACY_MODE_TO_FB | StubType::BIZ_PRIVACY_MODE_TO_BSP)
+    ) {
+        return None;
+    }
+    let key = message.key.as_option()?;
+    let sender = key
+        .participant
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(key.remote_jid.as_deref())?;
+    Some((sender, message.message_stub_parameters.first()?))
+}
+
 fn import_history(
     db: &mut Archive<&mut diesel::SqliteConnection>,
     h: &wa::HistorySync,
@@ -73,27 +112,62 @@ fn import_history(
             db.associate(lid, pn)?;
         }
     }
-    // Resolve the entire batch before importing names, then apply chat
-    // metadata before any messages, as in the Bun history handler.
+    use wa::history_sync::HistorySyncType;
+    match h.sync_type {
+        HistorySyncType::PUSH_NAME => {
+            for p in &h.pushnames {
+                if let (Some(j), Some(n)) = (&p.id, &p.pushname) {
+                    db.name(j, n, "self")?;
+                }
+            }
+            return Ok(());
+        }
+        HistorySyncType::INITIAL_BOOTSTRAP
+        | HistorySyncType::RECENT
+        | HistorySyncType::FULL
+        | HistorySyncType::ON_DEMAND => {}
+        _ => return Ok(()),
+    }
+    // Baileys derives mappings from every conversation before it emits
+    // contacts. A later mapping can affect an earlier contact in this batch.
     for chat in &h.conversations {
-        if chat.lid_jid.is_some() || chat.pn_jid.is_some() {
-            db.link_contact(&chat.id, chat.lid_jid.as_deref(), chat.pn_jid.as_deref())?;
+        if let Some((lid, pn)) = history_mapping(chat) {
+            db.associate(lid, pn)?;
         }
     }
-    for p in &h.pushnames {
-        if let (Some(j), Some(n)) = (&p.id, &p.pushname) {
-            db.name(j, n, "self")?
+    for chat in &h.conversations {
+        let lid = chat
+            .lid_jid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(chat.account_lid.as_deref());
+        let id = db.link_contact(&chat.id, lid, chat.pn_jid.as_deref())?;
+        if let Some(name) = [&chat.display_name, &chat.name, &chat.username]
+            .into_iter()
+            .filter_map(|s| s.as_deref())
+            .find(|s| !s.is_empty())
+        {
+            db.name(&id, name, "contact")?;
+        }
+        for item in &chat.messages {
+            if let Some((sender, name)) = item.message.as_option().and_then(business_name) {
+                db.name(sender, name, "self")?;
+            }
         }
     }
     for chat in &h.conversations {
-        db.sync_chat(
-            &chat.id,
-            chat.name.as_deref(),
-            chat.unread_count,
-            chat.conversation_timestamp
-                .filter(|v| *v > 0)
-                .or(chat.last_msg_timestamp),
-        )?;
+        // lastMessageRecvTimestamp comes from the first incoming message,
+        // not the lastMsgTimestamp field (which may describe a sent message).
+        let at = chat.conversation_timestamp.filter(|v| *v > 0).or_else(|| {
+            chat.messages.iter().find_map(|item| {
+                let message = item.message.as_option()?;
+                if message.key.as_option()?.from_me == Some(true) {
+                    return None;
+                }
+                message.message_timestamp.filter(|v| *v > 0)
+            })
+        });
+        db.sync_chat(&chat.id, chat.name.as_deref(), chat.unread_count, at)?;
     }
     // A name can arrive without a displayable message. An empty payload
     // lets the archive update the sender without adding a message row.
@@ -106,7 +180,9 @@ fn import_history(
             let Some(k) = w.key.as_option() else {
                 continue;
             };
-            let remote = k.remote_jid.as_deref().unwrap_or(&chat.id);
+            let Some(remote) = k.remote_jid.as_deref() else {
+                continue;
+            };
             let me = k.from_me.unwrap_or_default();
             let sender = if me {
                 own

@@ -29,8 +29,21 @@ function msg(id:number,text="body "+id,chat=alice,fromMe=false){
   return {key:{remoteJid:chat,id:String(id),fromMe,...(chat===group?{participant:alice}:{})},
     messageTimestamp:100+id,message:{conversation:text}};
 }
-await emit("messaging-history.set",{chats:[{id:alice,unreadCount:143,conversationTimestamp:205},{id:group,name:"Camp"}],
-  messages:Array.from({length:105},(_,i)=>msg(105-i))});
+// Feed both libraries the same protobuf. Baileys derives names and
+// address mappings before the plugin sees the history event.
+const {proto,processHistoryMessage,WAMessageStubType}=await import("baileys");
+const types=proto.HistorySync.HistorySyncType;
+async function wire(data:Parameters<typeof proto.HistorySync.encode>[0]){
+  const bytes=proto.HistorySync.encode(data).finish();
+  steps.push({event:"wire",payload:Buffer.from(bytes).toString("base64")});
+  socket.emit("messaging-history.set",processHistoryMessage(proto.HistorySync.decode(bytes)));
+  await tick();
+}
+const wrap=(message:Parameters<typeof proto.WebMessageInfo.encode>[0])=>({message});
+await wire({syncType:types.INITIAL_BOOTSTRAP,conversations:[
+  {id:alice,unreadCount:143,conversationTimestamp:205,messages:Array.from({length:105},(_,i)=>wrap(msg(105-i)))},
+  {id:group,name:"Camp"}
+]});
 await check("conversations");
 await check("read",{chat:alice,last:500,receipts:false});
 await emit("messages.upsert",{type:"append",messages:[msg(105,"updated"),msg(1)]});
@@ -124,10 +137,10 @@ function member(id:number,participant:string,pushName:string,fromMe=false){
   const m=msg(id,"group "+id,room,fromMe);
   return {...m,key:{...m.key,participant},pushName};
 }
-await emit("messaging-history.set",{chats:[{id:room,name:"Planning",unreadCount:2}],messages:[
+await wire({syncType:types.RECENT,conversations:[{id:room,name:"Planning",unreadCount:2,messages:[
   member(1100,"909:7@lid","Robin"),member(1101,"33611111111:5@c.us","Alice"),
   member(1102,hidden,"Robin"),member(1103,me,"My device",true),
-]});
+].map(wrap)}]});
 await check("read",{chat:room,receipts:false});
 await check("read",{chat:room});
 await emit("lid-mapping.update",{lid:hidden,pn:number});
@@ -141,9 +154,9 @@ await check("read",{chat:room,last:3});
 await check("contacts",{query:"Robin"});
 // A direct chat can contain a redundant participant field. It should
 // neither redirect the sender nor produce participant receipts.
-await emit("messaging-history.set",{chats:[{id:number}],messages:[
+await wire({syncType:types.RECENT,conversations:[{id:number,messages:[
   {...msg(1110,"direct",number),key:{remoteJid:number,id:"1110",participant:alice,fromMe:false},pushName:"Robin"},
-]});
+].map(wrap)}]});
 await check("read",{chat:number});
 await check("contacts",{query:"Robin"});
 const linked=member(1120,"910@lid","Lou");
@@ -170,10 +183,11 @@ await check("read",{chat:room,last:3,receipts:false});
 // clears an existing chat, and a supplied name alone creates one.
 const sparse="33670000001@s.whatsapp.net",named="33670000002@s.whatsapp.net";
 const countOnly="33670000003@s.whatsapp.net",empty="33670000004@s.whatsapp.net";
-await emit("messaging-history.set",{chats:[
+await wire({syncType:types.RECENT,conversations:[
   {id:sparse},{id:empty,unreadCount:0,conversationTimestamp:0},
-  {id:named,name:"Chat title"},{id:countOnly,unreadCount:4}
-],messages:[]});
+  {id:countOnly,unreadCount:4}
+]});
+await emit("chats.update",[{id:named,name:"Chat title"}]);
 await check("conversations",{limit:100});
 await emit("chats.update",[{id:countOnly,unreadCount:0},{id:sparse,unreadCount:0}]);
 await check("conversations",{limit:100});
@@ -186,11 +200,11 @@ await emit("chats.update",[{id:named,name:"New title"},{id:sparse,lastMessageRec
 await check("conversations",{limit:100});
 await check("read",{chat:sparse});
 // The enclosing sync conversation can differ from the message address.
-await emit("messaging-history.set",{chats:[{id:sparse}],messages:[
+await wire({syncType:types.RECENT,conversations:[{id:sparse,messages:[
   {key:{remoteJid:sparse,id:"name-only"},pushName:"Morgan"},
-  {...msg(1210,"routed",named),container:sparse},
-  {...msg(1211,"ignored","status@broadcast"),container:sparse}
-]});
+  msg(1210,"routed",named),
+  msg(1211,"ignored","status@broadcast")
+].map(wrap)}]});
 await check("contacts",{query:"Morgan"});
 await check("read",{chat:sparse,receipts:false});
 await check("read",{chat:named,receipts:false});
@@ -206,12 +220,14 @@ await resolve("Address Book");
 // Chat metadata retains the source ID even when messages and names
 // already resolve to a phone number in this same history batch.
 const alias="921@lid",mapped="33670000007@s.whatsapp.net";
-await emit("messaging-history.set",{
-  lidPnMappings:[{lid:alias,pn:mapped}],
-  contacts:[{id:alias,notify:"From history"}],
-  chats:[{id:mapped,unreadCount:2},{id:alias,name:"Linked chat",unreadCount:5,conversationTimestamp:1550}],
-  messages:[msg(1300,"via device",alias),msg(1301,"via phone",mapped)]
+await wire({syncType:types.RECENT,
+  phoneNumberToLidMappings:[{lidJid:alias,pnJid:mapped}],
+  conversations:[
+    {id:mapped,unreadCount:2,messages:[wrap(msg(1301,"via phone",mapped))]},
+    {id:alias,name:"Linked chat",unreadCount:5,conversationTimestamp:1550,messages:[wrap(msg(1300,"via device",alias))]}
+  ]
 });
+await wire({syncType:types.PUSH_NAME,pushnames:[{id:alias,pushname:"From history"}]});
 await check("conversations",{limit:100});
 await check("contacts",{query:"From history"});
 await check("read",{chat:alias,last:2});
@@ -223,11 +239,11 @@ await check("conversations",{limit:100});
 // Resolve that pair before applying the newer name and the chat timestamp.
 const prior="922@lid",current="33670000008@s.whatsapp.net";
 await emit("contacts.upsert",[{id:prior,notify:"Previous name"}]);
-await emit("messaging-history.set",{
-  contacts:[{id:current,lid:prior,phoneNumber:"",notify:"Current name"}],
-  chats:[{id:prior},{id:current,conversationTimestamp:2000,unreadCount:7}],
-  messages:[msg(1400,"earlier history",prior)]
-});
+await wire({syncType:types.RECENT,conversations:[
+  {id:prior,messages:[wrap(msg(1400,"earlier history",prior))]},
+  {id:current,lidJid:prior,pnJid:"",conversationTimestamp:2000,unreadCount:7}
+]});
+await wire({syncType:types.PUSH_NAME,pushnames:[{id:current,pushname:"Current name"}]});
 await check("contacts",{query:"Current name"});
 await check("contacts",{query:"Previous name"});
 await check("read",{chat:prior,receipts:false});
@@ -235,11 +251,11 @@ await check("conversations",{limit:100});
 // Replaying IDs in a later batch must preserve ordering across timestamp ties.
 const bulk="33670000009@s.whatsapp.net";
 const batch=Array.from({length:220},(_,i)=>({...msg(2000+i,"batch "+i,bulk),messageTimestamp:4000+Math.floor(i/5)}));
-await emit("messaging-history.set",{chats:[{id:bulk,unreadCount:230,name:"Batch"}],messages:batch});
+await wire({syncType:types.FULL,conversations:[{id:bulk,unreadCount:230,name:"Batch",messages:batch.map(wrap)}]});
 await check("read",{chat:bulk,last:500,receipts:false});
-await emit("messaging-history.set",{chats:[{id:bulk}],messages:[
+await wire({syncType:types.RECENT,conversations:[{id:bulk,messages:[
   {...batch[200],message:{conversation:"replacement"}},{...batch[219],message:{conversation:"latest"}}
-]});
+].map(wrap)}]});
 await check("read",{chat:bulk,last:100,receipts:false});
 await check("conversations",{limit:1});
 // Compare the socket calls as well as the result and local archive. The
@@ -267,14 +283,54 @@ await send("+33670000998","unregistered");
 await send(group,"blocked",true);
 await send(group,"   ");
 await check("conversations",{limit:3});
+const oldId="9911@lid",newId="33680000001@s.whatsapp.net",book="33680000002@s.whatsapp.net";
+const withReceipt=(id:number,chat:string,recipient:string,fromMe=true)=>({
+  message:{...msg(id,"wire "+id,chat,fromMe),userReceipt:[{userJid:recipient}]}
+});
+await emit("messages.upsert",{type:"notify",messages:[msg(4000,"before mapping",oldId)]});
+await wire({syncType:types.RECENT,conversations:[
+  {id:oldId,displayName:"Wire Display",name:"Wire Title",username:"Wire Username",messages:[
+    withReceipt(4001,oldId,book,false),withReceipt(4002,oldId,newId)]},
+  {id:book,accountLid:"9912@lid",name:"Wire Address Book",messages:[{message:msg(4003,"book",book)}]},
+  {id:"9913@lid",username:"Wire Handle",messages:[withReceipt(4004,"9913@lid",book,false)]},
+  {id:"9914@g.us",name:"Wire Group",messages:[withReceipt(4005,"9914@g.us",book)]},
+]});
+await check("contacts",{query:"Wire"});
+for(const chat of [oldId,newId,"9912@lid","9913@lid","9914@g.us"])await check("read",{chat,receipts:false});
+for(const name of ["Wire Display","Wire Address Book","Wire Handle","Wire Group"])await resolve(name);
+await wire({syncType:types.FULL,conversations:[
+  {id:"9915@lid",pnJid:"33680000005@s.whatsapp.net",displayName:"Wire Explicit",
+    messages:[withReceipt(4006,"9915@lid",book)]},
+  {id:"33680000006@s.whatsapp.net",lastMsgTimestamp:9000,messages:[
+    {message:{key:{remoteJid:"33680000006@s.whatsapp.net",fromMe:false,id:"stub"},messageTimestamp:5300,
+      messageStubType:WAMessageStubType.BIZ_PRIVACY_MODE_TO_FB,messageStubParameters:["Wire Business"]}}]},
+]});
+await wire({syncType:types.PUSH_NAME,pushnames:[{id:oldId,pushname:"Wire Nickname"}]});
+await check("contacts",{query:"Wire"});
+await check("read",{chat:"9915@lid",receipts:false});
+await check("read",{chat:"33680000006@s.whatsapp.net",receipts:false});
+await send("Wire Display","reached via history");
+await check("read",{chat:oldId,receipts:false});
+// A sync container is not a substitute for a missing destination. An
+// unrelated status packet must not replace the contact or its messages.
+await wire({syncType:types.ON_DEMAND,conversations:[{id:book,messages:[
+  wrap({key:{id:"missing",fromMe:false},messageTimestamp:5400,message:{conversation:"no address"}}),
+  wrap({key:{id:"business",remoteJid:book,fromMe:false},messageTimestamp:5500,
+    messageStubType:WAMessageStubType.BIZ_PRIVACY_MODE_TO_BSP,messageStubParameters:["Wire Supplier"]})
+]}]});
+await wire({syncType:types.INITIAL_STATUS_V3,conversations:[
+  {id:book,name:"Wire Wrong",messages:[wrap(msg(4600,"status",book))]}
+]});
+await check("contacts",{query:"Wire"});
+await check("read",{chat:book,receipts:false});
+await check("conversations",{limit:100});
 // A clockless message must survive the 100-message cap and become the
 // preview. Compare each runtime's arrival time against its own clock.
 for(const [i,event] of ["messaging-history.set","messages.upsert","messaging-history.set"].entries()){
   const incoming={...msg(3000+i,"just arrived "+i,bulk),messageTimestamp:i===2?undefined:0};
   const before=Math.floor(Date.now()/1000);
-  await emit(event,event==="messages.upsert"
-    ? {type:"notify",messages:[incoming]}
-    : {chats:[{id:bulk}],messages:[incoming]});
+  if(event==="messages.upsert")await emit(event,{type:"notify",messages:[incoming]});
+  else await wire({syncType:types.ON_DEMAND,conversations:[{id:bulk,messages:[wrap(incoming)]}]});
   await check("read",{chat:bulk,last:1,receipts:false});
   const step=steps.at(-1),latest=step.expected.messages[0];
   assert.equal(latest.id,incoming.key.id);

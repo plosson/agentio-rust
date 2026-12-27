@@ -265,6 +265,12 @@ async fn compare_bun_history() -> Result<(), Failure> {
         if !event.is_empty() {
             let mut archive = db.lock().unwrap();
             match event {
+                "wire" => {
+                    let bytes = STANDARD.decode(payload.as_str().unwrap())?;
+                    let sync = protobuf_codec::history_sync_decode(&bytes)?;
+                    history(&mut archive, &sync, s(&recording, "me"))?;
+                    continue;
+                }
                 "groups.update" => {
                     use whatsapp_rust::wacore::{
                         stanza::groups::GroupNotificationAction, types::events::GroupUpdate,
@@ -315,72 +321,25 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 }
                 _ => {}
             }
-            let chats = if event == "chats.update" {
-                payload
-            } else {
-                &payload["chats"]
-            };
-            let mut sync = wa::HistorySync::default();
-            for pair in payload["lidPnMappings"].as_array().into_iter().flatten() {
-                sync.phone_number_to_lid_mappings.push(Default::default());
-                let pair_proto = sync.phone_number_to_lid_mappings.last_mut().unwrap();
-                pair_proto.lid_jid = pair["lid"].as_str().map(String::from);
-                pair_proto.pn_jid = pair["pn"].as_str().map(String::from);
-            }
-            for contact in payload["contacts"].as_array().into_iter().flatten() {
-                sync.pushnames.push(Default::default());
-                let entry = sync.pushnames.last_mut().unwrap();
-                entry.id = contact["id"].as_str().map(String::from);
-                entry.pushname = contact["notify"].as_str().map(String::from);
-            }
-            for chat in chats.as_array().into_iter().flatten() {
-                let mut c = wa::Conversation::default();
-                c.id = s(chat, "id").into();
-                // Baileys exposes the ID pair in a history contact, while
-                // the worker SDK carries it on the conversation.
-                if let Some(contact) = payload["contacts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|row| s(row, "id") == c.id)
-                {
-                    c.lid_jid = contact["lid"].as_str().map(String::from);
-                    c.pn_jid = contact["phoneNumber"].as_str().map(String::from);
+            // Chat updates already contain the projected timestamp and
+            // title. Unlike raw history these events do not supply contacts.
+            if event == "chats.update" {
+                for chat in payload.as_array().unwrap() {
+                    archive.sync_chat(
+                        s(chat, "id"),
+                        chat["name"].as_str(),
+                        chat["unreadCount"].as_u64().map(|n| n as u32),
+                        chat["conversationTimestamp"].as_u64()
+                            .filter(|n| *n > 0)
+                            .or_else(|| chat["lastMessageRecvTimestamp"].as_u64()),
+                    )?;
                 }
-                c.name = chat["name"].as_str().map(String::from);
-                c.unread_count = chat["unreadCount"].as_u64().map(|n| n as u32);
-                c.conversation_timestamp = chat["conversationTimestamp"].as_u64();
-                c.last_msg_timestamp = chat["lastMessageRecvTimestamp"].as_u64();
-                sync.conversations.push(c);
+                continue;
             }
+            assert_eq!(event, "messages.upsert");
             for msg in payload["messages"].as_array().into_iter().flatten() {
                 let key = &msg["key"];
                 let chat = s(key, "remoteJid");
-                if event == "messaging-history.set" {
-                    // Exercise the real history importer, including chat and
-                    // participant identity, rather than writing archive rows.
-                    use whatsapp_rust::protobuf::MessageField;
-                    let mut k = wa::MessageKey::default();
-                    k.remote_jid = Some(chat.into());
-                    k.participant = key["participant"].as_str().map(String::from);
-                    k.from_me = key["fromMe"].as_bool();
-                    k.id = key["id"].as_str().map(String::from);
-                    let mut web = wa::WebMessageInfo::default();
-                    web.key = MessageField::some(k);
-                    if !msg["message"].is_null() {
-                        web.message = MessageField::some(fixture_message(&msg["message"]));
-                    }
-                    web.message_timestamp = msg["messageTimestamp"].as_u64();
-                    web.push_name = msg["pushName"].as_str().map(String::from);
-                    let c = sync
-                        .conversations
-                        .iter_mut()
-                        .find(|c| c.id == msg["container"].as_str().unwrap_or(chat))
-                        .unwrap();
-                    c.messages.push(Default::default());
-                    c.messages.last_mut().unwrap().message = MessageField::some(web);
-                    continue;
-                }
                 let mut info = MessageInfo::default();
                 info.source.chat = chat.parse()?;
                 info.source.is_group = chat.ends_with("@g.us");
@@ -415,7 +374,6 @@ async fn compare_bun_history() -> Result<(), Failure> {
                     s(&recording, "me"),
                 )?;
             }
-            history(&mut archive, &sync, s(&recording, "me"))?;
             continue;
         }
         let params = &step["params"];
@@ -485,7 +443,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 88);
+    assert_eq!(checks, 106);
     Ok(())
 }
 
@@ -698,6 +656,13 @@ async fn worker_restart() -> Result<(), Failure> {
         &wa::Message::text("arrived without a timestamp"),
         true,
     )?;
+    let mut batch = wa::HistorySync::default();
+    let mut contact = wa::Conversation::default();
+    contact.id = chat.into();
+    contact.account_lid = Some("9876@lid".into());
+    contact.display_name = Some("History contact".into());
+    batch.conversations.push(contact);
+    history(&mut open()?, &batch, "me")?;
     let arrival = open()?.read_summary(chat)?["lastMessageAt"].clone();
     assert!(arrival.as_i64().unwrap() > 10);
     {
@@ -728,7 +693,7 @@ async fn worker_restart() -> Result<(), Failure> {
         for frame in [
             json!({"key":key,"offline":true,"resume":true}),
             json!({"op":"status"}),
-            json!({"op":"read","params":{"chat":chat},"readOnly":false}),
+            json!({"op":"read","params":{"chat":"9876@lid"},"readOnly":false}),
             json!({"op":"send","params":{"to":chat,"text":"offline"},"readOnly":false}),
         ] {
             writeln!(input, "{frame}")?;
@@ -746,6 +711,8 @@ async fn worker_restart() -> Result<(), Failure> {
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0]["result"], expected);
         let read = &frames[1]["result"];
+        assert_eq!(read["chat"]["id"], chat);
+        assert_eq!(read["chat"]["name"], "History contact");
         assert_eq!(read["messages"][0]["id"], "saved");
         assert_eq!(read["messages"][1]["id"], "arrival");
         assert_eq!(read["messages"][1]["at"], arrival);
