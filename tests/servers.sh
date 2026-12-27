@@ -49,6 +49,7 @@ docker exec "$network-pg" psql -U postgres -d test -v ON_ERROR_STOP=1 \
   -c "CREATE DATABASE localtime_test" \
   -c "ALTER DATABASE localtime_test SET TimeZone TO 'Asia/Kathmandu'"
 docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-servers.ts
+docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-hub.ts
 # Check both verifier modes with the fixture's public CA. Its generated
 # server certificate does not identify the Docker network alias "my".
 docker exec "$network-my" cat /var/lib/mysql/ca.pem | docker run --rm -i --network "$network" "$image_prefix:dev" sh -ec '

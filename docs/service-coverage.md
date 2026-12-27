@@ -98,6 +98,8 @@ The same suite runs 40 remote renewal attempts across both CLIs and both vault d
 
 [Kite hub renewal](../tests/kite-hub.ts) runs both clients against both daemons with a simulated Kite server. It verifies that a refusal leaves the profile unchanged and approval replaces the account under the same name. The test moves a document by workspace ID, by name and back to the inbox. Each move is checked through a separate `kite organize` command. Read-only profiles can list workspaces and documents, and their move attempts stop before contacting Kite.
 
+[SQL hub checks](../tests/sql-hub.ts) run both clients against both daemons with PostgreSQL and MySQL in [the Docker database suite](../tests/servers.sh). They compare remote setup, dashboard connection status, query output, errors and exit codes. They verify stored rows after denied writes, toggle read-only access through the dashboard, and check that scoped access follows a rename and ends on removal.
+
 ### Dashboard status
 
 [First-run dashboard checks](../tests/dashboard-start.py) open an empty vault in Chromium and compare all 33 setup dialogs and their copy buttons with the Bun command catalog. The Rust CLI adds Secrets and SQLite profiles to a Bun hub, then the suite repeats with the implementations reversed. The browser checks both profiles together, shows the repair command when the SQLite file is missing and retests after restoration. After an owner edits the description, the other daemon opens the same encrypted vault. Both CLIs verify the description, read-only flag, stored secret and SQLite query result.
