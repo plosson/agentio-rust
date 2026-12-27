@@ -82,8 +82,7 @@ pub(super) fn preview(value: &Value, limit: usize, expression: &str) -> Result<S
 pub(super) enum SdkFields<'a> {
     All,
     Object(&'a [&'a str]),
-    GmailMessage,
-    GmailAttachment,
+    Gmail(gmail::View),
     Inspection(fn(&str) -> Option<Value>),
     Rows {
         key: &'a str,
@@ -92,14 +91,12 @@ pub(super) enum SdkFields<'a> {
     },
 }
 
-type RawObject<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
+pub(super) type RawObject<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
 
 impl SdkFields<'_> {
     pub(super) fn decode_error(self) -> Error {
         let message = match self {
-            Self::GmailMessage | Self::GmailAttachment => {
-                "Could not decode the Gmail attachment response"
-            }
+            Self::Gmail(_) => "Could not decode the Gmail response",
             Self::Inspection(_)
             | Self::Rows {
                 key: "comments", ..
@@ -110,7 +107,7 @@ impl SdkFields<'_> {
         Error("API_ERROR", message.into())
     }
 
-    fn select(self, object: &RawObject<'_>, keys: &[&str]) -> Result<Value> {
+    pub(super) fn select(self, object: &RawObject<'_>, keys: &[&str]) -> Result<Value> {
         let mut data = json!({});
         for &key in keys {
             if let Some(raw) = object.get(key) {
@@ -118,41 +115,6 @@ impl SdkFields<'_> {
             }
         }
         Ok(data)
-    }
-
-    // Attachment discovery only needs filenames, IDs and child order. Skip
-    // unrelated headers and inline body data when full SDK decoding fails.
-    fn gmail_part(self, text: &str, depth: usize) -> Result<Value> {
-        if depth >= 256 {
-            // Each MIME level adds a parts array and an object.
-            return Err(self.decode_error());
-        }
-        let invalid = |_| self.decode_error();
-        if !text.starts_with('{') {
-            return parse_bounded(text.as_bytes()).map_err(invalid);
-        }
-        let object = serde_json::from_str::<RawObject<'_>>(text).map_err(invalid)?;
-        let mut part = self.select(&object, &["filename"])?;
-        if let Some(body) = object.get("body").filter(|v| v.get().starts_with('{')) {
-            let body = serde_json::from_str::<RawObject<'_>>(body.get()).map_err(invalid)?;
-            part["body"] = self.select(&body, &["attachmentId"])?;
-        }
-        if let Some(parts) = object.get("parts") {
-            part["parts"] = if parts.get().starts_with('[') {
-                let children =
-                    serde_json::from_str::<Vec<&serde_json::value::RawValue>>(parts.get())
-                        .map_err(invalid)?;
-                Value::Array(
-                    children
-                        .into_iter()
-                        .map(|child| self.gmail_part(child.get(), depth + 1))
-                        .collect::<Result<_>>()?,
-                )
-            } else {
-                parse_bounded(parts.get().as_bytes()).map_err(invalid)?
-            };
-        }
-        Ok(part)
     }
 
     pub(super) fn recover(self, text: &str) -> Result<Option<Value>> {
@@ -174,14 +136,7 @@ impl SdkFields<'_> {
         let (key, columns, fields) = match self {
             Self::All | Self::Inspection(_) => return Ok(None),
             Self::Object(keys) => return self.select(&object, keys).map(Some),
-            Self::GmailAttachment => return self.select(&object, &["data"]).map(Some),
-            Self::GmailMessage => {
-                let mut message = json!({});
-                if let Some(payload) = object.get("payload") {
-                    message["payload"] = self.gmail_part(payload.get(), 0)?;
-                }
-                return Ok(Some(message));
-            }
+            Self::Gmail(view) => return view.recover(&object).map(Some),
             Self::Rows {
                 key,
                 columns,

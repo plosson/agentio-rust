@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::{fs, path::Path};
 mod batch;
 mod compose;
+mod decode;
+pub(super) use decode::View;
 mod input;
 mod labels;
 mod mime;
@@ -144,7 +146,9 @@ fn list(client: &Client, a: &Args) -> Result<()> {
             }
             params.push(("pageToken", page.clone()));
         }
-        let data = fetch(client, &query("/messages", &params), None)?;
+        let data = View::Search
+            .get(client, &query("/messages", &params))
+            .map_err(|e| mail_error(e, None, "Gmail API error"))?;
         let failed = |e| mail_error(e, None, "Gmail API error");
         if !js_truthy(&total) {
             response::present(&data, "response.data.resultSizeEstimate").map_err(failed)?;
@@ -170,7 +174,9 @@ fn list(client: &Client, a: &Args) -> Result<()> {
                 "/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date",
                 enc(&js_field(m, "id"))
             );
-            *m = fetch(client, &path, None)?;
+            *m = View::Metadata
+                .get(client, &path)
+                .map_err(|e| mail_error(e, None, "Gmail API error"))?;
             validate_message(m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
         }
     }
@@ -214,17 +220,6 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn attachment_response(
-    client: &Client,
-    path: &str,
-    id: &str,
-    fields: SdkFields<'_>,
-) -> Result<Value> {
-    client
-        .request_decoded("GET", path, Value::Null, fields)
-        .map_err(|(_, _, e)| mail_error(e, Some(id), "Gmail API error"))
-}
-
 fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
     let id = a.arg(0)?;
     let wanted = a.get("name").filter(|s| !s.is_empty());
@@ -240,7 +235,9 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
             enc(id),
             enc(&js_label(&p["body"]["attachmentId"]))
         );
-        let data = attachment_response(client, &path, id, SdkFields::GmailAttachment)?;
+        let data = View::Attachment
+            .get(client, &path)
+            .map_err(|e| mail_error(e, Some(id), "Gmail API error"))?;
         response::present(&data, "response.data.data").map_err(mime::api_error)?;
         if !js_truthy(&data["data"]) {
             continue;
@@ -305,11 +302,16 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
         enc(id),
         if raw { "raw" } else { "full" }
     );
-    let m = if op == "attachment" {
-        attachment_response(client, &path, id, SdkFields::GmailMessage)?
+    let view = if op == "attachment" {
+        View::Attachments
+    } else if raw {
+        View::Raw
     } else {
-        fetch(client, &path, Some(id))?
+        View::Full
     };
+    let m = view
+        .get(client, &path)
+        .map_err(|e| mail_error(e, Some(id), "Gmail API error"))?;
     if op == "attachment" {
         response::present(&m, "message.data.payload").map_err(mime::api_error)?;
     } else {

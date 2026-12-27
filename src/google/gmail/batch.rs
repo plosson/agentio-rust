@@ -9,9 +9,14 @@ fn retry(
     retries: u32,
     stop: Option<&workers::Cancellation>,
 ) -> Result<Value> {
+    let fields = if method == "GET" {
+        SdkFields::Gmail(View::ThreadIds)
+    } else {
+        SdkFields::All
+    };
     let mut attempt = 0;
     loop {
-        let (status, error) = match client.request_with_codes(method, path, body.clone()) {
+        let (status, error) = match client.request_decoded(method, path, body.clone(), fields) {
             Ok(data) => return Ok(data),
             Err((http, code, error)) => (code.as_f64().unwrap_or(f64::from(http)), error),
         };

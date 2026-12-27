@@ -195,12 +195,8 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     let reply = !thread.is_empty();
     let draft = a.pos.first();
     if let Some(id) = draft {
-        let d = client
-            .request(
-                "GET",
-                &format!("/drafts/{}?format=metadata", enc(id)),
-                Value::Null,
-            )
+        let d = View::Draft
+            .get(client, &format!("/drafts/{}?format=metadata", enc(id)))
             .map_err(|e| draft_error(id, "read", e))?;
         if !reply {
             validate_headers(&d["message"]).map_err(context_error)?;
@@ -223,7 +219,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             }
         }
     }
-    let profile = client.request("GET", "/profile", Value::Null)?;
+    let profile = client.get_fields("/profile", &["emailAddress"])?;
     let from = clean(
         profile["emailAddress"]
             .as_str()
@@ -231,7 +227,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             .unwrap_or("me"),
     )?;
     if reply {
-        let t = client.request("GET", &format!("/threads/{}", enc(&thread)), Value::Null)?;
+        let t = View::Reply.get(client, &format!("/threads/{}", enc(&thread)))?;
         let last = reply_message(&t, &thread)?;
         if to.is_empty() {
             let target = header(last, "reply-to");
@@ -325,8 +321,13 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     }
     if op == "send" {
         let res = client
-            .request("POST", "/messages/send", msg)
-            .map_err(|e| mail_error(e, None, "Failed to send email"))?;
+            .request_decoded(
+                "POST",
+                "/messages/send",
+                msg,
+                SdkFields::Object(&["id", "threadId"]),
+            )
+            .map_err(|(_, _, e)| mail_error(e, None, "Failed to send email"))?;
         message_ids(&res).map_err(|e| mail_error(e, None, "Failed to send email"))?;
         println!(
             "Message sent\nID: {}\nThread: {}",
@@ -334,23 +335,23 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             text(&res, "threadId")
         );
     } else {
-        let res = if let Some(id) = draft {
-            client
-                .request(
-                    "PUT",
-                    &format!("/drafts/{}", enc(id)),
-                    json!({"message":msg}),
-                )
-                .map_err(|e| draft_error(id, "update", e))?
-        } else {
-            client
-                .request("POST", "/drafts", json!({"message":msg}))
-                .map_err(|e| mail_error(e, None, "Failed to create draft"))?
+        let (method, path) = match draft {
+            Some(id) => ("PUT", format!("/drafts/{}", enc(id))),
+            None => ("POST", "/drafts".into()),
         };
-        require_id(&res).map_err(|e| match draft {
+        let failed = |e| match draft {
             Some(id) => draft_error(id, "update", e),
             None => mail_error(e, None, "Failed to create draft"),
-        })?;
+        };
+        let res = client
+            .request_decoded(
+                method,
+                &path,
+                json!({"message":msg}),
+                SdkFields::Gmail(View::DraftReceipt),
+            )
+            .map_err(|(_, _, e)| failed(e))?;
+        require_id(&res).map_err(failed)?;
         let id = text(&res, "id");
         let mid = text(&res["message"], "id");
         let tid = res["message"]["threadId"]
@@ -358,11 +359,8 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             .filter(|s| !s.is_empty())
             .unwrap_or(&thread);
         let in_conversation = if draft.is_some() && !reply && !tid.is_empty() {
-            let t = client.request(
-                "GET",
-                &format!("/threads/{}?format=minimal", enc(tid)),
-                Value::Null,
-            )?;
+            let t =
+                View::ThreadLabels.get(client, &format!("/threads/{}?format=minimal", enc(tid)))?;
             thread_has_mail(&t)?
         } else {
             reply

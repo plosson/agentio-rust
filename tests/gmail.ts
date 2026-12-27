@@ -42,6 +42,9 @@ async function pairReads(){
   }
 }
 const encoded=(s:string)=>Buffer.from(s).toString("base64url");
+// Simulate provider metadata outside serde_json's number range at any depth.
+let extraProfile=false;
+const withMetadata=(data:unknown)=>new Response(JSON.stringify(data).replaceAll('"@extra@"',nestedJson),{headers:{"content-type":"application/json"}});
 const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc:"Bob,   Pat",Subject:"First",Date:"Today"}).map(([name,value])=>({name,value}));
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});
@@ -108,6 +111,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/messages")){
     if(u.searchParams.get("q")==="noid")return Response.json({messages:[{id:"noid",threadId:"first"}]});
     const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
+    if(q==="metadata")return withMetadata(page?{messages:[{id:"empty",threadId:"second"}]}:{
+      resultSizeEstimate:2,nextPageToken:"continue",messages:[{id:"metadata",threadId:"first",extra:"@extra@"}]});
     if(q && Object.hasOwn(payloads,q))return Response.json({messages:[{id:q,threadId:"first"},{id:"two",threadId:"next"}]});
     if(q && Object.hasOwn(invalidPages,q))return Response.json(invalidPages[q]);
     if(q==="samepage")return Response.json({messages:[{id:"one",threadId:"first"}],nextPageToken:u.searchParams.get("maxResults")==="1"?undefined:"same"});
@@ -131,18 +136,28 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/no-data"))return Response.json({});
     return Response.json({data:Buffer.from([0,255,1,path.charCodeAt(path.length-1)]).toString("base64url")});
   }
-  if(path.endsWith("/profile"))return Response.json({emailAddress:"demo+agent@example.org"});
+  if(path.endsWith("/profile"))return withMetadata({emailAddress:"demo+agent@example.org",extra:extraProfile?"@extra@":undefined});
+  if(message?.raw?.includes("Subject: Receipt")){
+    const receipt={id:"sent",threadId:"abcd",extra:"@extra@"};
+    return withMetadata(path.endsWith("/messages/send")?receipt:{id:"r-demo",message:receipt});
+  }
   if(path.endsWith("/messages/send"))return Response.json({id:"sent",threadId:"abcd"});
   if(path.endsWith("/drafts")||path.includes("/drafts/")&&req.method!=="DELETE"){
     if(req.method==="GET" && path.endsWith("/broken"))return Response.json({message:{payload:payloads.invalidHeaders}});
+    if(req.method==="GET" && path.endsWith("/metadata-bad-ref"))return withMetadata({message:{
+      threadId:"feed",payload:{headers:[{name:"References",value:123,extra:"@extra@"}]}
+    }});
     if(req.method==="GET" && path.endsWith("/bad-ref"))return Response.json({message:{payload:{headers:[{name:"References",value:123}]}}});
     const key=path.split("/").pop()!;
     if(req.method==="GET" && Object.hasOwn(replyThreads,key))return Response.json({message:{threadId:key}});
     const current={id:"old",threadId:"feed",payload:{headers:[{name:"References",value:"<first>\r\n<second>"},{name:"In-Reply-To",value:"<second>"}]}};
+    if(key==="metadata" && req.method==="GET")return withMetadata({message:{...current,payload:{
+      headers:current.payload.headers.map(h=>({...h,extra:"@extra@"})),parts:"@extra@"}}});
     return Response.json({id:"r-demo",message:req.method==="GET"?current:{id:"saved",threadId:body.message.threadId??"beef"}});
   }
   if(path.includes("/threads/")){
     const id=path.split("/").pop()!;
+    if(id==="abcd01")return withMetadata({messages:[{id:"one",payload:{headers:[...headers,{name:"Message-ID",value:"<one>",extra:"@extra@"}],parts:"@extra@"}},{id:"two",labelIds:["DRAFT"]}]});
     if(Object.hasOwn(replyThreads,id))return Response.json(replyThreads[id]);
     if(id.startsWith("parallelFail")||id==="parallelHeld"){
       if(id==="parallelHeld"){
@@ -169,7 +184,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(Object.hasOwn(invalidPages,id))return Response.json(invalidPages[id]);
     if(id==="ratethread" && calls.length===2)return Response.json({error:{message:"Try again"}},{status:503});
   }
-  if(path.endsWith("/threads/feed"))return Response.json({messages:[{labelIds:["INBOX"]}]});
+  if(path.endsWith("/threads/feed"))return withMetadata({messages:[{labelIds:["INBOX"],extra:"@extra@"}]});
   if(path.endsWith("/threads/abcd")||path.endsWith("/threads/dad")){
     const original={payload:{headers:[...headers,{name:"Reply-To",value:"ada@example.org"},{name:"Message-ID",value:"<reply>"},{name:"References",value:"<prior>"}]}};
     return Response.json({messages:[...(path.endsWith("dad")?[]:[original]),{labelIds:["DRAFT"]}]});
@@ -202,6 +217,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/batchModify"))return body.ids.includes("bad")?Response.json({error:{message:"Rejected"}},{status:400}):new Response(null,{status:204});
   if(req.method==="POST")return Response.json({});
   const id=path.split("/").pop();
+  if(id==="largeMessage")return Response.json({id,threadId:"first",payload:{headers,parts:[
+    {mimeType:"application/octet-stream",body:{data:"YWFh".repeat(8*1024*1024)}},part("text/plain","After large part")
+  ]}});
+  if(id==="metadata")return withMetadata({id,threadId:"first",labelIds:["INBOX"],snippet:"Preview",raw:encoded("Raw body"),
+    payload:{headers:headers.map(h=>({...h,extra:"@extra@"})),parts:[
+      {mimeType:"text/plain",body:{data:encoded("Plain body"),extra:"@extra@"}},
+      {parts:[part("text/html","<p>HTML</p>"),{...first,extra:"@extra@"}]}
+    ]}});
   if(id==="large")return Response.json({payload:{parts:[first,file("large.bin","large-body"),file("last.txt","last")]}});
   if(id==="overflowBody")return Response.json({payload:file("ok.txt","overflow-meta")});
   if(id==="nestedPart")return new Response('{"payload":{"parts":[{"filename":"first.txt","headers":'+nestedJson+',"body":{"attachmentId":"first","size":1e400}}]}}',{headers:{"content-type":"application/json"}});
@@ -230,6 +253,17 @@ async function check(args:string[],options:Parameters<typeof compareGoogle>[4]={
   count++;
 }
 try{
+  await check(["draft","metadata","--to","ada@example.org","--subject","Update","--body","Here"]);
+  for(const op of ["send","draft"])await check([op,"--reply-to","abcd01","--body","Reply"]);
+  await check(["label","abcd01","--thread","--apply","urgent"]);
+  extraProfile=true;
+  for(const args of [["send"],["draft"],["draft","r-demo"]])
+    await check([...args,"--to","ada@example.org","--subject","Receipt","--body","Here"]);
+  extraProfile=false;
+  await check(["get","largeMessage"]);
+  for(const format of ["text","html","raw"])await check(["get","metadata","--format",format]);
+  await check(["list","--query","metadata"]);
+  await check(["search","--query","metadata","--limit","101","--ids-only"]);
   for(const id of ["large","overflowBody","overflowMessage","nestedPart"]){
     const dir=mkdtempSync("/tmp/gmail-batch-");
     function verifyFiles(){
@@ -458,6 +492,7 @@ try{
   for(const args of [
     ...Object.keys(replyThreads).flatMap(id=>["send","draft"].map(op=>[op,"--reply-to",id,...fields])),
     ...Object.keys(replyThreads).map(id=>["draft",id,...fields]),
+    ["draft","metadata-bad-ref",...fields],["draft","metadata-bad-ref","--reply-to","abcd",...fields],
     ["draft","bad-ref",...fields],["draft","broken",...fields],["draft","broken","--reply-to","abcd",...fields],
     ...[["send"],["draft"],["draft","r-demo"]].map(args=>[...args,"--to","test@example.org","--subject","No ID","--body","Body"]),
     ["send","--to","test@example.org","--subject","No thread","--body","Body"],

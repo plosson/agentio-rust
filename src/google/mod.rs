@@ -205,7 +205,7 @@ impl<'a> Client<'a> {
             let status = reply.status();
             let limit = if !status.is_success() {
                 1024 * 1024
-            } else if matches!(fields, SdkFields::GmailMessage | SdkFields::GmailAttachment) {
+            } else if matches!(fields, SdkFields::Gmail(view) if view.includes_content()) {
                 // Allow a 50 MiB incoming message plus base64 and JSON overhead.
                 80 * 1024 * 1024
             } else {
