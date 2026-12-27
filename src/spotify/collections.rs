@@ -837,9 +837,14 @@ fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
     let mut collect = |doc: &JsonDocument, x: &Value, k: &str, pl: Option<&Value>| -> Result<()> {
         let name = js_field(x, "name");
         let (matches, label) = if matches!(k, "track" | "album") {
+            check_interpolation(&x["name"])?;
+            for artist in items(x, "artists") {
+                check_interpolation(&artist["name"])?;
+            }
             let mut blob = format!("{name} {}", output::names(x, "artists", " "));
             if k == "track" {
                 blob.push(' ');
+                check_interpolation(&x["album"]["name"])?;
                 blob += &output::optional_label(&x["album"]["name"])
             }
             (
@@ -899,7 +904,11 @@ fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
                 .iter()
                 .filter(|p| js_truthy(&p["collaborative"]) || owned_by(p, &me))
             {
+                check_interpolation(&p["name"])?;
                 eprintln!("Searching playlist {}…", doc.display(&js_field(p, "name")));
+                if !can_interpolate(&p["id"]) {
+                    continue;
+                }
                 let id = js_field(p, "id");
                 let Ok(id) = path_id(&id) else {
                     continue;
@@ -909,8 +918,12 @@ fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
                     continue;
                 };
                 for row in rows {
-                    if row["track"].is_object() {
-                        collect(&doc, &row["track"], "track", Some(p))?
+                    // Bun catches failures per playlist. Keep earlier hits and
+                    // resume with the next playlist after a bad track label.
+                    if row["track"].is_object()
+                        && collect(&doc, &row["track"], "track", Some(p)).is_err()
+                    {
+                        break;
                     }
                 }
             }

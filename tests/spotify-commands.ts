@@ -64,6 +64,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("library-scan:")){
+    const bad={toString:null};
+    const value=mode.slice("library-scan:".length);
+    if(path==="/me")return Response.json({id:"owner"});
+    if(path==="/me/playlists")return Response.json({items:[
+      {...playlist,id:value==="id"?bad:"first",name:value==="name"?bad:42},
+      {...playlist,id:"second",name:["Later","list"]}
+    ]});
+    if(path==="/playlists/first/items"){
+      const broken=value==="artist"?{artists:[{name:bad}]}:value==="album"?{album:{name:bad}}:{name:bad};
+      return Response.json({items:[{track},{track:{...track,...broken}},{track:{...track,name:"Test skipped"}}]});
+    }
+    if(path==="/playlists/second/items")return Response.json({items:[{track:{...track,name:"Test later"}}]});
+    throw Error("Unexpected library request "+path);
+  }
   if(mode==="split-playlist"||mode==="split-receipt"){
     const meta={...playlist,name:"Mix\ud800",uri:"spotify:playlist:mix\udfff",owner:{id:"owner",display_name:"Demo\0d800"}};
     if(req.method!=="GET")return Response.json({...meta,snapshot_id:"rev\ud800\0dfff"});
@@ -369,13 +384,13 @@ async function check(argv:string[],scenario="",input="",ro=false){
   registerSpotifyCommands(program);
   const log=console.log,error=console.error,write=process.stdout.write;
   let expected=""; diagnostics="";
-  console.log=(...values)=>{expected+=values.map(String).join(" ")+"\n"};
+  console.log=(...values)=>{expected+=values.map(v=>typeof v==="string"?v:Bun.inspect(v)).join(" ")+"\n"};
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
   catch(e){
     const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
-    const badShape=(scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
+    const badShape=(scenario.startsWith("library-scan:") || scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
     if(!e.code && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
@@ -803,9 +818,29 @@ try{
       {item:{uri:null},context:{uri:false}},
     ])await payload(["player","status",...flags],state);
   }
-  // JSON can replace an object's toString method with data. A failed
-  // conversion of the target ID must stop before any playback request.
+  // Scan failures skip the rest of the affected playlist, preserving earlier hits.
   const unprintable={toString:null};
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    for(const field of ["track","artist","album","name","id"]){
+      await check(["library","search","Test","--type","","--in-playlists",...flags],"library-scan:"+field);
+    }
+    for(const type of ["track","album"]){
+      for(const field of [{name:unprintable},{artists:[{name:unprintable}]},{album:{name:unprintable}}]){
+        await payload(["library","search","Test","--type",type+"s",...flags],{items:[{[type]:{...catalog[type],...field}}]});
+      }
+    }
+    for(const uri of [unprintable,["one","two"],null,undefined]){
+      await payload(["library","search","Test","--type","tracks",...flags],{items:[{track:{...track,uri}}]});
+    }
+  }
+  for(const uri of [unprintable,["one","two"],false,0,null,undefined]){
+    const song={...track,uri};
+    await payload(["top","tracks","--uris-only"],{items:[song]});
+    await payload(["player","devices","--uris-only"],{devices:[{...devices[0],id:uri}]});
+    await payload(["player","queue","--uris-only"],{currently_playing:song,queue:[song]});
+    await payload(["history","--uris-only"],{items:[{track:song}]});
+  }
+  // A failed conversion of the target ID must stop before any playback request.
   for(const id of [unprintable,["desk",[unprintable]]]){
     const target={...devices[0],id};
     for(const action of [["play"],["play","--device","Café"],["pause"],["next"],["previous"],

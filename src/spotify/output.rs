@@ -238,7 +238,11 @@ fn lines(
         }
     };
     // Only some commands filter empty URIs. Lists preserve one line per result.
-    let present = |id: &Value| js_truthy(id).then(|| js_label(id));
+    let present = |id: &Value| js_truthy(id).then(|| inspect::bun_console(id));
+    let uri_line = |row: &Value| {
+        row.get("uri")
+            .map_or_else(|| "undefined".to_owned(), inspect::bun_console)
+    };
     match kind {
         "status" => {
             if v["playing"] == false {
@@ -301,7 +305,6 @@ fn lines(
             }
             for d in items(v, "devices") {
                 if uris {
-                    check_interpolation(&d["id"])?;
                     emit(String::new(), present(&d["id"]));
                     continue;
                 }
@@ -329,7 +332,7 @@ fn lines(
             for (i, item) in items(v, "queue").iter().enumerate() {
                 emit(
                     format!(" {:2}. {}  {}", i + 1, caption(item), js_field(item, "uri")),
-                    Some(js_field(item, "uri")),
+                    Some(uri_line(item)),
                 )
             }
         }
@@ -338,11 +341,15 @@ fn lines(
                 emit("No matches".into(), None)
             }
             for h in items(v, "hits") {
-                let location = text(h, "where");
-                let extra = if location.is_empty() {
-                    String::new()
+                if uris {
+                    emit(String::new(), Some(uri_line(h)));
+                    continue;
+                }
+                check_interpolation(&h["uri"])?;
+                let extra = if js_truthy(&h["where"]) {
+                    format!(" (in {})", js_field(h, "where"))
                 } else {
-                    format!(" (in {location})")
+                    String::new()
                 };
                 emit(
                     format!(
@@ -351,7 +358,7 @@ fn lines(
                         text(h, "label"),
                         js_field(h, "uri")
                     ),
-                    Some(js_field(h, "uri")),
+                    None,
                 )
             }
         }
@@ -391,7 +398,7 @@ fn lines(
                                 caption(item),
                                 js_field(item, "uri")
                             ),
-                            Some(js_field(item, "uri")),
+                            Some(uri_line(item)),
                         )
                     }
                     "entry" => {
@@ -411,10 +418,10 @@ fn lines(
                             present(&row["uri"]).or_else(|| present(&item["uri"])),
                         );
                     }
-                    _ if uris => emit(String::new(), Some(js_field(row, "uri"))),
+                    _ if uris => emit(String::new(), Some(uri_line(row))),
                     _ => emit(
                         format!("{n:>2}. {}", list_label(kind, row)?),
-                        Some(js_field(row, "uri")),
+                        Some(uri_line(row)),
                     ),
                 }
             }
