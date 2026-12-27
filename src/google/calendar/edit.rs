@@ -2,6 +2,7 @@
 //! for each attendee alongside the few fields needed to identify guests.
 use super::*;
 use crate::google::response::RawObject;
+use crate::services::fields::Shape;
 use serde_json::value::{RawValue, to_raw_value};
 
 fn invalid_edit(_: serde_json::Error) -> Error {
@@ -38,7 +39,13 @@ impl Source {
                 continue;
             };
             data[key] = match key {
-                "start" | "end" => View::time(fields, value)?,
+                // Bun checks recurrence.length and uses the start zone for
+                // both endpoints. No rule text or end zone enters the patch.
+                "recurrence" => Shape::Length.read(value.get()).map_err(invalid_edit)?,
+                "start" => fields.object(value, |time| {
+                    fields.select(time, &["dateTime", "timeZone"])
+                })?,
+                "end" => fields.object(value, |time| fields.select(time, &["dateTime"]))?,
                 "attendees" if value.get().starts_with('[') => {
                     let rows: Vec<&RawValue> =
                         serde_json::from_str(value.get()).map_err(invalid_edit)?;

@@ -62,6 +62,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     {email:"me@example.org",displayName:"Me\udfff",self:true,comment:"keep\udfff",responseStatus:"tentative",
       settings:{nested:"name\ud800",value:"\0d800"}}
   ]});
+  if(req.method==="GET" && path.endsWith("/seriesnote"))
+    return Response.json({...event,recurrence:[...event.recurrence,"X-NOTE:team\ud800"]});
+  if(req.method==="GET" && path.endsWith("/endzone"))
+    return Response.json({...event,end:{...event.end,timeZone:"unused\udfff"}});
   if(req.method==="GET" && path.endsWith("/hugeguest")){
     const extra="[".repeat(540)+"0"+"]".repeat(540);
     const raw=JSON.stringify({...event,attendees:[{email:"old@example.org",self:true,extra:"oversized"}]});
@@ -231,8 +235,10 @@ try {
     ["get","primary","rich"],["get","primary","hugeguest"],["get","primary","extended"],
     ["create","--summary","Metadata","--from",start,"--to",end],["update","primary","abc","--summary","Metadata"]
   ])await check(args);
-  await check(["update","primary","rich","--from",start]);
-  assert.deepEqual((calls.at(-1) as any).body,{start:event.start,end:{dateTime:end,timeZone:"Europe/Brussels"}});
+  for(const id of ["rich","seriesnote","endzone"]){
+    await check(["update","primary",id,"--from",start]);
+    assert.deepEqual((calls.at(-1) as any).body,{start:event.start,end:{dateTime:end,timeZone:"Europe/Brussels"}});
+  }
   await check(["update","primary","rich","--timezone","UTC"]);
   assert.deepEqual((calls.at(-1) as any).body,{start:{dateTime:start,timeZone:"UTC"},end:{dateTime:end,timeZone:"UTC"}});
   await check(["create","widezone","--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=WEEKLY"]);

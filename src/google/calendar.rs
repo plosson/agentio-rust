@@ -469,7 +469,6 @@ fn event_body(
     let current = &source.data;
     let rules = &current["recurrence"];
     let recurring = a.has("rrule")
-        || rules.as_array().is_some_and(|v| !v.is_empty())
         || rules.as_str().is_some_and(|v| !v.is_empty())
         || js_truthy(&rules["length"]);
     let timed = [start, end].into_iter().flatten().any(|s| s.contains('T'));

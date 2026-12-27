@@ -11,7 +11,7 @@ pub(in crate::google) enum View {
 }
 
 impl View {
-    pub(super) fn time(fields: SdkFields<'_>, raw: &serde_json::value::RawValue) -> Result<Value> {
+    fn time(fields: SdkFields<'_>, raw: &serde_json::value::RawValue) -> Result<Value> {
         fields.object(raw, |time| {
             fields.select(time, &["date", "dateTime", "timeZone"])
         })
