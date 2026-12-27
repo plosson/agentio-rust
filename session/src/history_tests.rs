@@ -351,6 +351,23 @@ async fn compare_bun_history() -> Result<(), Failure> {
                     history(&mut archive, &sync, s(&recording, "me"))?;
                     continue;
                 }
+                "read-marker" => {
+                    use whatsapp_rust::wacore::types::events::MarkChatAsReadUpdate;
+                    let mut action = wa::sync_action_value::MarkChatAsReadAction::default();
+                    action.read = payload["read"].as_bool();
+                    let update = MarkChatAsReadUpdate::builder()
+                        .jid(s(payload, "id").parse()?)
+                        .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
+                        .action(Box::new(action))
+                        .from_full_sync(payload["initial"] == true)
+                        .build();
+                    store_event(
+                        &mut archive,
+                        &Event::MarkChatAsReadUpdate(update),
+                        s(&recording, "me"),
+                    )?;
+                    continue;
+                }
                 "groups.update" => {
                     use whatsapp_rust::wacore::{
                         stanza::groups::GroupNotificationAction, types::events::GroupUpdate,
@@ -523,7 +540,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 106);
+    assert_eq!(checks, 116);
     Ok(())
 }
 

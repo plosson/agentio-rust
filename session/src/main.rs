@@ -346,7 +346,10 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
             }
         }
         Event::MarkChatAsReadUpdate(update) => {
-            if update.action.read == Some(true) {
+            // Baileys emits a null count for an initial read marker. Keep
+            // the count supplied by history. Other markers yield zero or
+            // the "marked unread" sentinel (-1), which Bun clamps to zero.
+            if !update.from_full_sync || update.action.read != Some(true) {
                 db.sync_chat(&update.jid.to_non_ad_string(), None, Some(0), None)?;
             }
         }

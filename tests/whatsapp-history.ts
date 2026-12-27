@@ -31,7 +31,7 @@ function msg(id:number,text="body "+id,chat=alice,fromMe=false){
 }
 // Feed both libraries the same protobuf. Baileys derives names and
 // address mappings before the plugin sees the history event.
-const {proto,processHistoryMessage,WAMessageStubType}=await import("baileys");
+const {proto,processHistoryMessage,processSyncAction,WAMessageStubType}=await import("baileys");
 const types=proto.HistorySync.HistorySyncType;
 async function wire(data:Parameters<typeof proto.HistorySync.encode>[0]){
   const bytes=proto.HistorySync.encode(data).finish();
@@ -179,6 +179,37 @@ await emit("messages.upsert",{type:"append",messages:[member(1151,me,"My phone",
 await check("read",{chat:room,last:2},true);
 await emit("messages.upsert",{type:"notify",messages:[member(1152,alice,"Alice")]});
 await check("read",{chat:room,last:3,receipts:false});
+// A redelivery replaces the message but a live notification still counts.
+// The phone can later resend that ID with a request ID and a better body.
+const replayChat="33670000020@s.whatsapp.net";
+const replay=msg(1160,"first",replayChat);
+await emit("messages.upsert",{type:"notify",messages:[replay,msg(1160,"redelivered",replayChat)]});
+await check("read",{chat:replayChat,receipts:false});
+assert.equal(steps.at(-1).expected.chat.unread,2);
+assert.equal(steps.at(-1).expected.messages.length,1);
+await emit("messages.upsert",{type:"notify",requestId:"phone",messages:[msg(1160,"recovered",replayChat)]});
+await check("read",{chat:replayChat},true);
+assert.equal(steps.at(-1).expected.chat.unread,2);
+await check("read",{chat:replayChat});
+assert.equal(steps.at(-1).expected.receiptsSent,1);
+await check("read",{chat:replayChat,receipts:false});
+assert.equal(steps.at(-1).expected.chat.unread,0);
+// Compare the library's real read-marker projection with SDK events, including
+// an initial snapshot received after the phone supplied its unread total.
+for(const initial of [true,false]){
+  for(const read of [true,false,undefined]){
+    await emit("chats.update",[{id:replayChat,unreadCount:7}]);
+    const payload={id:replayChat,initial,read};
+    steps.push({event:"read-marker",payload});
+    processSyncAction({
+      index:["markChatAsRead",replayChat],
+      syncAction:{value:{markChatAsReadAction:{read}}}
+    } as any,{emit:socket.emit.bind(socket)} as any,{id:me},initial?{accountSettings:{}}:undefined);
+    await tick();
+    await check("read",{chat:replayChat,receipts:false});
+    assert.equal(steps.at(-1).expected.chat.unread,initial&&read?7:0);
+  }
+}
 // Sparse sync records should not invent chats. A zero count still
 // clears an existing chat, and a supplied name alone creates one.
 const sparse="33670000001@s.whatsapp.net",named="33670000002@s.whatsapp.net";

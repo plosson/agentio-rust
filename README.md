@@ -388,6 +388,8 @@ Media downloads can exceed 100 MiB. The worker verifies the download before send
 
 The worker saves each WhatsApp history event in one encrypted database transaction. If a write fails, the archive keeps its previous contact mappings, names, chat summaries, unread counts and messages.
 
+An initial read marker preserves the unread count from the phone’s history. Later read markers clear that count. As in Bun, manually marking a chat unread does not add a message to the count. Repeated live notifications with the same message ID each increase the unread count, but the archive keeps only the latest copy. A resend requested from the phone replaces the message without increasing the count.
+
 The worker retains the 100 most recent messages per chat, including media references. If the phone supplies no timestamp or sends zero, the worker records the arrival time before sorting and trimming the chat. The saved time also determines the conversation preview and survives restarts. It stores previews, timestamps and unread counts separately so a sync can report more unread messages than the cache contains. **Opening an older Rust archive migrates it in place and removes cached messages beyond this limit.** Back up the encrypted session directory first if you need the older cache. This migration affects the local cache only. It does not delete messages on the phone.
 
 History sync skips new conversations that contain only an ID or a zero unread count. An explicit zero still clears an existing chat’s unread count. Live chat title updates leave saved and self-reported contact names alone. During history sync, the worker takes the first available contact name from the display name, chat name or username. It skips messages without a chat address.
