@@ -9,7 +9,7 @@ export const refusedOrigin="http://127.0.0.1:18081";
 
 // Finish sending a valid payload, then break the HTTP transfer before
 // the declared length or the final chunk. Neither reply is safe to use.
-export async function interruptedProvider(reply:(req:Request)=>Promise<{status:number,data:unknown,complete?:boolean,chunked?:boolean,retryAfter?:number[]}>){
+export async function interruptedProvider(reply:(req:Request)=>Promise<{status:number,data:unknown,complete?:boolean,chunked?:boolean,retryAfter?:number[]}|null>){
   assert(existsSync("/.dockerenv"));
   const server=createServer(socket=>{
     let input=Buffer.alloc(0),sent=false;
@@ -30,7 +30,10 @@ export async function interruptedProvider(reply:(req:Request)=>Promise<{status:n
       if(input.length<end+4+size)return;
       sent=true;
       const req=new Request("http://"+headers.get("host")+path,{method,headers,body:size?input.subarray(end+4):undefined});
-      const {status,data,complete,chunked,retryAfter=[0]}=await reply(req);
+      const response=await reply(req);
+      // The server received the full request but closed before sending a status.
+      if(response===null){socket.end();return}
+      const {status,data,complete,chunked,retryAfter=[0]}=response;
       const body=data instanceof Response?Buffer.from(await data.arrayBuffer()):Buffer.from(JSON.stringify(data));
       const type=data instanceof Response?data.headers.get("content-type")||"application/octet-stream":"application/json";
       const encoding=data instanceof Response&&data.headers.get("content-encoding");

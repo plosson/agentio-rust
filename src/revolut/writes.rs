@@ -133,10 +133,11 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         if !confirm(a, summary.clone())? {
             return Ok(Value::Null);
         }
-        let rid = a
+        let supplied = a
             .get("request-id")
             .map(|s| s.trim_matches(js_space))
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let rid = supplied
             .map(String::from)
             .unwrap_or_else(crate::memory::uuid);
         let mut b = json!({"request_id":rid,"source_account_id":from,"target_account_id":to,"amount":amount,"currency":currency});
@@ -144,7 +145,9 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         let v = api
             .object("transfer", "/transfer", b)
             .map_err(|Error(k, msg)| {
-                if k == "NETWORK_ERROR" {
+                // Only a generated ID would otherwise be lost on disconnect.
+                // Never echo a caller's request ID into the diagnostic.
+                if k == "NETWORK_ERROR" && supplied.is_none() {
                     Error(
                         k,
                         format!(

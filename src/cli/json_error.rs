@@ -152,7 +152,11 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
     if msg.starts_with("expected `:`") {
         return missing_colon.into();
     }
-    if msg.starts_with("trailing comma") {
+    // RawValue skips collection contents when decoding acknowledgements.
+    // It reports the closing bracket as an unexpected value after a comma.
+    if msg.starts_with("trailing comma")
+        || (container == Some('[') && last == ',' && token.starts_with(']') && ch == Some(']'))
+    {
         return if ch == Some(']') {
             "Unexpected comma at the end of array expression"
         } else {
@@ -334,6 +338,7 @@ fn compare_bun_json_errors() {
         "foo-bar",
         "é",
         "[null,]",
+        "{\"id\":\"saved\",\"extra\":[1, \n ]}",
         "[1,}",
         "[1, bad]",
         "-Infinity",
@@ -367,10 +372,16 @@ fn compare_bun_json_errors() {
     assert_eq!(expected.len(), inputs.len());
     let mut mismatches = Vec::new();
     for (raw, want) in inputs.into_iter().zip(expected) {
-        let error = serde_json::from_str::<serde_json::Value>(raw).unwrap_err();
-        let actual = format!("JSON Parse error: {}", json_error(raw, &error));
-        if actual != want {
-            mismatches.push((raw, actual, want, error.to_string()));
+        for error in [
+            serde_json::from_str::<serde_json::Value>(raw).unwrap_err(),
+            crate::services::fields::Shape::Acknowledgement
+                .read(raw)
+                .unwrap_err(),
+        ] {
+            let actual = format!("JSON Parse error: {}", json_error(raw, &error));
+            if actual != want {
+                mismatches.push((raw, actual, want.clone(), error.to_string()));
+            }
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");

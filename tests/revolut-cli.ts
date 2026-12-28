@@ -69,6 +69,12 @@ const server=Bun.serve({...listener,async fetch(req){
    body.request_id="uuid";
  }
  calls.push([...call,mode==="uuid"?JSON.stringify(body):raw]);
+ if(mode.startsWith("ack:")&&req.method!=="GET"){
+   const reply=mode.slice(4);
+   if(reply==="204")return new Response(null,{status:204});
+   if(reply==="429"||reply==="503")return new Response("busy",{status:Number(reply),headers:{"retry-after":"0"}});
+   return new Response(reply,{headers:{"content-type":"application/json"}});
+ }
  if(mode.startsWith("payment:")){
    const {replies}=JSON.parse(mode.slice(8));
    if(Object.hasOwn(replies,path))return Response.json(replies[path]);
@@ -135,6 +141,17 @@ const server=Bun.serve({...listener,async fetch(req){
 }});
 const broken=await interruptedProvider(async req=>{
  const path=new URL(req.url).pathname;
+ if(mode.startsWith("cut:write:")){
+   assert.equal(req.headers.get("authorization"),"Bearer "+token);
+   calls.push([req.method,path,await req.text()]);
+   if(req.method==="GET"){
+     assert(path.endsWith("/accounts")||path.endsWith("/counterparty/cp"));
+     return {status:200,data:path.endsWith("/accounts")?accounts:cp,complete:true};
+   }
+   if(mode==="cut:write:disconnect")return null;
+   const status=Number(mode.split(":")[2]);
+   return {status,data:status===200?{id:"saved",state:"completed"}:{error:"busy"},chunked:mode.endsWith(":chunked")};
+ }
  calls.push([req.method,path,req.headers.get("authorization")!==null]);
  if(path.endsWith("/expenses/exp"))return {status:200,data:{...expense,receipt_ids:["pdf"]},complete:true};
  const status=Number(mode.split(":")[1]);
@@ -181,7 +198,16 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
      assert.deepEqual(actual.calls.map(c=>c[0]),ok?["GET",args[0]==="links"?"POST":"DELETE"]:["GET"]);
    }
    if(scenario==="latin")assert.deepEqual(actual.saved.map(([name])=>name),["Reçu-2.pdf","Reçu.pdf"]);
-   if(scenario.startsWith("cut:")){
+   const writeReply=scenario.startsWith("cut:write:")||scenario.startsWith("ack:");
+   if(writeReply){
+     const writes=actual.calls.filter(c=>c[0]!=="GET");
+     assert.equal(writes.length,1);
+     if(scenario.startsWith("cut:write:")){
+       assert.match(expected.err,scenario.endsWith(":disconnect")?/NETWORK_ERROR/:/ECONNRESET/);
+       if(writes[0][1].endsWith("/transfer"))assert.equal(JSON.parse(writes[0][2]).request_id,"stable");
+     }
+     if(!ok)assert.equal(actual.out,"");
+   }else if(scenario.startsWith("cut:")){
      assert.equal(actual.calls.length,args[0]==="receipt"?2:1);
      assert.match(expected.err,/ECONNRESET/);
      if(args[0]==="receipt")assert.deepEqual(actual.saved,[["pdf.bin",Buffer.from("previous").toString("hex")]]);
@@ -191,7 +217,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    if(args[0]==="pay"){
      const writes=actual.calls.filter(c=>c[0]==="POST");
      assert(writes.length<=1);
-     if(scenario.startsWith("payment:"))assert.equal(writes.length,JSON.parse(scenario.slice(8)).posts);
+     if(writeReply)assert.equal(writes.length,1);
+     else if(scenario.startsWith("payment:"))assert.equal(writes.length,JSON.parse(scenario.slice(8)).posts);
      else if(!ok&&!["write-error","write-null"].includes(scenario)||["no\n","yes","no\ryes\n"].includes(input))assert.equal(writes.length,0);
      if(writes.length)assert(writes[0][1].endsWith(args[args.indexOf("--to")+1]==="cp"?"/payment-drafts":"/transfer"));
    }
@@ -425,6 +452,28 @@ await compare([...add,"--first-name","Alice","--last-name","Example","--account-
 await compare(company,"",false,"reader");
 for(const args of [add,[...add,"--first-name","Alice"],[...add,"--company-name","Example"]])await compare(args,"",false,"absent");
 const removals=[["counterparties","delete","cp"],["drafts","delete","draft"],["links","cancel","link"]];
+// Complete all lookups before interrupting the mutation response. Even
+// syntactically valid JSON is unusable until HTTP framing is complete.
+for(const args of [[...owned,"--force"],external,company,...removals.map(row=>[...row,"--force"])]){
+ const discard=args[1]==="delete"||args[1]==="cancel";
+ if(!https)for(const cut of ["disconnect","200","200:chunked","503","429:chunked"]){
+   await compare(args,"cut:write:"+cut,false);
+ }
+ for(const reply of ["204","429","503","","null",'{"id":"saved"','{"id":"saved","extra":[1,]}','{"id":"saved"} trailing']){
+   await compare(args,"ack:"+reply,discard&&["204","","null"].includes(reply));
+ }
+}
+// A caller already has an explicit request ID. Rust additionally reports
+// the generated ID if the connection closed before the response headers.
+if(!https){
+ mode="cut:write:disconnect";
+ const result=await run(["revolut",...pay,"--to","b","--force","--profile","demo"],"",true);
+ assert.equal(result.status,4);
+ assert.deepEqual(result.calls.map(call=>call[0]),["GET","POST"]);
+ const requestId=JSON.parse(result.calls[1][2]).request_id;
+ assert.match(requestId,/^[0-9a-f]{8}-[0-9a-f-]{27}$/);
+ assert(result.err.endsWith("Check the transaction status before retrying. Request ID "+requestId+"\n"));
+}
 // A malformed confirmation must stop before any removal even when a yes
 // answer is already queued. Compare the exact data used by the prompt.
 const unreadable={toString:null};
