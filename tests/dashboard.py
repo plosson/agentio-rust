@@ -527,8 +527,16 @@ try:
     browser.refresh()
     wait.until(lambda b: "41/min" in visible("#main").text)
     assert "Client <office>" in visible("#main h1").text
-    click('[data-action="replace-key"]')
-    click("#confirm-ok")
+    # Commit a read-only change after rotation, then deliver the older
+    # replacement response. The replacement must reflect the newer rights.
+    replace_key = '[data-action="replace-key"]'
+    click(replace_key)
+    hold_mutation("#confirm-ok", "POST")
+    assert not visible(replace_key).is_enabled()
+    toggle_setting(ro)
+    assert not visible(replace_key).is_enabled()
+    assert browser.find_element(By.CSS_SELECTOR, ro).is_selected()
+    release_refresh()
     visible('[data-action="key-done"]')
     replacement = re.search(r"agio1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", visible("#main").text).group()
     click('[data-action="key-done"]')
@@ -537,7 +545,13 @@ try:
     assert replacement not in browser.page_source
     remote_status(client, False)
     renewed = dict(client, AGENTIO_TOKEN=replacement)
-    assert remote_status(renewed)["canManageProfiles"]
+    updated = remote_status(renewed)
+    assert updated["canManageProfiles"] and updated["services"]["secrets"][0]["readOnly"]
+    assert browser.find_element(By.CSS_SELECTOR, ro).is_selected(), "Late replacement reverted read-only"
+    assert visible(replace_key).is_enabled()
+    toggle_setting(ro)
+    assert not remote_status(renewed)["services"]["secrets"][0].get("readOnly", False)
+    print("Chromium and paired CLI verified replacement preserves a newer read-only change")
 
     # Exercise scope edits from the matrix and follow them through profile CRUD.
     def profiles():
@@ -774,6 +788,29 @@ try:
     click("#confirm-ok")
     wait.until(lambda b: "is revoked" in visible("#main").text)
     remote_status(renewed, False)
+
+    # Use another machine so the first rejection above still tests
+    # revocation of a working key independently of replacement.
+    subprocess.run([cli, "key", "create", "Temporary machine", "--url", hub["url"],
+                    "--profiles", "secrets/demo"], env=owner, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    browser.refresh()
+    click('#list a[href^="#machine="]')
+    wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "#main h1"), "Temporary machine"))
+    # A late replacement must not open the installation page after revocation.
+    click(replace_key)
+    hold_mutation("#confirm-ok", "POST")
+    click('[data-action="revoke-machine"]')
+    click("#confirm-ok")
+    wait.until(lambda b: "is revoked" in visible("#main").text)
+    release_refresh()
+    assert "is revoked" in visible("#main").text
+    assert browser.execute_async_script("""
+        const done = arguments[0];
+        fetch('/ui/api/keys').then(r => r.json()).then(data => done(data.keys.length));
+    """) == 0
+    assert not browser.find_elements(By.CSS_SELECTOR, '[data-action="key-done"]')
+    print("Chromium verified a delayed replacement cannot reopen a revoked machine")
     click('[data-tab="settings"]')
     click('[data-action="lock"]')
     click("#confirm-ok")

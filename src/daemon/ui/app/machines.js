@@ -77,7 +77,7 @@ VIEWS.machine = (route) => {
         <p class="note">${k.hint ? html`Key <span class="mono">…${k.hint}</span> · ` : ''}created ${shortDate(Date.parse(k.createdAt), now)}</p>
         <h2>Danger zone</h2>
         <div class="actions">
-          <button class="button" data-action="replace-key" data-id="${k.id}">Replace key…</button>
+          <button class="button" data-action="replace-key" data-id="${k.id}" ${state.ui.replacingKey ? raw('disabled') : ''}>Replace key…</button>
           <button class="button danger" data-action="revoke-machine" data-id="${k.id}">Revoke…</button>
         </div>
       </section>
@@ -274,19 +274,33 @@ SUBMITS['rename-machine'] = async (form) => {
 };
 
 ACTIONS['replace-key'] = async (el) => {
+  const dashboard = state;
   const k = keyById(el.dataset.id);
-  if (!k) return;
+  if (!k || state.ui.replacingKey) return;
   const ok = await confirmDialog({
     title: `Replace the key of ${k.name}?`,
     body: 'A new key is issued and the current one stops working at once. The machine fails until you install the new key on it.',
     action: 'Replace key',
   });
-  if (!ok) return;
+  if (!ok || dashboard !== state || !keyById(k.id)) return;
+  // There is only one shown-once page. Keep the replacement button
+  // disabled even when another edit redraws the machine during the POST.
+  state.ui.replacingKey = true;
+  el.disabled = true;
   const res = await api(`/ui/api/keys/${encodeURIComponent(k.id)}/rotate`, { method: 'POST', body: JSON.stringify({ url: location.origin }) });
+  if (dashboard !== state) return;
+  state.ui.replacingKey = false;
+  const button = document.querySelector('[data-action="replace-key"]');
+  if (button) button.disabled = false;
   if (res.lost) return;
   if (!res.ok) { toast(res.error, 'error'); return; }
-  storeKey(res.body.key);
-  showKey(res.body.key, res.body.token, 'replaced');
+  const current = keyById(k.id);
+  if (!current) return;
+  // Rotation changes only the hint in the public record. A later edit
+  // may already have supplied newer permissions, limits or a new name.
+  const key = current === k ? res.body.key : { ...current, hint: res.body.key.hint };
+  storeKey(key);
+  showKey(key, res.body.token, 'replaced');
 };
 
 ACTIONS['revoke-machine'] = async (el) => {
