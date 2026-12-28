@@ -178,6 +178,15 @@ fn context_error(Error(_, message): Error) -> Error {
     Error("UNKNOWN_ERROR", message)
 }
 
+// These SDK reads are outside Bun's send and draft error handlers.
+// Keep local credential errors distinct from errors returned by Gmail.
+fn lookup_error(error: Error) -> Error {
+    match error.0 {
+        "NETWORK_ERROR" | "API_ERROR" | "NOT_FOUND" => context_error(error),
+        _ => error,
+    }
+}
+
 fn is_mail(m: &Value) -> Result<bool> {
     if m.is_null() {
         return Err(js_missing_object(Some(m), "m.labelIds"));
@@ -215,6 +224,26 @@ fn thread_has_mail(t: &Value) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+// The SDK expands the thread parameter as a URI template before the
+// output formatter converts the same value to a JavaScript string.
+fn thread_path(id: &Value) -> String {
+    match id {
+        Value::Array(values) => values
+            .iter()
+            .filter(|v| !v.is_null())
+            .map(|v| enc(&js_label(v)))
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .flat_map(|(k, v)| [enc(k), enc(&js_label(v))])
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => enc(&js_label(id)),
+    }
 }
 
 fn reply_message<'a>(t: &'a Value, thread: &str) -> Result<&'a Value> {
@@ -267,16 +296,25 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("Body is required"))?;
     let mut extra = vec![];
-    let mut thread = a.get("reply-to").unwrap_or_default().to_owned();
+    let thread = a.get("reply-to").unwrap_or_default();
+    let mut thread_id = Value::String(thread.to_owned());
     let reply = !thread.is_empty();
     let draft = a.pos.first();
     if let Some(id) = draft {
         let d = View::Draft
             .get(client, &format!("/drafts/{}?format=metadata", enc(id)))
             .map_err(|e| draft_error(id, "read", e))?;
+        const MESSAGE: &str = r#"(await this.gmail.users.drafts.get({
+        userId: "me",
+        id: draftId,
+        format: "metadata"
+      })).data.message"#;
+        response::present(&d, MESSAGE).map_err(|e| draft_error(id, "read", e))?;
         if !reply {
             validate_headers(&d["message"]).map_err(context_error)?;
-            thread = text(&d["message"], "threadId").into();
+            if js_truthy(&d["message"]["threadId"]) {
+                thread_id = d["message"]["threadId"].clone();
+            }
             for name in ["In-Reply-To", "References"] {
                 if header_value(&d["message"], name).is_some_and(|v| !v.is_string()) {
                     return Err(context_error(response::invalid_method(
@@ -300,12 +338,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     // handler. A failed lookup must stop composition before any write.
     let profile = client
         .get_fields("/profile", &["emailAddress"])
-        .map_err(|error| match error {
-            Error("NETWORK_ERROR" | "API_ERROR" | "NOT_FOUND", message) => {
-                Error("UNKNOWN_ERROR", message)
-            }
-            other => other,
-        })?;
+        .map_err(lookup_error)?;
     if profile.is_null() {
         return Err(Error(
             "UNKNOWN_ERROR",
@@ -313,8 +346,10 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         ));
     }
     if reply {
-        let t = View::Reply.get(client, &format!("/threads/{}", enc(&thread)))?;
-        let last = reply_message(&t, &thread)?;
+        let t = View::Reply
+            .get(client, &format!("/threads/{}", enc(thread)))
+            .map_err(lookup_error)?;
+        let last = reply_message(&t, thread)?;
         if to.is_empty() {
             let target = header_value(last, "reply-to").or_else(|| header_value(last, "from"));
             to.push(target.map(js_label).unwrap_or_default());
@@ -359,8 +394,8 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     headers.extend(extra);
     let mut msg = json!({});
     msg["raw"] = encode_message(a, &headers, body)?.into();
-    if !thread.is_empty() {
-        msg["threadId"] = thread.as_str().into();
+    if js_truthy(&thread_id) {
+        msg["threadId"] = thread_id.clone();
     }
     if op == "send" {
         let res = client
@@ -371,12 +406,12 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 SdkFields::Object(&["id", "threadId"]),
             )
             .map_err(|(_, _, e)| mail_error(e, None, "Failed to send email"))?;
-        message_ids(&res).map_err(|e| mail_error(e, None, "Failed to send email"))?;
-        println!(
-            "Message sent\nID: {}\nThread: {}",
-            text(&res, "id"),
-            text(&res, "threadId")
-        );
+        response::present(&res, "response.data.id")
+            .and_then(|_| message_ids(&res))
+            .map_err(|e| mail_error(e, None, "Failed to send email"))?;
+        println!("Message sent");
+        println!("ID: {}", interpolate_field(&res, "id")?);
+        println!("Thread: {}", interpolate_field(&res, "threadId")?);
     } else {
         let (method, path) = match draft {
             Some(id) => ("PUT", format!("/drafts/{}", enc(id))),
@@ -391,31 +426,45 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         let res = client
             .request_decoded(method, &path, payload, SdkFields::Gmail(View::DraftReceipt))
             .map_err(|(_, _, e)| failed(e))?;
-        require_id(&res).map_err(failed)?;
-        let id = text(&res, "id");
-        let mid = text(&res["message"], "id");
-        let tid = res["message"]["threadId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&thread);
-        let in_conversation = if draft.is_some() && !reply && !tid.is_empty() {
-            let t =
-                View::ThreadLabels.get(client, &format!("/threads/{}?format=minimal", enc(tid)))?;
+        response::present(&res, "response.data.id")
+            .and_then(|_| require_id(&res))
+            .map_err(failed)?;
+        let message = &res["message"];
+        let tid = if js_truthy(&message["threadId"]) {
+            &message["threadId"]
+        } else {
+            &thread_id
+        };
+        let in_conversation = if draft.is_some() && !reply && js_truthy(tid) {
+            let t = View::ThreadLabels
+                .get(client, &format!("/threads/{}?format=minimal", thread_path(tid)))
+                .map_err(lookup_error)?;
             thread_has_mail(&t)?
         } else {
             reply
         };
-        println!(
-            "Draft {}\nDraft ID: {id}\nMessage ID: {mid}\nThread ID: {tid}",
-            if draft.is_some() {
-                "updated"
-            } else {
-                "created"
-            }
-        );
-        if tid.bytes().all(|b| b.is_ascii_hexdigit())
-            && let Some(number) = BigUint::parse_bytes(tid.as_bytes(), 16)
-        {
+        // Emit each receipt line before converting the next field. A
+        // malformed link must not hide an already confirmed draft ID.
+        println!("Draft {}", if draft.is_some() { "updated" } else { "created" });
+        let id = interpolate_field(&res, "id")?;
+        println!("Draft ID: {id}");
+        let mid = if js_truthy(&message["id"]) {
+            interpolate_field(message, "id")?
+        } else {
+            "".into()
+        };
+        println!("Message ID: {mid}");
+        check_interpolation(tid)?;
+        let has_thread = js_truthy(tid);
+        let tid = js_label(tid);
+        println!("Thread ID: {tid}");
+        if has_thread {
+            let number = tid
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then(|| BigUint::parse_bytes(tid.as_bytes(), 16))
+                .flatten()
+                .ok_or_else(|| Error("UNKNOWN_ERROR", format!("Not a Gmail thread ID: {tid}")))?;
             let base = format!(
                 "https://mail.google.com/mail/u/?authuser={}#drafts",
                 enc(from)

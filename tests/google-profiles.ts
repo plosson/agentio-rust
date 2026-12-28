@@ -79,7 +79,7 @@ export async function compareGoogleProfiles(suite:Suite){
             assert(requests.length>0,args.join(" ")+" made no provider request");
             for(const r of requests)assert.equal(r.auth,"Bearer fixture-"+step[0]+"-"+profile);
             if(expect==="failedLookup"){
-              assert.deepEqual(requests.map(r=>r.method),["GET"]);
+              assert(requests.every(r=>r.method==="GET"),args.join(" ")+" wrote after failed lookup");
               suite.verify?.(step,requests,input);
             }
             if(expect==="missing")assert.match(err,/not found/i);

@@ -42,6 +42,8 @@ const server=Bun.serve({...googleListener,async fetch(req){
     case "/messages/def":return Response.json({...mail,id:"def",threadId:"beef"});
     case "/messages/abc":case "/messages/abc/modify":return Response.json(mail);
     case "/messages/abc/attachments/part":return Response.json({data:data.toString("base64url")});
+    case "/drafts/null-draft":return Response.json(null);
+    case "/threads/denied":return Response.json({error:{code:403,message:"Thread denied"}},{status:403});
     case "/threads/feed":return Response.json({messages:[mail,{labelIds:["DRAFT"]}]});
     case "/profile":
       if(lookup==="Denied")return Response.json({error:{code:403,message:"Profile denied"}},{status:403});
@@ -61,8 +63,14 @@ try{
   writeFileSync(input,data);
   const gmail=(args:string[])=>["gmail",...args];
   await compareGoogleProfiles({home,services:["gmail"],reads:reads.map(gmail),writes:writes.map(gmail),
-    failedLookup:["send","draft"].flatMap(op=>["Denied","Null"].map(subject=>
-      gmail([op,"--to","ada@example.org","--subject",subject,"--body","Hello"]))),
+    failedLookup:[
+      gmail(["draft","null-draft","--reply-to","feed","--body","Text"]),
+      ...["send","draft"].flatMap(op=>[
+        gmail([op,"--reply-to","denied","--body","Text"]),
+        gmail([op,"--reply-to","missing","--body","Text"]),
+        ...["Denied","Null"].map(subject=>gmail([op,"--to","ada@example.org","--subject",subject,"--body","Hello"])),
+      ]),
+    ],
     missing:[["gmail","get","missing"]],calls,origin:server.url.origin,
     input:([,op])=>op==="send"?Buffer.from("Review invoice\n"):undefined,
     before(step){
@@ -71,9 +79,19 @@ try{
       if(op==="attachment")rmSync(dir,{recursive:true,force:true});
       if(op==="export")rmSync(pdf,{force:true});
     },
-    verify([,op],requests){
+    verify(step,requests){
+      const [,op,id]=step;
+      const paths=requests.map(r=>r.path);
+      if(id==="null-draft"){
+        assert.deepEqual(paths,["/gmail/v1/users/me/drafts/null-draft"]);
+        return;
+      }
+      if(id==="--reply-to"&&step[3]!=="feed"){
+        assert.deepEqual(paths,["/gmail/v1/users/me/profile","/gmail/v1/users/me/threads/"+step[3]]);
+        return;
+      }
       if(lookup==="Denied"||lookup==="Null"){
-        assert.equal(requests[0].path,"/gmail/v1/users/me/profile");
+        assert.deepEqual(paths,["/gmail/v1/users/me/profile"]);
         return;
       }
       if(op==="attachment")assert.deepEqual(readFileSync(dir+"/receipt.bin"),data);

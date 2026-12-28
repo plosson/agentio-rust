@@ -45,6 +45,7 @@ const encoded=(s:string)=>Buffer.from(s).toString("base64url");
 // Simulate provider metadata outside serde_json's number range at any depth.
 let extraProfile=false;
 let senderReply:Response|undefined;
+let composeReceipt:unknown;
 const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc:"Bob,   Pat",Subject:"First",Date:"Today"}).map(([name,value])=>({name,value}));
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});
@@ -112,6 +113,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(slow)await holdRead();
     return Response.json({error:{message:slow?"Delayed failure":"First failure"}},{status:403});
   }
+  if(path.endsWith("/drafts/numeric-thread")&&req.method==="GET")return Response.json({message:{threadId:42}});
+  if(path.endsWith("/drafts/null-draft")&&req.method==="GET")return Response.json(null);
+  if(composeReceipt!==undefined&&message?.raw)return Response.json(composeReceipt);
   if(path.endsWith("/gone-filter"))return withMetadata({error:{code:404,message:"Rule gone",details:"@extra@"}},400);
   if(path.endsWith("/denied-filter"))return withMetadata({error:{message:"Filter is managed",details:"@extra@"}},403);
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
@@ -317,6 +321,36 @@ try{
     }
   }
   senderReply=undefined;
+  const composeFields=["--to","ada@example.org","--subject","Hello","--body","Here"];
+  // A failed read of the existing draft or the requested reply thread
+  // must never fall through to a send, creation or replacement.
+  for(const args of [
+    ["draft","null-draft"],["draft","null-draft","--reply-to","feed"],
+    ...["locked","missing"].flatMap(id=>[["send"],["draft"],["draft","r-demo"]].map(cmd=>[...cmd,"--reply-to",id])),
+  ]){
+    await check([...args,...composeFields]);
+    assert(calls.every((c:any)=>c.method==="GET"),args.join(" "));
+  }
+  await check(["draft","numeric-thread",...composeFields]);
+  for(const receipt of [
+    {id:"ok",threadId:"abc",message:{id:"saved",threadId:{toString:"bad"}}},
+    {id:"ok",threadId:"abc",message:{id:"saved",threadId:["fe","ed"]}},
+    null,{id:"ok",threadId:"abc",message:{id:"saved",threadId:"invalid-id"}},
+    {id:21,threadId:42,message:{id:123,threadId:"feed"}},
+    {id:["a",2],threadId:["b",3],message:{id:["c",4],threadId:42}},
+    {id:{toString:"bad"},threadId:"abc",message:{id:"saved",threadId:"feed"}},
+    {id:"ok",threadId:{toString:"bad"},message:{id:{toString:"bad"},threadId:"feed"}},
+    {id:"ok",threadId:false,message:{id:false,threadId:null}},
+    {id:"ok",threadId:"feed",message:{id:"saved",threadId:"locked"}},
+    {id:"ok",threadId:"feed",message:{id:"saved",threadId:"missing"}},
+  ]){
+    composeReceipt=receipt;
+    for(const args of [["send"],["draft"],["draft","r-demo"]]){
+      await check([...args,...composeFields]);
+      assert.equal(calls.filter((c:any)=>c.method!=="GET").length,1);
+    }
+  }
+  composeReceipt=undefined;
   extraProfile=true;
   for(const args of [["send"],["draft"],["draft","r-demo"]])
     await check([...args,"--to","ada@example.org","--subject","Receipt","--body","Here"]);
