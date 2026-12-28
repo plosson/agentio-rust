@@ -8,6 +8,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Follow os.tmpdir() on Unix, including callers that only set TMP or TEMP.
+/// Keep absolute paths across the working-directory change in the child.
+pub(crate) fn workspace(prefix: &str) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = ["TMPDIR", "TMP", "TEMP"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    // Name the candidate here so a failed mkdtemp can report its path.
+    // TempDir still creates it exclusively and owns recursive cleanup.
+    let mut retries = 10;
+    loop {
+        let suffix: String = crate::keys::random::<9>()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(6)
+            .collect();
+        if suffix.len() != 6 {
+            continue;
+        }
+        let name = format!("{prefix}{suffix}");
+        match tempfile::Builder::new()
+            .prefix(&name)
+            .rand_bytes(0)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&root)
+        {
+            Ok(dir) => return Ok(dir),
+            Err(e) if retries > 0 && e.kind() == std::io::ErrorKind::AlreadyExists => retries -= 1,
+            Err(e) => return Err(paths::file_error(&root.join(name), "mkdtemp", e)),
+        }
+    }
+}
+
 pub enum Tool {
     Claude,
     Codex,
@@ -75,7 +111,10 @@ fn run(command: &mut Command, input: String, name: &str, timeout: Duration) -> R
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| {
+            paths::file_error(std::path::Path::new(command.get_program()), "posix_spawn", e)
+        })?;
     let deadline = Instant::now() + timeout;
     let mut pipe = child.stdin.take().unwrap();
     thread::spawn(move || {

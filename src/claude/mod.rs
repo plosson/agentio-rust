@@ -136,7 +136,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     validate("claude", c)?.ok_or_else(|| config("Invalid Claude profile"))?;
     let prompt = a.arg(0)?.to_owned();
     let token = text(c, "token");
-    let dir = paths::private_tempdir("agentio-claude-")?;
+    let dir = ask::external::workspace("agentio-claude-")?;
     let mut cmd = Tool::Claude.prompt_command(dir.path())?;
     cmd.current_dir(dir.path()).env(
         if js_field_ref(c, "kind") == "apiKey" {

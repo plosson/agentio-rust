@@ -184,8 +184,8 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     let effort = optional(a, "effort")?;
     let prompt = a.arg(0)?.to_owned();
     let start = std::time::Instant::now();
-    let home = paths::private_tempdir("agentio-codex-home-")?;
-    let cwd = paths::private_tempdir("agentio-codex-")?;
+    let home = external::workspace("agentio-codex-home-")?;
+    let cwd = external::workspace("agentio-codex-")?;
     let path = home.path().join("answer.txt");
     let mut command = Tool::Codex.prompt_command(home.path())?;
     command
