@@ -186,23 +186,61 @@ function pageHead({ path = [], title, count, actions = '', rename = null }) {
   return html`<div class="pane-head">${back}${heading}${actions}</div>`;
 }
 
-/** Starts an inline edit: the H1's rename, or another field (`data-focus` names its input) sharing the same state. */
-ACTIONS['start-rename'] = (el) => {
-  state.ui.renaming = el.dataset.key;
+function resetRename(key = null) {
+  state.ui.renaming = key;
   state.ui.renameError = '';
   state.ui.renameDraft = undefined;
+  state.ui.renameSave = null;
+}
+
+// A PATCH can finish after navigation or a new edit of the same field.
+// Keep the saved data, but only the submitting draft may close its editor,
+// display an inline error or follow a renamed profile to its new address.
+function beginInlineSave() {
+  const dashboard = state;
+  const hash = location.hash;
+  const token = Symbol();
+  state.ui.renameSave = token;
+  const current = () => state.ui.renameSave === token && location.hash === hash;
+  return {
+    failed(res) {
+      if (res.lost || dashboard !== state) return true;
+      if (res.ok) return false;
+      if (current()) {
+        state.ui.renameError = res.error;
+        render();
+      } else {
+        toast(res.error, 'error');
+      }
+      return true;
+    },
+    finish(message, destination) {
+      if (dashboard !== state) return;
+      const active = current();
+      if (active) resetRename();
+      toast(message);
+      if (active && destination) go(destination);
+      else if (active || !formOpen()) render();
+    },
+  };
+}
+
+/** Starts an inline edit: the H1's rename, or another field (`data-focus` names its input) sharing the same state. */
+ACTIONS['start-rename'] = (el) => {
+  resetRename(el.dataset.key);
   render();
   const input = $(el.dataset.focus || 'rename-input');
   if (input) { input.focus(); input.select(); }
 };
 
 /** Keep what was typed, so any redraw (a banner, a refresh) puts it back. */
-INPUTS.rename = (input) => { state.ui.renameDraft = input.value; };
+INPUTS.rename = (input) => {
+  state.ui.renameDraft = input.value;
+  state.ui.renameSave = null;
+};
 
 ACTIONS['cancel-rename'] = () => {
-  state.ui.renaming = null;
-  state.ui.renameError = '';
-  state.ui.renameDraft = undefined;
+  resetRename();
   render();
 };
 

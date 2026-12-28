@@ -240,9 +240,9 @@ SUBMITS['rename-profile'] = async (form) => {
   if (!r || name === r.profile) { ACTIONS['cancel-rename'](); return; }
   state.ui.renameDraft = name;
   if (!name) { state.ui.renameError = 'Give the profile a name.'; render(); return; }
+  const save = beginInlineSave();
   const res = await api(`/ui/api/profiles/${refPath(ref)}`, { method: 'PATCH', body: JSON.stringify({ name }) });
-  if (res.lost) return;
-  if (!res.ok) { state.ui.renameError = res.error; render(); return; }
+  if (save.failed(res)) return;
   const result = state.results.get(ref);
   state.results.delete(ref);
   if (result) {
@@ -250,12 +250,8 @@ SUBMITS['rename-profile'] = async (form) => {
     if (result.status === 'testing') result.ref = renamed;
     state.results.set(renamed, result);
   }
-  state.ui.renaming = null;
-  state.ui.renameError = '';
-  state.ui.renameDraft = undefined;
   await loadAll();
-  toast(`Renamed to ${name}`);
-  go({ view: 'profile', ref: `${r.service}/${name}` });
+  save.finish(`Renamed to ${name}`, { view: 'profile', ref: `${r.service}/${name}` });
 };
 
 SUBMITS['describe-profile'] = async (form) => {
@@ -264,15 +260,11 @@ SUBMITS['describe-profile'] = async (form) => {
   const description = form.elements.description.value.trim();
   if (!r || description === (r.description ?? '')) { ACTIONS['cancel-rename'](); return; }
   state.ui.renameDraft = description;
+  const save = beginInlineSave();
   const res = await api(`/ui/api/profiles/${refPath(ref)}`, { method: 'PATCH', body: JSON.stringify({ description }) });
-  if (res.lost) return;
-  if (!res.ok) { state.ui.renameError = res.error; render(); return; }
-  state.ui.renaming = null;
-  state.ui.renameError = '';
-  state.ui.renameDraft = undefined;
+  if (save.failed(res)) return;
   await loadAll();
-  render();
-  toast(description ? 'Description saved' : 'Description removed');
+  save.finish(description ? 'Description saved' : 'Description removed');
 };
 
 ACTIONS['delete-profile'] = async (el) => {

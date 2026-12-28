@@ -161,6 +161,8 @@ The [single-tab access test](../tests/dashboard.py) uses a paired CLI to verify 
 
 The [dashboard refresh checks](../tests/dashboard.py) delay real hub responses in Chromium while the owner saves a profile description, approves a CLI sign-in and changes a machine’s request limit. When each older response arrives, the dashboard keeps the saved values, shows the paired machine once and leaves the completed sign-in out of the waiting list. These checks use the Rust hub and CLI in an isolated Docker container.
 
+The same browser suite delays profile and machine save responses while the owner starts another edit. It checks that a late response preserves a new draft in the same field, a newer machine request limit and the current page after navigation. A rejected duplicate profile name shows an inline error only while the submitted draft is still active. The paired CLI confirms that the successful rename updated its access.
+
 The [dashboard sign-out test](../tests/dashboard.py) delays a background refresh until after the owner signs out. Chromium checks that the sign-in screen stays visible, that the next sign-in starts with an untested profile, and that running a new check reports the stored secret count.
 
 The [Chromium dashboard test](../tests/dashboard.py) holds a profile check response while the owner tries a duplicate name and then completes a rename. When the response arrives, the renamed profile shows the result and its Test button becomes available again. [Daemon checks](../tests/dashboard-edits.ts) compare status reports with Bun while the owner removes or renames a profile during validation.

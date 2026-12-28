@@ -118,9 +118,7 @@ window.addEventListener('hashchange', async () => {
     state.ui.shownKey = null;
   }
   lastHash = location.hash;
-  state.ui.renaming = null;
-  state.ui.renameError = '';
-  state.ui.renameDraft = undefined;
+  resetRename();
   state.ui.byHand = false;
   state.ui.editScope = null;
   state.ui.editRate = null;

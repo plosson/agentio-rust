@@ -162,6 +162,33 @@ try:
             requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
         """)
 
+    def hold_save(submit):
+        # The daemon has committed the change. Delay only the browser's
+        # receipt of the PATCH response while the owner starts another edit.
+        browser.execute_script("""
+            const request = window.fetch;
+            window.fetch = async (...args) => {
+                const response = await request(...args);
+                if (args[1]?.method === 'PATCH') {
+                    window.fetch = request;
+                    await new Promise(resolve => { window.finishRefresh = resolve; });
+                }
+                return response;
+            };
+        """)
+        click(f'form[data-submit="{submit}"] button')
+        wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function'"))
+
+    def finish_save(message, selector, draft):
+        field = visible(selector)
+        field.clear()
+        field.send_keys(draft)
+        release_refresh()
+        wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), message))
+        assert browser.execute_script("return document.querySelector(arguments[0])?.value", selector) == draft, \
+            "Late save discarded the current draft"
+        click('[data-action="cancel-rename"]')
+
     # Complete a background refresh after the owner has left the dashboard.
     hold_refresh()
     click('.sign-out')
@@ -177,11 +204,20 @@ try:
     click('[data-action="test-one"]')
     wait.until(lambda b: "1 secret" in visible("#main").text)
     print("Chromium verified fresh profile checks and delayed refresh handling across sign-out")
+    click('[data-focus="description-input"]')
+    field = visible("#description-input")
+    field.clear()
+    field.send_keys("Shared inbox saved")
+    hold_save("describe-profile")
+    click('[data-action="cancel-rename"]')
+    click('[data-focus="description-input"]')
+    finish_save("Description saved", "#description-input", "New draft")
+    assert "Shared inbox saved" in visible("#main").text
     hold_refresh()
     click('[data-focus="description-input"]')
     label = "Finance <b>example</b>"
     field = visible("#description-input")
-    assert field.get_property("value") == "Shared inbox"
+    assert field.get_property("value") == "Shared inbox saved"
     field.clear()
     field.send_keys(label)
     # A CLI can hold the vault while an owner edits a description. Check
@@ -196,7 +232,7 @@ try:
             fetch('/ui/api/profiles', {signal: AbortSignal.timeout(2000)})
                 .then(r => r.json()).then(data => done(data.profiles[0].description))
                 .catch(() => done(null));
-        """) == "Shared inbox"
+        """) == "Shared inbox saved"
     wait.until(lambda b: label in visible("#main").text)
     release_refresh()
     assert label in visible("#main").text, "A delayed refresh reverted the saved description"
@@ -276,7 +312,17 @@ try:
     field = visible("#rename-input")
     field.clear()
     field.send_keys("Client <office>")
-    click('form[data-submit="rename-machine"] button')
+    hold_save("rename-machine")
+    click('[data-action="cancel-rename"]')
+    click('[data-action="edit-rate"]')
+    field = visible("#rate-input")
+    field.clear()
+    field.send_keys("123")
+    click('form[data-submit="save-rate"] .primary')
+    wait.until(lambda b: "123/min" in visible("#main").text)
+    click('[data-action="start-rename"]')
+    finish_save("Renamed to Client <office>", "#rename-input", "Another machine name")
+    assert "123/min" in visible("#main").text, "Late rename reverted the newer machine limit"
     wait.until(lambda b: "Client <office>" in visible("#main h1").text)
     click('[data-action="edit-scope"]')
     click('input[name="scope-scope"][value="some"]')
@@ -474,13 +520,28 @@ try:
     field = visible("#rename-input")
     field.clear()
     field.send_keys("demo")
+    # A conflict belongs to the submitted name. Keep a replacement draft
+    # free of the old field error even when the editor was never closed.
+    hold_save("rename-profile")
+    field = visible("#rename-input")
+    field.clear()
+    field.send_keys("fresh")
+    release_refresh()
+    wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), "Profile secrets/demo already exists"))
+    assert not browser.find_elements(By.ID, "rename-error")
+    field = visible("#rename-input")
+    assert field.get_property("value") == "fresh"
+    field.clear()
+    field.send_keys("demo")
     click('form[data-submit="rename-profile"] button')
     assert "Profile secrets/demo already exists" in visible("#rename-error").text
     # Chromium reports the deliberate rejected PATCH as a network error.
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
-    assert len(errors) == 1 and errors[0]["source"] == "network", errors
-    assert errors[0]["message"].startswith(hub["url"] + "/ui/api/profiles/secrets/later - "), errors
-    assert "400 (Bad Request)" in errors[0]["message"], errors
+    assert len(errors) == 2, errors
+    for error in errors:
+        assert error["source"] == "network", errors
+        assert error["message"].startswith(hub["url"] + "/ui/api/profiles/secrets/later - "), errors
+        assert "400 (Bad Request)" in error["message"], errors
     assert profiles() == ["later"]
     field = visible("#rename-input")
     field.clear()
@@ -499,9 +560,20 @@ try:
                                        env=settings, timeout=10) == b"synthetic-value"
     assert "synthetic-value" not in browser.page_source
     print("Chromium verified profile restrictions, owner updates and paired CLI writes across a rename")
+    click('[data-action="start-rename"][data-key="profile:secrets/renamed"]')
+    field = visible("#rename-input")
+    field.clear()
+    field.send_keys("moved")
+    hold_save("rename-profile")
+    click('#list a[href="#profile=secrets%2Fdemo"]')
+    click('[data-focus="description-input"]')
+    finish_save("Renamed to moved", "#description-input", "Keep this draft")
+    assert browser.current_url.endswith("#profile=secrets%2Fdemo")
+    assert profiles() == ["moved"]
+    print("Chromium verified delayed profile and machine saves preserve newer drafts and navigation")
     browser.get(hub["url"] + "/ui#access")
     change_access("demo", "Write")
-    click('th a[href="#profile=secrets%2Frenamed"]')
+    click('th a[href="#profile=secrets%2Fmoved"]')
     click('[data-action="delete-profile"]')
     click("#confirm-ok")
     wait.until(EC.url_contains("#profiles"))

@@ -222,15 +222,14 @@ SUBMITS['rename-machine'] = async (form) => {
   if (!k || name === k.name) { ACTIONS['cancel-rename'](); return; }
   state.ui.renameDraft = name;
   if (!name) { state.ui.renameError = 'Give the machine a name.'; render(); return; }
+  const save = beginInlineSave();
   const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) });
-  if (res.lost) return;
-  if (!res.ok) { state.ui.renameError = res.error; render(); return; }
-  storeKey(res.body);
-  state.ui.renaming = null;
-  state.ui.renameError = '';
-  state.ui.renameDraft = undefined;
-  toast(`Renamed to ${name}`);
-  render();
+  if (save.failed(res)) return;
+  // Another edit may have changed the scope or limit while this name
+  // was saving. Avoid replacing a newer key with the old PATCH snapshot.
+  if (keyById(id) === k) storeKey(res.body);
+  else await loadAll();
+  save.finish(`Renamed to ${name}`);
 };
 
 ACTIONS['replace-key'] = async (el) => {
