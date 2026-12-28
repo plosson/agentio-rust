@@ -257,6 +257,12 @@ struct FileIdentity {
 impl FileIdentity {
     fn read(path: &Path) -> Result<Option<Self>> {
         match fs::symlink_metadata(path) {
+            // A rename can silently replace a FIFO or a socket. Only
+            // ordinary binaries and links belong to this installation.
+            Ok(m) if !m.is_file() && !m.is_symlink() => Err(api(format!(
+                "Expected a regular file or symlink at {}",
+                path.display()
+            ))),
             Ok(m) => Ok(Some(Self {
                 device: m.dev(),
                 inode: m.ino(),

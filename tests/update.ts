@@ -19,7 +19,13 @@ function probe(bin:string){
     '  [ "$AGENTIO_SAFE_MODE" = 1 ] && [ "$PWD" = "$HOME" ] || exit 8\n'+
     '  echo "'+version+'"\n  exit 0\nfi\n';
 }
-const cliBytes=()=>mode==="unlaunchable"?"#!/no/such/interpreter\n":
+// This disposable interpreter exists for --version but disappears before
+// the installed CLI is executed. Both startup probes must still succeed.
+const interpreter=home+"/probe-shell";
+const cliBytes=()=>mode==="lost-interpreter"?probe("cli")
+  .replace("#!/bin/sh","#!"+interpreter)
+  .replace("  exit 0","  /bin/rm '"+interpreter+"' || exit 9\n  exit 0"):
+  mode==="unlaunchable"?"#!/no/such/interpreter\n":
   probe("cli")+'echo "relaunch:$AGENTIO_AUTO_UPDATED:$1"\nexit 23\n';
 const workerBytes=()=>mode==="worker-failed"?"#!/bin/sh\nexit 1\n":
   mode==="worker-timeout"?"#!/bin/sh\nexec /bin/sleep 30\n":probe("worker");
@@ -575,6 +581,24 @@ try{
   assert.equal(read(exe),"old cli");
   assert.equal(read(worker),"old session");
 
+  // Neither updater should overwrite a special file in the worker slot.
+  mode="";
+  tag=newer;
+  for(const automatic of [false,true]){
+    reset();
+    rmSync(worker);
+    assert.equal(Bun.spawnSync(["mkfifo",worker]).exitCode,0);
+    const result=await run(automatic?[]:["update","--yes"]);
+    assert.equal(result.code===0,automatic,result.err);
+    assert.match(result.err,/Expected a regular file or symlink/);
+    assert(statSync(worker).isFIFO());
+    assert.equal(read(exe),"old cli");
+    assert(!requests.some(r=>r.path.includes("/download/")));
+    assert(!existsSync(lock));
+    rmSync(worker);
+  }
+  reset();
+
   // Install real Linux executables under a disposable home. The fixtures
   // above use scripts so they can emulate a future version or failed start.
   mode="native";
@@ -600,6 +624,40 @@ try{
   const session=Bun.spawnSync([worker],{env,cwd:home,stdin:Buffer.from(input),timeout:15000});
   assert.equal(session.exitCode,0,session.stderr.toString());
   assert.match(session.stdout.toString(),/"result":\[\]/);
+  // Exercise the post-install exec failure, including the actual CLI and
+  // offline worker restored from file descriptors after both renames.
+  const originalCli=readFileSync(exe),originalWorker=readFileSync(worker);
+  const cliMode=statSync(exe).mode,workerMode=statSync(worker).mode;
+  nativeBins.clear();
+  tag=newer;
+  mode="lost-interpreter";
+  for(const kind of ["file","missing","link"]){
+    if(kind==="missing")rmSync(worker);
+    if(kind==="link")symlinkSync("absent-worker",worker);
+    rmSync(state,{force:true});
+    const before=readdirSync(home).sort();
+    symlinkSync("/bin/sh",interpreter);
+    const result=await run([]);
+    assert.equal(result.code,0,result.err);
+    assert.match(result.err,/Installing update\.\.\./);
+    assert.match(result.err,/Could not launch .*Restored previous installation/);
+    assert.deepEqual(readdirSync(home).sort(),[...before,"update-check.json"].sort());
+    assert(readFileSync(exe).equals(originalCli));
+    assert.equal(statSync(exe).mode,cliMode);
+    const version=Bun.spawnSync([exe,"--version"],{env,stdin:"ignore",timeout:5000});
+    assert.equal(version.exitCode,0,version.stderr.toString());
+    assert.equal(version.stdout.toString().trim(),current);
+    if(kind==="file"){
+      assert(readFileSync(worker).equals(originalWorker));
+      assert.equal(statSync(worker).mode,workerMode);
+      const restored=Bun.spawnSync([worker],{env,cwd:home,stdin:Buffer.from(input),timeout:15000});
+      assert.equal(restored.exitCode,0,restored.stderr.toString());
+      assert.match(restored.stdout.toString(),/"result":\[\]/);
+    }else if(kind==="link")assert.equal(readlinkSync(worker),"absent-worker");
+    else assert(!readdirSync(home).includes("agentio-session"));
+    await run([]);
+    assert.equal(requests.length,0);
+  }
   console.log(count+" Bun update comparisons and paired binary installation, recovery and relaunch passed");
 }finally{
   broken.stop();
