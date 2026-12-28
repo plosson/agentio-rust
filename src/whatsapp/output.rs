@@ -66,8 +66,8 @@ fn media_name(v: &Value, stamp: &str) -> String {
         "audio/mpeg" => "mp3",
         "audio/mp4" => "m4a",
         s => s
-            .split_once('/')
-            .map(|(_, x)| x)
+            .split('/')
+            .nth(1)
             .filter(|s| {
                 !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_alphanumeric())
             })
@@ -503,6 +503,7 @@ fn compare_bun_media_names() {
           ["document","text/plain","..cafe\u0301 note"],["document","application/pdf","invoice.2026-03-01"],
           ["document","application/pdf","../invoice.pdf"],["document","application/zip","a:b*?"],
           ["document","application/octet-stream","...."],["audio","audio/ogg; codecs=opus"],
+          ["image","image/png/extra"],["document","application/pdf/extra","report"],
           ["image",undefined],["document","text/plain","hello.TXT"],
           ["document","\ufeffapplication/pdf","\ufeffnotes\ufeff"],["document","text/plain","\u0085file\u0085"]
         ];
@@ -518,7 +519,7 @@ fn compare_bun_media_names() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cases: Vec<(Value, String)> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(cases.len(), 18);
+    assert_eq!(cases.len(), 20);
     for (record, expected) in cases {
         assert_eq!(filename(&record), expected, "{record}")
     }

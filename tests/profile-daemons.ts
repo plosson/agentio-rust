@@ -6,9 +6,9 @@ export type RemoteProfile={origin:string,home:string,token:string,restricted:str
 
 // Each daemon opens a disposable vault supplied by the service fixture. The clients only see a hub key.
 export async function profileDaemons(owner:(side:string)=>NodeJS.ProcessEnv,profiles:string[],
-  check:(remote:RemoteProfile)=>Promise<void>){
+  check:(remote:RemoteProfile)=>Promise<void>,commands?:Record<string,string[]>){
   for(const side of ["rust","bun"]){
-    const daemon=side==="rust"?["./target/release/agentio"]:["bun","../src/index.ts"];
+    const daemon=commands?.[side]??(side==="rust"?["./target/release/agentio"]:["bun","../src/index.ts"]);
     const env={...owner(side),AGENTIO_TOKEN:""};
     await withDashboard(daemon,async base=>{
       const origin=new URL(base).origin;
