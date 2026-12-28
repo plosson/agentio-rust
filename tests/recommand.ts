@@ -81,6 +81,8 @@ async function reply(req:Request){
 const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:reply});
 const broken=await interruptedProvider(async req=>{
  const response=await reply(req);
+ if(mode==="retry-headers" && new URL(req.url).pathname.endsWith("/send"))
+   return {status:429,data:{},complete:true,retryAfter:[0,2]};
  const [,code,target,framing]=mode.split(":");
  if(!mode.startsWith("cut:")||!new URL(req.url).pathname.endsWith(target))
    return {status:response.status,data:response,complete:true};
@@ -311,6 +313,9 @@ await compare(invoice,"",false,"numeric");
 await compare(["documents","next-number","--json"],"",true,"numeric");
 const interruptedSetup=[...setup,"--url",broken.origin+"/base"];
 await compare(interruptedSetup,"",true,"interrupted");
+const limited=await compare(invoice,"retry-headers",false,"interrupted");
+assert.match(limited.err,/Wait 0, 2 seconds, then try again/);
+assert.equal(limited.calls.filter(c=>c[1].endsWith("/send")).length,1);
 await compare(interruptedSetup,"cut:404:/playgrounds/current",true,"live-interrupted");
 const blocked=await compare(invoice,"",false,"live-interrupted");
 assert(!blocked.calls.some(c=>c[1].endsWith("/send")));

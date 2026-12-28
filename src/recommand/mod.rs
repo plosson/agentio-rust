@@ -163,14 +163,10 @@ impl Api<'_> {
             // optional error details could not be read in full.
             let raw = services::response_bytes(res.body_mut(), 256 * 1024 * 1024, "Recommand")
                 .unwrap_or_default();
-            let after = res
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok());
             let mut err = errors::response(
                 code,
                 &raw,
-                after,
+                services::retry_after(res.headers()).as_deref(),
                 method == "POST" && path.ends_with("/send") && path.matches('/').count() == 2,
                 key,
             );

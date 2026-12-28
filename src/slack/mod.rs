@@ -190,10 +190,9 @@ impl<'a> Api<'a> {
                 if attempt == 3 {
                     break;
                 }
-                let delay = r
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| numeric_option(v.to_str().ok()?))
+                let delay = crate::services::retry_after(r.headers())
+                    .as_deref()
+                    .and_then(numeric_option)
                     .filter(|v| v.is_finite() && *v > 0.)
                     .unwrap_or(1.)
                     .min(60.);

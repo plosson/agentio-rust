@@ -126,15 +126,11 @@ impl Api<'_> {
             crate::services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Higgsfield")?;
         let raw = fetch_text(&bytes);
         if !res.status().is_success() {
-            let header = res
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok());
             return Err(Failure::http(
                 res.status().as_u16(),
                 what,
                 &raw,
-                header,
+                crate::services::retry_after(res.headers()).as_deref(),
                 &self.key,
             ));
         }

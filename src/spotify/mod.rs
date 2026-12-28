@@ -256,10 +256,8 @@ impl Api<'_> {
                         "Spotify rate limit exceeded after 3 retries".into(),
                     ));
                 }
-                let retry = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok())
+                let retry = services::retry_after(response.headers())
+                    .as_deref()
                     .and_then(numeric_option)
                     .filter(|x| x.is_finite())
                     .unwrap_or(1.);

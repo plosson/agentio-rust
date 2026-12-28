@@ -284,7 +284,8 @@ impl Api<'_> {
             }
             (_, "unsupported_type") => invalid(message("Kite publishes Markdown and HTML only")),
             (429, _) | (_, "rate_limited") => {
-                let hint = match header("retry-after") {
+                let after = crate::services::retry_after(&r.headers);
+                let hint = match after.as_deref().unwrap_or_default() {
                     "" => "Retry later".into(),
                     s => format!("Retry after {} seconds", clean(s, self.token())),
                 };

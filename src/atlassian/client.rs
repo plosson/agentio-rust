@@ -146,9 +146,7 @@ impl<'a> Client<'a> {
             // Jira backpressure responses, never a lost connection.
             if self.jira && matches!(status, 429 | 503) && retries < 4 {
                 let wait = retry_wait(
-                    res.headers()
-                        .get("Retry-After")
-                        .and_then(|v| v.to_str().ok()),
+                    crate::services::retry_after(res.headers()).as_deref(),
                     retries,
                 );
                 // Jira explicitly ignores body failures on these intermediate

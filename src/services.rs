@@ -62,6 +62,28 @@ fn pagination_progress_tracks_data_and_requested_size() {
     assert!(!pages.advances(&request, "cursor", &a));
 }
 
+/// Fetch combines repeated fields before each service parses or displays the
+/// hint. Taking the first value alone could turn a conflicting hint into 0.
+pub(crate) fn retry_after(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let mut fields = headers.get_all("retry-after").iter();
+    let mut value = fields.next()?.to_str().ok()?.to_owned();
+    for field in fields {
+        value.push_str(", ");
+        value.push_str(field.to_str().ok()?);
+    }
+    Some(value)
+}
+
+#[test]
+fn retry_after_matches_fetch() {
+    let mut headers = ureq::http::HeaderMap::new();
+    assert_eq!(retry_after(&headers), None);
+    headers.append("retry-after", "0".parse().unwrap());
+    assert_eq!(retry_after(&headers).as_deref(), Some("0"));
+    headers.append("Retry-After", "2".parse().unwrap());
+    assert_eq!(retry_after(&headers).as_deref(), Some("0, 2"));
+}
+
 /// Bun's setTimeout accepts a signed 32-bit millisecond delay. It truncates
 /// fractional milliseconds and schedules out-of-range values after 1 ms.
 pub(crate) fn timer_delay(ms: f64) -> Duration {

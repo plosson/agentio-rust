@@ -374,15 +374,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
   return new Response(null,{status:204});
 }});
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
+const retryTimes:number[]=[];
 const broken=await interruptedProvider(async req=>{
   const u=new URL(req.url);
   const path=u.pathname;
   calls.push({path,method:req.method,query:u.search,body:await req.text(),auth:req.headers.get("authorization")});
+  if(mode==="retry-headers"){
+    retryTimes.push(performance.now());
+    return calls.length===1
+      ? {status:429,data:{error:"slow down"},complete:true,retryAfter:[0,2]}
+      : {status:200,data:{id:"owner"},complete:true};
+  }
   if(path==="/v1/me/player/devices")return {status:200,data:{devices},complete:true};
   const status=Number(mode.split(":")[1]||200);
   return {status,data:status===200?{id:"owner",snapshot_id:"changed"}:{error:{message:"incomplete"}},chunked:mode.endsWith(":chunked")};
 });
-const origin=()=>mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+const origin=()=>mode==="retry-headers"||mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
 if(process.argv.includes("--profiles")){
   const {compareSpotifyProfiles}=await import("./spotify-profiles");
   try{
@@ -443,6 +450,14 @@ async function check(argv:string[],scenario="",input="",ro=false){
     assert.equal(code,0,err);
     const requests=calls.splice(0);
     assert.deepEqual(requests,reference);
+    if(scenario==="retry-headers"){
+      assert.equal(requests.length,2);
+      assert.deepEqual(requests[0],requests[1]);
+      assert.equal(retryTimes.length,4);
+      // Fetch combines the two values into "0, 2", triggering the one-second fallback.
+      for(const i of [0,2])assert(retryTimes[i+1]-retryTimes[i]>=900,
+        (i===0?"Bun":"Rust")+" retried too early after conflicting Retry-After headers");
+    }
     if(scenario==="utf16:read" && argv.includes("Desk�"))assert.equal(requests.at(-1).query.device_id,"phone1");
     if(scenario==="utf16:id"){
       if(["pause","next","previous"].includes(argv[1]))assert.equal(requests.length,1);
@@ -719,6 +734,7 @@ try{
   for(const mode of ["deep-error","deep-json","deep-text","overflow-meta-error","overflow-meta-json","overflow-meta-text"]){
     for(const flags of [[],["--json"]])await check(["account",...flags],mode);
   }
+  await check(["account","--json"],"retry-headers");
   for(const mode of ["cut:200","cut:403","cut:429","cut:503","cut:200:chunked","cut:429:chunked"]){
     for(const args of [["account"],["library","save","spotify:track:song"],["player","pause"],
       ["player","queue","add","spotify:track:song","spotify:track:another"]])await check(args,mode);

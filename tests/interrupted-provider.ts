@@ -9,7 +9,7 @@ export const refusedOrigin="http://127.0.0.1:18081";
 
 // Finish sending a valid payload, then break the HTTP transfer before
 // the declared length or the final chunk. Neither reply is safe to use.
-export async function interruptedProvider(reply:(req:Request)=>Promise<{status:number,data:unknown,complete?:boolean,chunked?:boolean}>){
+export async function interruptedProvider(reply:(req:Request)=>Promise<{status:number,data:unknown,complete?:boolean,chunked?:boolean,retryAfter?:number[]}>){
   assert(existsSync("/.dockerenv"));
   const server=createServer(socket=>{
     let input=Buffer.alloc(0),sent=false;
@@ -30,10 +30,11 @@ export async function interruptedProvider(reply:(req:Request)=>Promise<{status:n
       if(input.length<end+4+size)return;
       sent=true;
       const req=new Request("http://"+headers.get("host")+path,{method,headers,body:size?input.subarray(end+4):undefined});
-      const {status,data,complete,chunked}=await reply(req);
+      const {status,data,complete,chunked,retryAfter=[0]}=await reply(req);
       const body=data instanceof Response?Buffer.from(await data.arrayBuffer()):Buffer.from(JSON.stringify(data));
       const type=data instanceof Response?data.headers.get("content-type")||"application/octet-stream":"application/json";
-      const head="HTTP/1.1 "+status+" Reply\r\nConnection: close\r\nContent-Type: "+type+"\r\nRetry-After: 0\r\n";
+      const head="HTTP/1.1 "+status+" Reply\r\nConnection: close\r\nContent-Type: "+type+"\r\n"+
+        retryAfter.map(seconds=>"Retry-After: "+seconds+"\r\n").join("");
       if(status===204){
         assert(complete&&!body.length);
         socket.end(head+"\r\n");

@@ -25,6 +25,7 @@ const broken=await interruptedProvider(async req=>{
  calls.push([req.method,pathname+search,text?JSON.parse(text):null]);
  const image=pathname.endsWith("/canvas/image");
  const status=Number(scenario.split("-")[1]);
+ if(scenario==="broken-429-headers")return {status,data:{},complete:true,retryAfter:[0,2]};
  const data=image?new Response(scenario.includes("spilled")?new Uint8Array(2*1024*1024):"partial",{headers:{"content-type":scenario.includes("png")?"image/png":"text/plain"}}):
    {id:"art_a",version:7,tree:[],artifacts:[{id:"art_a"}],content:"partial"};
  return {status,data,chunked:scenario.endsWith("chunked")};
@@ -109,6 +110,7 @@ async function run(binary:string[],command:string,input:string|Buffer){
  assert.notEqual(status,null);
  assert(!out.includes("fixture-secret")&&!err.includes("fixture-secret"));
  if(scenario.startsWith("broken-")){
+   if(scenario==="broken-429-headers")assert.match(out,/Retry after 0, 2 seconds/);
    assert.equal(calls.filter(c=>c[1].startsWith("/api/")).length,1,command);
    if(command.includes("--out"))assert.equal(readFileSync(home+"/keep.png","utf8"),"original");
  }
@@ -289,6 +291,8 @@ try{
  await check("publish "+file+" --id art_a","","success");
  await check("canvas delete art_a n","","success");
  writeFileSync(home+"/keep.png","original");
+ scenario="broken-429-headers";
+ await check("list","","compare");
  for(scenario of ["broken-200","broken-200-chunked","broken-401","broken-429"]){
    for(const cmd of ["canvas restore art_a 1","canvas delete demo n","canvas add art_a --doc art_a","get art_a --out "+home+"/keep.png","list",edit,"publish "+file+" --id art_a","canvas delete art_a n"]){
      await check(cmd,"","compare");
