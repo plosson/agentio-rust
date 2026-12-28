@@ -1,3 +1,4 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
 import {metadataResponse,nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -149,12 +150,15 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   return Response.json({error:"unknown route"},{status:404});
 }});
 const hubToken="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
+let activeHub:RemoteProfile|undefined,restricted=false;
 async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
   calls.length=0;retryReady=retryDelay=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic memory passphrase",
     AGENTIO_TOKEN:remote?hubToken:"",AGENTIO_MEMORY_TOKEN:mode==="prompt"?"":token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+  if(activeHub)Object.assign(env,clientEnv(activeHub,side,restricted),{AGENTIO_MEMORY_TOKEN:""});
   const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(activeHub)for(const grant of [activeHub.token,activeHub.restricted])assert(!(out+err).includes(grant));
   assert(!out.includes(token)&&!err.includes(token),"credential exposed");
   if(mode==="slow-retry"){
     assert.equal(calls.length,2,JSON.stringify(calls.map(c=>c[1])));
@@ -180,6 +184,16 @@ async function compare(args:string[],scenario="",input="",ok=true){
     const api=actual.calls.filter(c=>c[1].startsWith("/graph/"));
     assert.equal(api.length,1,"unexpected replay or follow-up");
     assert.notEqual(api[0][0],"DELETE");
+  }
+  if(activeHub){
+    if(!ok){
+      assert.match(actual.out+actual.err,/read-only/);
+      assert.equal(actual.calls.length,0);
+    }else{
+      assert(actual.calls.length>0);
+      if(args[0]==="forget")assert(actual.calls.some(c=>c[0]==="DELETE"));
+      if(args[0]==="add")assert.equal(actual.calls.filter(c=>c[1]==="/graph/messages").length,1);
+    }
   }
   if(scenario==="null-detail")assert(!actual.calls.some(c=>c[0]==="DELETE"));
   if(scenario==="imported"&&args.includes("reader"))assert(actual.calls.every(c=>c[1].startsWith("/v1/")));
@@ -213,6 +227,22 @@ for(const mode of ["warn","empty","denied","sick","401"])
 for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--url","file:///tmp"]])
   await compare([...setup,"bad","--url",base,...flags],"","",false);
 const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
+const beforeHubs=count;
+await profileDaemons(side=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic memory passphrase",
+  AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"}),["memory/main","memory/reader"],async daemon=>{
+  activeHub=daemon;
+  for(const [name,limited] of [["main",false],["main",true],["reader",false]] as const){
+    restricted=limited;
+    const writable=!limited&&name==="main";
+    const flags=["--profile",name,"--json"];
+    for(const args of [["search","Sam"],["entity","Sam"],["episodes"]])await compare([...args,...flags]);
+    await compare(["add","--ref","new","--text","-","--time","2026-03-14T01:00:00+02:00",...flags],"","meeting",writable);
+    await compare(["forget","--ref","doc 1","--yes",...flags],"","",writable);
+    await compare(["forget","--ref","doc 1","--keep-facts","--yes",...flags],"","",writable);
+  }
+  activeHub=undefined;
+});
+console.log("Matched",count-beforeHubs,"Memory comparisons through both daemons");
 // Imported names are server identifiers, while explicit flags are validated.
 for(const side of ["rust","bun"]){
   const path=home+"/"+side+"/vault.enc",pw="synthetic memory passphrase";

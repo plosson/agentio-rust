@@ -81,6 +81,10 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 | Falco, Higgsfield, Jev, Picsi, Revolut and Slack | [Falco](../tests/falco-auth.ts), [Higgsfield](../tests/higgsfield.ts), [Jev](../tests/jev.ts), [Picsi](../tests/picsi.ts), [Revolut](../tests/revolut-cli.ts), [Slack](../tests/slack.ts) |
 | Secrets, SQL and WhatsApp | [Secrets profiles](../tests/profiles.ts), [SQL setup](../tests/sql-setup.ts), [Simulated WhatsApp pairing](../tests/sessions.sh) |
 
+### Client and hub comparisons
+
+The service suites below cover the 33 built-in services that use profiles. The catalog contains 402 commands for these services. The other three commands read RSS feeds directly. These suites use different fixtures and run independently. Some commands intentionally fail on a hub, including GitHub installation, which needs a local vault.
+
 [Google terminal sign-in](../tests/google-terminal.ts) runs both CLIs in a Docker pseudo-terminal. For each of the nine Google services it follows the printed callback address, compares requested scopes and the browser confirmation page, then decrypts the saved test vault. A second CLI process renews the profile with a different simulated email address and refresh token. The check verifies that the profile keeps its original name and access level. It covers both Drive access choices and the Chat OAuth menu. The token exchange and account lookup use local servers.
 
 [Google hub renewal](../tests/google-hub-renewal.ts) runs both clients against both daemons with a simulated OAuth provider. All nine Google services renew expired profiles. Gmail, Drive and Chat also exercise denied authorization, omitted refresh tokens, deletion during sign-in and changes to the description and read-only flag while sign-in is pending. The test compares CLI output, requested scopes, stored grants and profile metadata. It checks that remote credential responses omit refresh tokens.
@@ -142,6 +146,12 @@ Jev covers all three question types, model selection, threshold exits and a prov
 [Discourse and Elastic hub checks](../tests/forum-elastic-hub.ts) compare 14 imported profiles and 144 operations across the Bun and Rust clients and hubs. They check Latin-1 credentials, invalid headers, redirects, provider errors and streamed responses. Read-only keys allow search and ES|QL over POST and block writes before they reach the provider.
 
 [Imported Notes, Memory and Kite profiles](../tests/imported-servers.ts) compare 48 status rows and 39 local commands with a simulated provider that can accept or reject the same credentials. Both clients connect to both hubs for 72 operations using scoped keys. The checks cover all seven Notes commands, Memory search and Kite workspace listing. The read-only key blocks note creation, updates and deletion before a request reaches the provider.
+
+[Memory](../tests/memory.ts) runs all five commands with a writable profile, a read-only profile and a read-only key. Both clients use both daemons. They compare provider requests and results for searches, entities, episode lists, additions from stdin and deletion with and without retained facts. A denied addition or deletion must send no provider requests.
+
+[Pagerio](../tests/pagerio.ts) checks delivery through both daemons using a simulated pager. The checks compare text and JSON output, verify the idempotency key and count requests on success, rate limits and server errors. Neither a read-only key nor a read-only profile can send a page.
+
+[Secrets](../tests/secrets-profiles.ts) exercises all six commands through both daemons. Each client writes a synthetic value from stdin, imports two entries, reads them back through a child process and removes the entries. The test reopens the encrypted vault to check the stored values. It also checks that writes denied by a read-only profile, a read-only key or a key without profile management leave the values unchanged. The daemon can still record key usage.
 
 [Recommand profile checks](../tests/recommand.ts) compare setup, `whoami` and `playground show` when a provider omits fields or returns unexpected team data. The tests decrypt both disposable vaults and verify that failed setup leaves no profile, an omitted team ID stays absent and an explicit null ID stays null.
 

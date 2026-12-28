@@ -1,3 +1,4 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
 import {nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -44,10 +45,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const base=server.url.origin+"/p/"+token;
 const env=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:passphrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
+let activeHub:RemoteProfile|undefined,restricted=false;
 async function run(client:string[],args:string[],side=client===rust?"rust":"bun",input=""){
   calls.length=0;
-  const child=Bun.spawn([...client,...args],{env:env(side),stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const child=Bun.spawn([...client,...args],{env:{...env(side),...(activeHub?clientEnv(activeHub,side,restricted):{})},stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(activeHub)for(const grant of [activeHub.token,activeHub.restricted])assert(!(out+err).includes(grant));
   assert(!out.includes(token)&&!err.includes(token),"pager URL exposed");
   return {code,out,err,calls:calls.splice(0)};
 }
@@ -62,6 +65,15 @@ async function compare(args:string[],scenario="",ok=true,input=""){
   if(scenario.startsWith("length-")||scenario.startsWith("chunked-")){
     assert.equal(actual.calls.length,1,"a single probe or delivery must not be replayed");
     assert(!actual.out.includes("partial")&&!actual.err.includes("partial"));
+  }
+  if(activeHub){
+    if(restricted||args.includes("reader")){
+      assert.match(actual.err+actual.out,/read-only/);
+      assert.equal(actual.calls.length,0);
+    }else{
+      assert.equal(actual.calls.length,1);
+      assert.equal(actual.calls[0][4],"once");
+    }
   }
   if(args[0]==="profile")assert(actual.calls.every(c=>c[5]==="{"));
   count++;
@@ -108,6 +120,19 @@ for(const framing of ["length","chunked"]){
 }
 interrupted.stop();
 await compare([...setup,base+"?#","--profile","reader","--read-only"]);
+const beforeHubs=count;
+await profileDaemons(env,["pagerio/phone","pagerio/reader"],async daemon=>{
+  activeHub=daemon;
+  for(const [profile,limited] of [["phone",false],["phone",true],["reader",false]] as const){
+    restricted=limited;
+    const writable=profile==="phone"&&!limited;
+    const args=["send","Update","--title","CI","--details","Build complete","--group","team","--idempotency-key","once","--profile",profile];
+    for(const flags of [[],["--json"]])await compare([...args,...flags],"",writable);
+    if(writable)for(const mode of ["429","500"])await compare([...args,"--json"],mode,false);
+  }
+  activeHub=undefined;
+});
+console.log("Matched",count-beforeHubs,"Pagerio comparisons through both daemons");
 for(const url of ["","invalid",base+"/",base+"a",base.slice(0,-1),base+"?x=3",base+"#fragment",base.replace("//","//user:password@"),
   "http://example.org/p/"+token,"https://example.org/p/aaaaa_bbb12!4567","http://127.0.0.1:1/p/"+token])
   await compare([...setup,url,"--profile","bad"],"",false);
