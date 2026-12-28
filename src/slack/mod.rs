@@ -472,8 +472,8 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     let v = Api::new(BASE, Auth::from_profile(c)).auth_test(decode::STATUS)?;
     Ok(format!(
         "{} @ {}",
-        js_field(&v, "user"),
-        js_field(&v, "team")
+        interpolate_field(&v, "user")?,
+        interpolate_field(&v, "team")?
     ))
 }
 

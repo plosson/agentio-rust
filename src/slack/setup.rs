@@ -95,7 +95,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let info = if token {
         format!(
             "Signed in as {} in {}. Test with: agentio slack users list",
-            js_field(&credentials, "userName"),
+            interpolate_field(&credentials, "userName")?,
             js_field(&credentials, "teamName")
         )
     } else {

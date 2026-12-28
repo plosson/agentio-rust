@@ -50,6 +50,7 @@ if [ "${1:-}" = provider ]; then
     if [ "$2" = github-signin ]; then bun tests/github-bulk-renewal.ts --https; fi
     exit
 elif [ "${1:-}" = slack ]; then
+    bun tests/slack-signin.ts --https
     bun tests/slack.ts --hubs --https
     exit
 elif [ "${1:-}" = dropbox ]; then
