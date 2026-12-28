@@ -38,6 +38,25 @@ function verifyData(){
     assert(bytes.length>16&&!bytes.subarray(0,16).equals(Buffer.from("SQLite format 3\0")));
   }
 }
+async function undoReset(){
+  const child=Bun.spawn(["script","-qec","./agentio vault reset","/dev/null"],{
+    env,cwd:home,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:20000});
+  let transcript="",sent=false;
+  try{
+    for await(const part of child.stdout.pipeThrough(new TextDecoderStream())){
+      transcript+=part;
+      if(!sent&&transcript.includes("Continue?")){
+        sent=true;
+        // Select Yes, undo that edit, then accept the default No.
+        child.stdin.write("\t\x1f\r");
+        await child.stdin.flush();
+      }
+    }
+    assert(sent,"Missing reset prompt");
+    assert.equal(await child.exited,0);
+    assert.match(transcript,/Aborted/);
+  }finally{child.kill()}
+}
 const assets=names.map(bin=>{
   const name=bin+"-"+platform;
   const digest=createHash("sha256").update(readFileSync("/dist/"+name)).digest("hex");
@@ -105,8 +124,11 @@ try{
     assert.equal(probe.stdout.toString().trim(),version);
   }
   if(published){
+    const installed=snapshot();
+    await undoReset();
+    assert.deepEqual(snapshot(),installed);
     verifyData();
-    console.log("Reopened the published version’s encrypted vault and offline session database");
+    console.log("Verified reset cancellation and reopened the published version’s encrypted vault and offline session database");
   }
   console.log("Verified "+old+" updater discovery and paired upgrade to "+version+" on "+platform);
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

@@ -6,6 +6,8 @@ The [Docker coverage report](docs/service-coverage.md) lists the successful test
 
 ## Install on Linux
 
+**If you use v3.61.1, press Ctrl+C to cancel `agentio vault reset`.** Pressing Tab selects Yes. In that version, undo (`Ctrl+_`) leaves Yes selected, so pressing Enter can still delete your vault. The 3.61.2 source restores the default No on undo.
+
 The published **v3.61.1** downloads work on Debian 13. Both architectures fail to start on Debian 12 because the binaries require newer glibc symbols. On Debian 12, use the [source installation](#source-installation) or build the Docker `daemon` target from this checkout.
 
 On Linux x64 and ARM64 with glibc and OpenSSL 3, the [installer](scripts/install.sh) downloads the CLI and the WhatsApp session worker from the latest public GitHub release. It checks both SHA-256 digests and verifies that the two versions match before installing either program. The checksums come from the same release as the binaries.
@@ -111,7 +113,7 @@ sh tests/packaged-upgrade.sh linux/arm64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1
 sh tests/packaged-upgrade.sh linux/amd64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1cb2b48f619c30
 ```
 
-The image build downloads and verifies the previous release and compiles that commit’s updater with its loopback test endpoint. Inside an offline container, the published CLI and worker create a disposable encrypted vault and offline WhatsApp databases. The test checks that a damaged worker download leaves both programs and the saved files unchanged. It then installs the candidate pair, verifies the exact executable bytes and reopens the existing data. The simulator never contacts a phone or a live provider.
+The image build downloads and verifies the previous release and compiles that commit’s updater with its loopback test endpoint. Inside an offline container, the published CLI and worker create a disposable encrypted vault and offline WhatsApp databases. The test checks that a damaged worker download leaves both programs and the saved files unchanged. It then installs the candidate pair and verifies the exact executable bytes. In a terminal it selects Yes at the reset prompt, undoes the choice and presses Enter. It checks that reset was canceled, compares the vault, pointer and databases byte for byte, and reopens the existing data. The simulator never contacts a phone or a live provider.
 
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
