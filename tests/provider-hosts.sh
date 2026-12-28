@@ -1,5 +1,6 @@
 #!/bin/sh
 case "$1" in
+  google-dashboard) echo oauth2.googleapis.com gmail.googleapis.com tasks.googleapis.com chat.googleapis.com www.googleapis.com ;;
   jev) echo api.typesafe.ai ;;
   artifact-cli) echo api.anthropic.com ;;
   revolut-cli) echo sandbox-b2b.revolut.com b2b.revolut.com ;;
