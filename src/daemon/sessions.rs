@@ -654,8 +654,7 @@ impl Sessions {
             return Ok(());
         }
         self.failed.remove(id);
-        self.outcomes.remove(id);
-        let pairing = self.pending.remove(id);
+        let pairing = self.detach_pairing(id, to.is_none());
         let worker = self.detach(id, to, &store.data);
         // Never log out or unlink a store still referenced by another
         // profile, including old imports with duplicated credentials.

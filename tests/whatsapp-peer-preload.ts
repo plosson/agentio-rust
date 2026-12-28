@@ -7,6 +7,14 @@ import {handle,bytes} from "./whatsapp-peer";
 mock.module("../../src/plugins/whatsapp/session",()=>({
   whatsappSessions:()=>({
     writeOperations:["send"],
+    pair:async()=>{
+      const {promise,resolve}=Promise.withResolvers<null>();
+      return {
+        status:()=>({state:"waiting",qr:"fixture"}),
+        done:promise,
+        cancel:async()=>resolve(null)
+      };
+    },
     start:async()=>({
       status:()=>({state:"open",account:"+12345678"}),
       stop:async()=>{},

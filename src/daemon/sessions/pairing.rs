@@ -286,6 +286,37 @@ fn launch(home: &Path, creds: &Value, phone: Option<&str>) -> Result<Worker> {
 }
 
 impl Sessions {
+    // A client may still be polling when another client removes the profile.
+    // Retain the failure for the original caller, without retaining a device
+    // account, pairing code, or provisional store in the outcome.
+    pub(super) fn detach_pairing(&mut self, id: &str, removed: bool) -> Option<Pending> {
+        let pending = self.pending.remove(id);
+        if !removed {
+            self.outcomes.remove(id);
+        } else if let Some(p) = &pending {
+            let status = match &p.phase {
+                Phase::Linking { .. } => json!({"state":"error","message":"pairing was cancelled"}),
+                Phase::Saving(_) => json!({"state":"error","message":"the profile was removed"}),
+                Phase::RollingBack { status, .. } => status.clone(),
+            };
+            self.outcomes.insert(
+                id.into(),
+                Outcome {
+                    owner: p.owner.clone(),
+                    status,
+                    ended: Instant::now(),
+                },
+            );
+        } else if self
+            .outcomes
+            .get(id)
+            .is_some_and(|o| o.status["state"] == "paired")
+        {
+            self.outcomes.remove(id);
+        }
+        pending
+    }
+
     pub(super) fn stop_all(&mut self, home: &Path, revoke: bool) {
         self.outcomes.clear();
         stop_workers(
