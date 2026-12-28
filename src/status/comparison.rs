@@ -3,7 +3,16 @@
 fn probe_cli() {
     let args: Vec<String> = serde_json::from_str(&std::env::var("STATUS_ARGS").unwrap()).unwrap();
     println!("BEGIN OUTPUT");
-    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    // The test runner bypasses main's single-threaded startup. Supply the
+    // resident password directly without mutating its process environment.
+    let password = std::env::var("STATUS_DAEMON_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(zeroize::Zeroizing::new);
+    crate::dispatch_cli(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        password,
+    );
     std::process::exit(0)
 }
 
