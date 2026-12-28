@@ -1,11 +1,22 @@
 #!/bin/sh
 set -eu
+case "$#:${1-}" in
+  0:) external=yes ;;
+  1:--builtins) external=no ;;
+  *) echo "Usage: $0 [--builtins]" >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")"
 . ./tests/images.sh
 trap cleanup_test_images EXIT
 trap 'exit 1' HUP INT TERM
 run_dev() {
   docker run --network none --rm "$image_prefix:dev" "$@"
+}
+
+run_external() {
+  if [ "$external" = yes ]; then
+    run_dev "$@"
+  fi
 }
 
 build_test_image session
@@ -87,18 +98,18 @@ docker run --network none --rm --hostname fixture_invalid "$image_prefix:dev" bu
 run_dev sh tests/services.sh
 run_dev sh tests/chatgpt.sh
 run_dev bun tests/codex-events.ts
-run_dev sh tests/plugins.sh
-run_dev bun tests/plugin-cli.ts
-run_dev bun tests/plugin-io.ts
-run_dev bun tests/plugin-discovery.ts
-run_dev bun tests/plugin-hooks.ts
-run_dev bun tests/plugin-setup.ts
+run_external sh tests/plugins.sh
+run_external bun tests/plugin-cli.ts
+run_external bun tests/plugin-io.ts
+run_external bun tests/plugin-discovery.ts
+run_external bun tests/plugin-hooks.ts
+run_external bun tests/plugin-setup.ts
 run_dev sh tests/lifecycle.sh
 run_dev bun tests/daemon-hooks.ts
 run_dev bun tests/hub-refresh.ts
 run_dev bun tests/hub-transfer.ts
-run_dev bun tests/plugin-refresh.ts
-run_dev bun tests/plugin-errors.ts
+run_external bun tests/plugin-refresh.ts
+run_external bun tests/plugin-errors.ts
 run_dev bun tests/status.ts
 run_dev bun tests/status-pipes.ts
 run_dev bun tests/status-changes.ts
@@ -170,7 +181,7 @@ drop_test_image ui-test
 run_dev bun tests/passkey-store.ts
 run_dev bun tests/passkeys.ts
 run_dev bun tests/definitions.ts
-run_dev bun tests/plugin-precedence.ts
+run_external bun tests/plugin-precedence.ts
 run_dev bun tests/mcp.ts
 run_dev bun tests/mcp-cache.ts
 run_dev bun tests/mcp-discovery.ts

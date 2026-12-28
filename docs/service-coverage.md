@@ -1,6 +1,15 @@
 # Built-in service command coverage
 
-The Docker regression run at [1144a54](https://github.com/PLOSSON/agentio-rust/commit/1144a546cd9333d5e44c238b7829cd50aa8490ed) passed all 137 scheduled groups. These covered [check.sh](../check.sh) excluding nine external plugin suites, plus [PostgreSQL and MySQL](../tests/servers.sh). The run included 166 Rust unit tests, 66 Bun comparison tests, 600 help pages, browser tests, installation, packaging and vault upgrade and rollback. It used disposable accounts and local provider fixtures. It did not verify live provider authorization or WhatsApp phone pairing.
+The Docker regression run for Rust 3.61.2 at [401eb7f](https://github.com/PLOSSON/agentio-rust/commit/401eb7fd8451065ab86050226b2a591ba9302802) passed all 141 scheduled groups. The run split [check.sh](../check.sh) into parallel jobs and skipped nine dedicated external plugin suites. To repeat the same coverage, run these scripts from the repository root.
+
+```sh
+./check.sh --builtins
+./tests/servers.sh
+./tests/elastic-server.sh
+./tests/rss-live.sh
+```
+
+The run included 166 Rust unit tests, 66 Bun comparison tests, 600 help pages, 309 MCP CLI cases, Chromium, installation, packaging, both hub deployment modes and vault upgrade and rollback. The comparison image sets the Bun package version to match Rust for version-sensitive output. The database suites matched 303 PostgreSQL and MySQL query outcomes and 15 authenticated Elasticsearch cases. The RSS check used the public GitHub releases feed. Account tests used disposable vaults and local fixtures. Live account authorization and WhatsApp phone pairing remain unverified.
 
 The Docker audit of Agentio 3.61.1 at Rust revision `86d9827` with the expanded Kite cases exercised a successful path for each of the 405 service commands in [the catalog](../catalog.json). The reference was [Bun revision cfa5d7a](https://github.com/PLOSSON/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56).
 

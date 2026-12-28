@@ -625,6 +625,8 @@ Run the tests in Docker with disposable homes and vaults. With `NODE_ENV=test`, 
 ./tests/servers.sh
 ```
 
+Use `./check.sh --builtins` to skip the nine dedicated external plugin suites. This keeps the core CLI, dashboard, MCP, session worker, packaging and deployment checks. Some core tests use synthetic plugins to exercise shared code.
+
 The public hub tests compare the served admin page, response headers and built-in service metadata with the Bun handler. They account for the per-request nonce, the Rust installation command and the inline IP helper. After unlock, the tests compare the services API with the same built-in metadata.
 
 The Chromium test pairs a CLI with the Rust hub and grants it access to a read-only profile. It checks that a blocked write leaves the vault unchanged, runs the dashboard’s suggested profile update as the owner, and retries the write. After renaming the profile in the dashboard, the test reads the saved value through both the local vault and the paired CLI.
