@@ -1,3 +1,4 @@
+import {version} from "../../package.json";
 import {nestedMetadata} from "./nested-json";
 import assert from "node:assert/strict";
 import {handleMcp} from "../../src/daemon/mcp";
@@ -7,7 +8,7 @@ export async function checkPublicHub(url:string) {
   const root=await fetch(url,{redirect:"manual"});
   assert.equal(root.status,302);
   assert.equal(root.headers.get("location"),"/ui");
-  const referencePage=await handleUiRequest(new Request(url+"/ui/"),"127.0.0.1",{version:"3.61.1"});
+  const referencePage=await handleUiRequest(new Request(url+"/ui/"),"127.0.0.1",{version});
   assert(referencePage?.ok);
   const referenceHtml=await referencePage.text();
   const catalog=/^const PLUGIN_METADATA = (.*);$/m;
@@ -80,7 +81,7 @@ export async function checkPublicHub(url:string) {
     rpc("tools/call",{name:"install_agentio"}),rpc("initialize",{protocolVersion:"2025-03-26"}),rpc("initialize"),"a".repeat(65537)];
   for(const body of bodies){
     const init={method:"POST",body,headers:{"Content-Type":"application/json"}};
-    const ref=await handleMcp(new Request(endpoint,init),"3.61.1");
+    const ref=await handleMcp(new Request(endpoint,init),version);
     const response=await fetch(endpoint,init);
     assert.equal(response.status,ref.status,body.slice(0,120));
     if(ref.status===202){assert.equal(await response.text(),"");continue}

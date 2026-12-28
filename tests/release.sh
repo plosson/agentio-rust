@@ -27,6 +27,8 @@ ln -s "$bundle/agentio" agentio
 test "$(./agentio --version)" = "$version"
 test "$("$bundle/agentio-session" --version </dev/null)" = "$version"
 test ! -e device.db && test ! -e messages.db
+./agentio docs --service gmail >docs.md
+test "$(head -1 docs.md)" = "# agentio CLI v$version"
 export AGENTIO_PASSPHRASE="temporary distribution smoke test"
 ./agentio vault init --no-migrate
 state="$AGENTIO_HOME/update-check.json"
@@ -47,7 +49,7 @@ test "$(cat "$lock")" = 12345
 touch -d "11 minutes ago" "$lock"
 ./agentio docs --format json >docs.json 2>warning
 test ! -e "$lock"
-test -s docs.json
+grep -Fq "\"version\": \"$version\"" docs.json
 test -s "$state"
 grep -q 'automatic update skipped' warning
 ./agentio logout >/dev/null 2>warning

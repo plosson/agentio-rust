@@ -12,6 +12,13 @@ COPY catalog.ts rust/catalog.ts
 ENV HOME=/tmp/reference AGENTIO_HOME=/tmp/reference/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 RUN bun rust/catalog.ts /work/catalog.json
 
+# Comparisons include versioned CLI output, HTTP headers and MCP messages.
+# Keep the upstream checkout and generated catalog intact in reference.
+# In this disposable copy only, label Bun with the Rust package version.
+FROM reference AS comparison
+COPY Cargo.toml rust/Cargo.toml
+RUN bun -e 'const pkg = await Bun.file("package.json").json(); pkg.version = Bun.TOML.parse(await Bun.file("rust/Cargo.toml").text()).package.version; await Bun.write("package.json", JSON.stringify(pkg))'
+
 # Build both binaries on the oldest supported Debian release. A newer
 # builder can silently introduce glibc symbols unavailable on Debian 12.
 FROM rust:1-slim-bookworm AS build-deps
@@ -76,7 +83,7 @@ FROM build-deps AS dev
 # Keep large reference layers reusable when only Rust sources change.
 COPY --from=session /work/session/target/release/agentio-session /work/rust/target/release/agentio-session
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
-COPY --from=reference /work /work
+COPY --from=comparison /work /work
 COPY --from=upstream /tests/helpers/authenticator.ts /work/tests/helpers/authenticator.ts
 COPY --from=upstream /tests/helpers/fake-baileys.ts /work/tests/helpers/fake-baileys.ts
 COPY --from=upstream /tests/plugins/slack/fixtures/canvas.html /work/tests/plugins/slack/fixtures/canvas.html
@@ -85,6 +92,11 @@ COPY --from=build-base /work/rust/src src
 COPY --from=build /work/rust/target/release/agentio target/release/agentio
 COPY scripts/install.sh scripts/install.sh
 COPY tests tests
+
+# Pipe an archive of the previous release into this offline comparison.
+FROM dev AS upgrade-test
+COPY --from=release / /dist/
+CMD ["sh", "tests/upgrade.sh"]
 
 # Browser integration tests run offline with disposable daemon and browser profiles.
 FROM debian:trixie-slim AS ui-browser
@@ -103,7 +115,7 @@ CMD ["python3", "/work/dashboard.py"]
 # Run the pinned CLI and daemon against their Rust counterparts in Chromium.
 FROM ui-test AS ui-handoff
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
-COPY --from=reference /work /work
+COPY --from=comparison /work /work
 COPY tests/dashboard-start.py tests/dashboard_renewal.py /work/
 COPY tests/gmail-pdf.ts tests/google.ts tests/interrupted-provider.ts tests/nested-json.ts /work/rust/tests/
 COPY tests/gmail-profiles.ts tests/google-profiles.ts tests/with-dashboard.ts tests/google-dashboard-preload.ts tests/google-oauth-preload.ts /work/rust/tests/

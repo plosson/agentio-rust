@@ -1,6 +1,6 @@
 [package]
 name = "agentio-session"
-version = "3.61.1"
+version = "3.61.2"
 edition = "2024"
 license = "MIT"
 

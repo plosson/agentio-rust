@@ -3,7 +3,11 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub fn load() -> Value {
-    serde_json::from_str(include_str!("../catalog.json")).unwrap()
+    let mut catalog: Value = serde_json::from_str(include_str!("../catalog.json")).unwrap();
+    // The pinned catalog records its upstream version. Generated docs
+    // describe the running Rust distribution, including patch releases.
+    catalog["docs"]["version"] = env!("CARGO_PKG_VERSION").into();
+    catalog
 }
 
 fn service(cmd: &Value) -> &str {

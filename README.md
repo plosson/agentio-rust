@@ -1,6 +1,6 @@
 # Agentio in Rust
 
-This is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
+Rust 3.61.2 is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
 The [Docker coverage report](docs/service-coverage.md) lists the successful test paths for all 405 built-in service commands across 33 services with profiles and stateless RSS. It distinguishes CLI runs from provider fixtures and browser tests. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
@@ -93,6 +93,15 @@ To package the two Linux binaries for the Docker builder’s architecture, run t
 docker build --target release --output type=local,dest=dist .
 docker build --target release-test -t agentio-release-test .
 docker run --network none --rm agentio-release-test
+```
+
+Before publishing a new version, test the previous updater against the newly packaged files. The following example uses the commit tagged `v3.61.1`. The test compiles the older updater with its own lockfile and uses a loopback release server to check discovery, download and replacement of both executables. It requires the older dependencies to be available in the Docker build cache for the new version.
+
+```sh
+docker build --target upgrade-test -t agentio-upgrade-test .
+git archive 91c344dce92763cd7b3fd7eaba1cb2b48f619c30 Cargo.toml Cargo.lock catalog.json src vendor |
+  docker run --rm --network none -i agentio-upgrade-test
+docker image rm agentio-upgrade-test
 ```
 
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
@@ -622,6 +631,8 @@ Run `./tests/elastic-server.sh` to compare both CLIs against Elasticsearch 8.17.
 For an optional live comparison, run `./tests/rss-live.sh`. It uses Docker with outbound HTTPS and separate disposable vaults. Both CLIs discover the Atom feed on this repository’s public GitHub releases page, list the newest article and retrieve its full content. The script compares stdout and stderr. It needs no GitHub credentials. A new release published during the test can change the feed between requests.
 
 The [vault handoff test](tests/vault-handoff.sh) starts the Bun hub, switches to standalone Rust and returns to Bun. Three isolated containers share one disposable Docker volume. The test verifies that the original read-only key follows a renamed profile, hidden profiles stay inaccessible, and SQLite data and usage history survive both switches.
+The Rust CLI and worker share a Cargo package version. The `reference` image and checked-in `catalog.json` retain the pinned Bun version. The `comparison` image sets only the disposable Bun package’s version to the Rust version so tests can compare versioned headers, status reports and generated documentation. Release tests check both packed binaries and both documentation formats independently of Bun.
+
 To refresh the metadata after an upstream change, regenerate it from the reference Docker stage and rerun the test suite.
 
 ```sh
