@@ -106,7 +106,7 @@ git archive 91c344dce92763cd7b3fd7eaba1cb2b48f619c30 Cargo.toml Cargo.lock catal
 docker image rm agentio-upgrade-test
 ```
 
-To rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. The directory must contain the CLI and worker files for the requested architecture. Docker needs support for that architecture.
+To check a clean installation and rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. Include the CLI, worker, archive and checksum manifest for each requested architecture. Docker needs support for that architecture. The clean installation check runs on Debian 12 and compares both archived executables byte for byte with the standalone downloads before exercising the daemon and worker.
 
 ```sh
 sh tests/packaged-upgrade.sh linux/arm64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1cb2b48f619c30

@@ -11,7 +11,11 @@ export HOME="$(mktemp -d)" AGENTIO_NO_AUTO_UPDATE=1
 export AGENTIO_HOME="$HOME/config"
 case "$(uname -m)" in aarch64) arch=arm64;; x86_64) arch=x64;; *) exit 1;; esac
 cd /dist
-sha256sum -c "SHA256SUMS-linux-$arch"
+# sha256sum -c alone also accepts a manifest missing one of the downloads.
+manifest="SHA256SUMS-linux-$arch"
+printf '%s\n' "agentio-linux-$arch" "agentio-session-linux-$arch" "agentio-linux-$arch.tar.gz" >"$HOME/files"
+test "$(awk '{print $2}' "$manifest" | sort)" = "$(sort "$HOME/files")"
+sha256sum --strict -c "$manifest"
 version=$("./agentio-linux-$arch" --version)
 bundle="$HOME/Install directory/agentio-$version-linux-$arch"
 mkdir "$HOME/Install directory"

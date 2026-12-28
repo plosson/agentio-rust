@@ -73,11 +73,13 @@ RUN --mount=type=bind,from=desktop-clients,target=/desktop-clients \
 FROM scratch AS release
 COPY --from=release-build /work/rust/dist/ /
 
-FROM debian:bookworm-slim AS release-test
+FROM debian:bookworm-slim AS release-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 && rm -rf /var/lib/apt/lists/*
-COPY --from=release / /dist/
 COPY tests/release.sh tests/desktop-oauth.sh /work/
 CMD ["timeout", "60", "sh", "/work/release.sh"]
+
+FROM release-runtime AS release-test
+COPY --from=release / /dist/
 
 FROM build-deps AS dev
 # Keep large reference layers reusable when only Rust sources change.
@@ -103,6 +105,11 @@ CMD ["sh", "tests/upgrade.sh"]
 # rebuilds any dependencies whose versions or enabled features changed.
 FROM scratch AS previous-source
 FROM scratch AS packages
+
+# Test the files selected for publication, including the archive and manifest.
+FROM release-runtime AS packaged-install
+COPY --from=packages / /dist/
+
 # Compare the exported executable with the pinned Bun CLI at the normal
 # GitHub URLs. The test runner maps both hosts to a disposable TLS server.
 FROM reference AS packaged-signin

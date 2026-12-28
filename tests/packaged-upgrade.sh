@@ -16,6 +16,10 @@ git archive "$previous" Cargo.toml Cargo.lock catalog.json src vendor >"$stage/s
 tar -xf "$stage/source.tar" -C "$stage/previous"
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$stage/previous/Cargo.toml" | head -1)
 test -n "$version"
+build_test_image packaged-install --platform "$platform" --build-context packages="$packages"
+docker run --network none --platform "$platform" --rm "$image_prefix:packaged-install"
+drop_test_image packaged-install
+
 tag="$image_prefix:upgrade"
 if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
 test_images="$tag"
@@ -23,6 +27,7 @@ docker build --platform "$platform" --build-arg VERSION="$version" \
     --build-context previous-source="$stage/previous" --build-context packages="$packages" \
     --target packaged-upgrade -t "$tag" .
 docker run --network none --platform "$platform" --rm "$tag"
+drop_test_image upgrade
 
 build_test_image packaged-signin --platform "$platform" --build-context packages="$packages"
 docker run --network none --platform "$platform" --rm --add-host github.com:127.0.0.1 \
