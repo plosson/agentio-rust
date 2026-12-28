@@ -65,9 +65,15 @@ pub(super) fn request(
     )
 }
 
+pub(super) enum Payload {
+    Api,
+    Object(&'static [&'static str]),
+    Rows(services::fields::Fields),
+}
+
 pub(super) fn decode_with(
     mut response: ureq::http::Response<ureq::Body>,
-    limit: u64,
+    payload: Payload,
     private: &[&str],
     parse: impl FnOnce(&str) -> serde_json::Result<Value>,
 ) -> Result<Value> {
@@ -79,7 +85,15 @@ pub(super) fn decode_with(
             "Unexpected end of JSON input".into(),
         ));
     }
-    let bytes = services::response_bytes(response.body_mut(), limit, "Atlassian")?;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let body = response.body_mut();
+    let bytes = match payload {
+        Payload::Api => services::response_bytes(body, 128 * 1024 * 1024, "Atlassian"),
+        Payload::Object(fields) => {
+            services::response::read_object(body, LIMIT, "Atlassian", fields)
+        }
+        Payload::Rows(fields) => services::response::read_rows(body, LIMIT, "Atlassian", fields),
+    }?;
     let raw = services::fetch_text(&bytes);
     if raw.is_empty() {
         return Ok(Value::Null);
@@ -178,7 +192,7 @@ impl<'a> Client<'a> {
             if status == 204 {
                 return Ok(json!({}));
             }
-            return decode_with(res, 128 * 1024 * 1024, &[self.token], |raw| {
+            return decode_with(res, Payload::Api, &[self.token], |raw| {
                 if self.jira && method == "GET" {
                     adf::jira_response(path, raw)
                 } else {

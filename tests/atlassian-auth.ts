@@ -41,6 +41,7 @@ const server=Bun.serve({...listener,async fetch(req){
     {access_token:"new-access",refresh_token:"new-refresh",expires_in:3600}:
     u.pathname.endsWith("/myself")?{displayName:"User"}:sites.slice(0,1)));
   if(grant){
+    if(mode==="wide-grant")return Response.json({metadata:"x".repeat(4*1024*1024),access_token:"new-access",refresh_token:"new-refresh",expires_in:3600});
     if(mode==="reflected-token")return new Response(grant.refresh_token.value,{status:400});
     if(mode==="issued-error")return Response.json({error:"failed",nested:{access_token:"private-issued"}},{status:400});
     if(mode==="extra-token-data")return metadataResponse({access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,extra:"@extra@"});
@@ -51,6 +52,13 @@ const server=Bun.serve({...listener,async fetch(req){
     return Response.json({access_token:"new-access",refresh_token:mode==="retain"?undefined:"new-refresh",expires_in:mode==="short"?75.25:mode==="string"?"7200":mode==="omitted"?undefined:3600});
   }
   if(u.pathname.endsWith("/accessible-resources")){
+    if(mode==="wide-sites"||mode==="truncated-sites"){
+      const body=JSON.stringify([{...sites[0],metadata:"x".repeat(4*1024*1024)}]);
+      return new Response(mode==="wide-sites"?body:body.slice(0,-1));
+    }
+    if(mode==="invalid-label")return Response.json([sites[0],{...sites[1],name:["team",{toString:null}]}]);
+    if(mode==="unused-label")return Response.json([{...sites[0],name:{toString:null}}]);
+    if(mode==="invalid-url")return Response.json([{...sites[0],url:{toString:null}}]);
     if(mode==="switch")return Response.json([sites[1]]);
     if(mode==="numeric-site")return Response.json([sites[0],{...sites[1],id:42}]);
     if(mode==="extra-sites")return metadataResponse([{...sites[0],metadata:"@extra@"}]);
@@ -71,6 +79,7 @@ const server=Bun.serve({...listener,async fetch(req){
   if(u.pathname.endsWith("/spaces"))return Response.json({results:[{id:"2",key:"TEAM",name:"Team",type:"global"}]});
   if(u.pathname.endsWith("/myself")){
     if(mode.startsWith("site-"))return Response.json({});
+    if(mode==="wide-user")return Response.json({metadata:"x".repeat(4*1024*1024),displayName:"User"});
     if(mode==="numeric-user")return Response.json({displayName:42});
     if(mode==="null-user")return Response.json(null);
     if(mode.endsWith("fallback")||Number(mode))return new Response("no access",{status:403});
@@ -223,10 +232,10 @@ for(const svc of ["jira","confluence"]){
 for(const service of ["jira","confluence"])for(const op of ["setup","forced","validate"]){
   for(const mode of ["move","bom","bom-error","bad-json","empty-body"])await check(service,op,mode);
 }
-for(const mode of ["fallback","move-fallback","email","site","numeric-user","null-user"])await check("jira","validate",mode);
+for(const mode of ["fallback","move-fallback","email","site","wide-user","numeric-user","null-user"])await check("jira","validate",mode);
 for(const svc of ["jira","confluence"])for(const op of ["setup","renew","forced"]){
-  const cases=["issued-error","extra-token-data","nested","null-token","null-refresh","empty-refresh"];
-  if(op!=="forced")cases.push("extra-sites","international","slow","null-list","object-list","null-entry","null-choice","missing-url","null-url","bad-url");
+  const cases=["wide-grant","issued-error","extra-token-data","nested","null-token","null-refresh","empty-refresh"];
+  if(op!=="forced")cases.push("wide-sites","unused-label","invalid-label","invalid-url","extra-sites","international","slow","null-list","object-list","null-entry","null-choice","missing-url","null-url","bad-url");
   if(op==="renew")cases.push("tty");
   if(op==="forced")cases.push("reflected-token");
   for(const scenario of cases)await check(svc,op,scenario);
@@ -239,9 +248,9 @@ for(const service of ["jira","confluence"])for(const mode of ["no-body:204","no-
   for(const op of ["setup","renew","forced","validate"])await check(service,op,mode);
   for(const op of ["setup","renew"])await check(service,op,mode+":sites");
 }
-// Each command runs in a fresh process against the same encrypted vault.
 }
 if(!https)await compareLifecycle();
+// Each command runs in a fresh process against the same encrypted vault.
 const home=mkdtempSync("/tmp/atlassian-signin-"),phrase="temporary Atlassian fixture passphrase";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_ATLASSIAN_CLIENT_ID:app.clientId,AGENTIO_ATLASSIAN_CLIENT_SECRET:app.clientSecret,
@@ -249,21 +258,25 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim(),empty=readFileSync(vault,"utf8");
+  function cli(native:boolean,args:string[]){
+    if(https&&!native)return ["bun","--preload","./tests/atlassian-test-app.ts","../src/index.ts",...args];
+    return providerCli(native,args,"atlassian::comparison::signin_cli","atlassian-signin");
+  }
   async function workflow(service:string,native:boolean){
     writeFileSync(vault,empty);
     async function run(scenario:string,args:string[]){
       mode=scenario;
       calls.length=0;
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::signin_cli","--ignored","--nocapture"]:
-        ["bun","--preload","./tests/atlassian-signin-preload.ts","../src/index.ts",...args];
+      const cmd=cli(native,args);
       const child=Bun.spawn(cmd,{env:{...env,ATL_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
         stdin:Buffer.from("fixture-code\n"),timeout:10000});
       const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       const link=stderr.match(/https:\/\/auth\.atlassian\.com\/authorize\?\S+/)?.[0];
       if(scenario!=="saved")assert(link,stderr);
       const err=link?stderr.replace(link,JSON.stringify(authorization(link))):stderr;
-      assert.equal(status===0,scenario!=="reject",err);
+      assert.equal(status===0,scenario!=="reject"&&scenario!=="truncated-sites"&&!scenario.startsWith("invalid-"),err);
+      if(scenario.startsWith("invalid-"))assert.match(err,/No default value/);
       assert(!["new-access","new-refresh","demo-secret","fixture-code"].some(s=>(out+err).includes(s)));
       return {out,err,status,requests:calls.splice(0)};
     }
@@ -281,13 +294,20 @@ try{
       delete grant.expiryDate;
       return {profiles,grant};
     }
-    const add=await run("add",[service,"profile","add","--read-only"]);
+    const add=await run("wide-sites",[service,"profile","add","--read-only"]);
     const first=await stored(sites[0]);
     const id=first.profiles[0].name;
     const renew=["profile","reauth",service,id,"--no-browser"];
     const before=readFileSync(vault,"utf8");
-    const rejected=await run("reject",renew);
-    assert.equal(readFileSync(vault,"utf8"),before);
+    const rejected=[];
+    for(const failure of ["reject","invalid-url","invalid-label"]){
+      rejected.push(await run(failure,renew));
+      assert.equal(readFileSync(vault,"utf8"),before);
+    }
+    if(native){
+      await run("truncated-sites",renew);
+      assert.equal(readFileSync(vault,"utf8"),before);
+    }
     async function list(site:string){
       const result=await run("saved",[service,service==="jira"?"projects":"spaces","--profile",id]);
       assert.match(result.out,/Team/);
@@ -310,8 +330,7 @@ try{
       const previous=readFileSync(vault,"utf8");
       const args=scenario==="tty"&&index===1?[service,"profile","add","--profile","demo","--read-only"]:
         ["profile","reauth",service,"demo","--no-browser"];
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::signin_cli","--ignored","--nocapture"]:
-        ["bun","--preload","./tests/atlassian-signin-preload.ts","../src/index.ts",...args];
+      const cmd=cli(native,args);
       const child=Bun.spawn(["script","-qec",cmd.join(" "),"/dev/null"],{
         env:{...env,ATL_ARGS:JSON.stringify(args),TERM:"xterm"},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
       const transcript=await chooseSite(child,index);
@@ -328,10 +347,10 @@ try{
     }
     return {add,first,rejected,original,switched,second,current,interactive};
   }
-  if(!https)for(const service of ["jira","confluence"]){
+  for(const service of ["jira","confluence"]){
     const expected=await workflow(service,false);
     assert.deepEqual(await workflow(service,true),expected);
-    count+=9;
+    count+=11;
   }
   // Subprocesses use the preload above. The parent now talks to a real hub.
   globalThis.fetch=originalFetch;
@@ -339,7 +358,7 @@ try{
 }finally{rmSync(home,{recursive:true,force:true})}
 broken.stop();
 server.stop(true);
-if(!https)console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");
+console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");
 
 function provider(url:URL,method:string){
   const user={accountId:"acct:1",displayName:"Éloïse",active:true};

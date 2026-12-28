@@ -1,4 +1,8 @@
 use super::*;
+use services::fields::Shape::{Keep, Rows};
+
+const SITE_FIELDS: services::fields::Fields = &[("id", Keep), ("url", Keep), ("name", Keep)];
+const GRANT_FIELDS: &[&str] = &["access_token", "refresh_token", "expires_in"];
 
 const TOKEN: &str = "https://auth.atlassian.com/oauth/token";
 const SITES: &str = "https://api.atlassian.com/oauth/token/accessible-resources";
@@ -6,11 +10,12 @@ const SITES: &str = "https://api.atlassian.com/oauth/token/accessible-resources"
 fn response(
     mut res: ureq::http::Response<ureq::Body>,
     operation: &str,
+    payload: client::Payload,
     private: &[&str],
     parse: impl FnOnce(&str) -> serde_json::Result<Value>,
 ) -> Result<Value> {
     if res.status().is_success() {
-        return client::decode_with(res, 4 * 1024 * 1024, private, parse);
+        return client::decode_with(res, payload, private, parse);
     }
     let body = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Atlassian")?;
     let body =
@@ -35,12 +40,13 @@ fn exchange(endpoint: &str, mut grant: Value) -> Result<Value> {
     let data = response(
         res,
         operation,
+        client::Payload::Object(GRANT_FIELDS),
         &[
             text(&grant, "client_secret"),
             &grant.get("refresh_token").map(js_label).unwrap_or_default(),
             text(&grant, "code"),
         ],
-        |raw| crate::oauth::parse_grant(raw, &["access_token", "refresh_token", "expires_in"]),
+        |raw| crate::oauth::parse_grant(raw, GRANT_FIELDS),
     )
     .map_err(|error| {
         // A provider can reflect an individual field from a structured
@@ -130,16 +136,21 @@ fn initial_at(
         Some(access),
         &Value::Null,
     )?;
-    let data = response(res, "get accessible resources", &[access], |raw| {
-        use services::fields::Shape::{Keep, Rows};
-        // Only these three fields participate in site selection. Validate the
-        // full response even when unrelated metadata exceeds decoder limits.
-        parse_bounded(raw.as_bytes()).or_else(|error| {
-            Rows(&[("id", Keep), ("url", Keep), ("name", Keep)])
-                .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
-                .map_err(|_| error)
-        })
-    })?;
+    let data = response(
+        res,
+        "get accessible resources",
+        client::Payload::Rows(SITE_FIELDS),
+        &[access],
+        |raw| {
+            // Only these three fields participate in site selection. Validate the
+            // full response even when unrelated metadata exceeds decoder limits.
+            parse_bounded(raw.as_bytes()).or_else(|error| {
+                Rows(SITE_FIELDS)
+                    .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+                    .map_err(|_| error)
+            })
+        },
+    )?;
     if data.is_null() {
         return Err(js_missing_object(Some(&data), "sites.length"));
     }
@@ -147,13 +158,20 @@ fn initial_at(
         "UNKNOWN_ERROR",
         "sites.map is not a function. (In 'sites.map((site) => ({ value: site.id, label: `${site.name} (${site.url})` }))', 'sites.map' is undefined)".into(),
     ))?;
-    if let Some(null) = sites.iter().find(|site| site.is_null()) {
-        let field = if sites.len() == 1 {
-            "selectedSite.id"
-        } else {
-            "site.id"
-        };
-        return Err(js_missing_object(Some(null), field));
+    for site in sites {
+        if site.is_null() {
+            let field = if sites.len() == 1 {
+                "selectedSite.id"
+            } else {
+                "site.id"
+            };
+            return Err(js_missing_object(Some(site), field));
+        }
+        // Bun builds every prompt label before asking, but skips a single choice.
+        if sites.len() > 1 {
+            check_interpolation(&site["name"])?;
+            check_interpolation(&site["url"])?;
+        }
     }
     let product = if svc == "jira" { "Jira" } else { "Confluence" };
     let site = match sites.as_slice() {
@@ -218,11 +236,11 @@ pub(super) fn setup_at(a: &Args, token: &str, sites: &str) -> Result<profiles::S
         ],
     )?;
     let c = initial_at(token, sites, svc, &code, &redirect)?;
+    let site = interpolate_field(&c, "siteUrl")?;
     if a.has("renewal") {
         // Renewal keeps the profile name, so it never derives a hostname.
         return Ok(profiles::SetupResult::from_suggestion(None, c, None));
     }
-    let site = js_field(&c, "siteUrl");
     eprintln!("\nAuthorized for site: {site}\n");
     let url = url::Url::parse(&site).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
     Ok(profiles::SetupResult::new(
