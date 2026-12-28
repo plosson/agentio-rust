@@ -24,12 +24,15 @@ fn exchange(
 ) -> Result<Value> {
     let mut response = post(&agent(), endpoint, None, &Value::Null, Body::Token(fields))?;
     let status = response.status();
-    let raw = crate::services::response_bytes(response.body_mut(), 1024 * 1024, "Dropbox token")?;
+    let keys = &["access_token", "refresh_token", "account_id", "expires_in"];
+    let raw = crate::services::response::read(
+        response.body_mut(),
+        1024 * 1024,
+        "Dropbox token",
+        if status.is_success() { keys } else { &[] },
+    )?;
     let raw = fetch_text(&raw);
-    let parsed = crate::oauth::parse_grant(
-        &raw,
-        &["access_token", "refresh_token", "account_id", "expires_in"],
-    );
+    let parsed = crate::oauth::parse_grant(&raw, keys);
     if !status.is_success() || parsed.is_err() {
         let detail = crate::oauth::token_diagnostic(&raw, crate::oauth::private_fields(fields));
         if status.is_success() {

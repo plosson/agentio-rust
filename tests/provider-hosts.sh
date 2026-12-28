@@ -1,5 +1,6 @@
 #!/bin/sh
 case "$1" in
+  provider-keepalive) echo auth.atlassian.com api.dropboxapi.com accounts.horus-software.be accounts.spotify.com sandbox-b2b.revolut.com ;;
   account-oauth|local-dashboard) echo auth.openai.com platform.claude.com ;;
   account-status) echo api.github.com slack.com api.dropboxapi.com api.spotify.com sandbox-b2b.revolut.com api.atlassian.com api.my-falco.be api.typesafe.ai www.picsi.ai api.higgsfield.ai ;;
   google-dashboard) echo oauth2.googleapis.com gmail.googleapis.com tasks.googleapis.com chat.googleapis.com www.googleapis.com ;;

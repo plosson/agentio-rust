@@ -128,7 +128,7 @@ fn credentials(mut c: Value, v: &Value) -> Result<Value> {
 }
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     let now = chrono::Utc::now().timestamp_millis();
-    if text(c, "refreshToken").is_empty() || !policy.due(c.get("expiryDate"), true) {
+    if !js_truthy(&c["refreshToken"]) || !policy.due(c.get("expiryDate"), true) {
         return Ok(None);
     }
     if c.get("refreshExpiryDate")
@@ -139,12 +139,13 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
             "The Falco refresh token has expired\nSuggestion: Run: agentio reauth".into(),
         ));
     }
+    let refresh = interpolate_field(c, "refreshToken")?;
     let boundary = crate::memory::uuid();
     let mut body = String::new();
     for (k, s) in [
         ("grant_type", "refresh_token"),
         ("scope", "myhorus billing oclaf"),
-        ("refresh_token", text(c, "refreshToken")),
+        ("refresh_token", refresh.as_ref()),
     ] {
         body.push_str(&format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{s}\r\n"
@@ -159,7 +160,11 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     let status = r.status();
     if !status.is_success() {
         let raw = response_text(&mut r).unwrap_or_default();
-        let reason = auth_detail(&raw, &[text(c, "accessToken"), text(c, "refreshToken")]);
+        let reason = if c["refreshToken"].is_string() {
+            auth_detail(&raw, &[text(c, "accessToken"), &refresh])
+        } else {
+            "[redacted]".into()
+        };
         return Err(Error(
             "TOKEN_EXPIRED",
             format!(
@@ -177,7 +182,10 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     } else {
         parse_grant(&raw).map_err(|e| {
             // A parse diagnostic may quote an identifier from a malformed grant.
-            let private = [text(c, "accessToken"), text(c, "refreshToken")];
+            if !c["refreshToken"].is_string() {
+                return malformed();
+            }
+            let private = [text(c, "accessToken"), refresh.as_ref()];
             if private.iter().any(|s| !s.is_empty() && raw.contains(s)) {
                 return malformed();
             }

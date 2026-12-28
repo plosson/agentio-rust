@@ -76,10 +76,12 @@ fn assertion(c: &Value) -> Result<String> {
 }
 fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     let jwt = assertion(c)?;
+    let refresh;
     let (grant, k, value) = if let Some(s) = code {
         ("authorization_code", "code", s)
     } else {
-        ("refresh_token", "refresh_token", text(c, "refreshToken"))
+        refresh = interpolate_field(c, "refreshToken")?;
+        ("refresh_token", "refresh_token", refresh.as_ref())
     };
     let fields = [
         ("grant_type", grant),
@@ -127,10 +129,23 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
         )
     })?;
     let status = res.status().as_u16();
-    let raw = crate::services::response_bytes(res.body_mut(), 1024 * 1024, "Revolut token")?;
+    let keys = &["access_token", "refresh_token", "expires_in"];
+    let raw = services::response::read(
+        res.body_mut(),
+        1024 * 1024,
+        "Revolut token",
+        if (200..300).contains(&status) {
+            keys
+        } else {
+            &[]
+        },
+    )?;
     let raw = services::fetch_text(&raw);
     // Never echo credentials reflected by a proxy or an error response.
     let diagnostic = || {
+        if code.is_none() && !c["refreshToken"].is_string() {
+            return "[redacted]".to_string();
+        }
         let msg = crate::oauth::token_diagnostic(
             &raw,
             [
@@ -161,18 +176,15 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
         ));
     }
     let bad = || Error("AUTH_FAILED", "Incomplete Revolut token response".into());
-    let v: Value =
-        crate::oauth::parse_grant(&raw, &["access_token", "refresh_token", "expires_in"]).map_err(
-            |_| {
-                Error(
-                    "API_ERROR",
-                    format!(
-                        "Revolut returned an unexpected token response: {}",
-                        diagnostic()
-                    ),
-                )
-            },
-        )?;
+    let v: Value = crate::oauth::parse_grant(&raw, keys).map_err(|_| {
+        Error(
+            "API_ERROR",
+            format!(
+                "Revolut returned an unexpected token response: {}",
+                diagnostic()
+            ),
+        )
+    })?;
     if code.is_some() && text(&v, "refresh_token").is_empty() {
         return Err(Error("AUTH_FAILED","Revolut did not return a refresh token\nSuggestion: Authorisation codes are single-use and expire within two minutes - request a fresh one".into()));
     }
@@ -188,7 +200,7 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     Ok(out)
 }
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if text(c, "refreshToken").is_empty() || !policy.due(c.get("expiryDate"), true) {
+    if !js_truthy(&c["refreshToken"]) || !policy.due(c.get("expiryDate"), true) {
         return Ok(None);
     }
     exchange(c, None).map(Some)
