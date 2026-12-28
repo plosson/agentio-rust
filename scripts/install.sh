@@ -8,7 +8,14 @@ fail() {
 }
 
 download() {
-    curl -q --proto '=https' -fsSL --retry 2 -o "$1" "$base/$1"
+    curl -q --proto '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 180 -o "$1" "$base/$1"
+}
+
+# Match the updater's startup checks without exposing the caller's environment.
+probe_version() {
+    timeout -k 1 5 env -i HOME="$stage" AGENTIO_HOME="$stage/config" \
+        AGENTIO_NO_AUTO_UPDATE=1 AGENTIO_SAFE_MODE=1 "./$1" --version </dev/null ||
+        fail "Version check failed for $1"
 }
 
 verify() {
@@ -43,7 +50,7 @@ install_agentio() {
         aarch64|arm64) arch=arm64 ;;
         *) fail "Linux releases support x64 and ARM64" ;;
     esac
-    for tool in curl sha256sum awk; do
+    for tool in curl sha256sum awk timeout env; do
         command -v "$tool" >/dev/null || fail "Missing $tool"
     done
     bin=${AGENTIO_INSTALL_DIR:-"$HOME/.local/bin"}
@@ -68,10 +75,8 @@ install_agentio() {
         verify "$file"
         chmod 755 "$file"
     done
-    # Check runtime dependencies and version agreement in an isolated home.
-    export HOME="$stage" AGENTIO_HOME="$stage/config" AGENTIO_NO_AUTO_UPDATE=1 AGENTIO_SAFE_MODE=1
-    version=$("./$cli" --version </dev/null)
-    worker_version=$("./$worker" --version </dev/null)
+    version=$(probe_version "$cli")
+    worker_version=$(probe_version "$worker")
     [ -n "$version" ] && [ "$version" = "$worker_version" ] || fail "Release versions differ"
     ln -T "$worker" "$bin/agentio-session"
     ln -T "$cli" "$bin/agentio"

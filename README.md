@@ -2,11 +2,13 @@
 
 This is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
-The [Docker coverage report](docs/service-coverage.md) lists the successful test paths for all 405 built-in service commands across 33 services. It distinguishes CLI runs from provider fixtures and browser tests. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
+The [Docker coverage report](docs/service-coverage.md) lists the successful test paths for all 405 built-in service commands across 33 services with profiles and stateless RSS. It distinguishes CLI runs from provider fixtures and browser tests. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
 ## Install on Linux
 
 On Linux x64 and ARM64 with glibc and OpenSSL 3, the [installer](scripts/install.sh) downloads the CLI and the WhatsApp session worker from the latest public GitHub release. It checks both SHA-256 digests and verifies that the two versions match before installing either program. The checksums come from the same release as the binaries.
+
+Each download attempt has a 15-second connection timeout and a three-minute total limit. The installer checks each binary with `--version` in a temporary home with a clean environment and a five-second timeout. If either check fails, the installer removes the staged files without installing either program.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh
