@@ -266,6 +266,7 @@ impl Worker {
     // Idle requests always query the worker. Only use the live side frames
     // while another operation actually owns the request/reply channel.
     fn busy_status(&self, ro: bool) -> Option<Value> {
+        self.input.as_ref()?;
         self.running.as_ref()?;
         self.latest.lock().unwrap().as_ref().map(|v| status(v, ro))
     }
@@ -297,6 +298,10 @@ impl Worker {
     }
 
     fn poll(&mut self, data: &Value, token: &str, pending: &HashMap<String, Pending>) {
+        // Reconciliation owns the final reply once the process has exited.
+        if self.input.is_none() {
+            return;
+        }
         if let Some(deadline) = self.probe.take() {
             let result = match self.answers.try_recv() {
                 Ok(reply) => reply.map(|(v, _)| status(&v, false)),
@@ -894,6 +899,22 @@ impl Sessions {
             if !matches(id, &w.storage, &w.key) {
                 stale.push(id.clone());
             } else if let Ok(Some(exit)) = w.child.try_wait() {
+                // The worker can exit after acknowledging a send but before
+                // the pipe reader delivers its frame. Allow that reader to
+                // finish without blocking other devices or replaying a send.
+                let mut last_reply = None;
+                if let Some((job, deadline)) = &mut w.running
+                    && job.command.op != "status"
+                {
+                    if w.input.take().is_some() {
+                        *deadline = (*deadline).min(Instant::now() + Duration::from_millis(250));
+                    }
+                    match w.answers.try_recv() {
+                        Ok(reply) => last_reply = Some(reply),
+                        Err(TryRecvError::Empty) if Instant::now() < *deadline => return true,
+                        Err(_) => {}
+                    }
+                }
                 // A wrong key is permanent for this vault entry. Avoid
                 // repeatedly spawning workers against the same broken store.
                 let failure = FailedStore {
@@ -911,15 +932,19 @@ impl Sessions {
                 audit::session(self.json, SERVICE, id, failure.reason.outcome());
                 let (state, detail) = failure.reason.status();
                 w.finish_probes(Err(config(format!("session {state}: {detail}"))));
-                for job in w
+                // Only the running job owns a frame. Discard its reply if
+                // access changed, including when another profile shares it.
+                for (job, reply) in w
                     .running
                     .take()
-                    .map(|(job, _)| job)
+                    .map(|(job, _)| (job, last_reply))
                     .into_iter()
-                    .chain(std::mem::take(&mut w.queue))
+                    .chain(std::mem::take(&mut w.queue).into_iter().map(|job| (job, None)))
                 {
                     let result = if !job.authorized(w, d, &self.token, &self.pending) {
                         Err(denied())
+                    } else if let Some(reply) = reply {
+                        reply
                     } else if job.command.op == "status" {
                         Ok((json!({"state":state,"detail":detail}), None))
                     } else {
