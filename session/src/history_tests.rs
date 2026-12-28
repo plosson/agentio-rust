@@ -299,6 +299,41 @@ async fn check_reconnects(recording: &Value) -> Result<(), Failure> {
 }
 
 #[tokio::test]
+async fn phone_mapping_requires_current_ownership() -> Result<(), Failure> {
+    use whatsapp_rust::wacore::store::traits::LidPnMappingEntry;
+    let device = FixtureDb::new("mapping-ownership");
+    let store = SqliteDatabase::open(device.path(), SqliteDatabaseConfig::default()).await?;
+    let bot = Bot::builder().with_backend(store.store(1)).build().await?;
+    let client = bot.client();
+    let backend = client.persistence_manager().backend();
+    let db = session()?;
+    for (lid, phone, at, source) in [
+        ("811", "33612345678", 10, "other"),
+        ("812", "33612345678", 20, "other"),
+        ("813", "33612345679", 30, "usync"),
+    ] {
+        backend.put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: at,
+            updated_at: at,
+            learning_source: source.into(),
+        }).await?;
+        db.lock().unwrap().name(&format!("{lid}@lid"), lid, "contact")?;
+    }
+    identity::reconcile(&client, &db, Some("811@lid")).await?;
+    identity::reconcile(&client, &db, None).await?;
+    {
+        let mut archive = db.lock().unwrap();
+        assert_eq!(archive.canonical("811@lid")?, "811@lid");
+        assert_eq!(archive.canonical("812@lid")?, "33612345678@s.whatsapp.net");
+        assert_eq!(archive.canonical("813@lid")?, "813@lid");
+    }
+    assert!(client.shutdown().await.is_clean());
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "check.sh supplies a recording from the upstream fake socket"]
 async fn compare_bun_history() -> Result<(), Failure> {
     let recording: Value = serde_json::from_slice(&std::fs::read("/tmp/history.json")?)?;
@@ -348,6 +383,24 @@ async fn compare_bun_history() -> Result<(), Failure> {
             drop(db);
             socket.sent.borrow_mut().clear();
             db = Arc::new(Mutex::new(open()?));
+            continue;
+        }
+        if event == "phone-mapping" {
+            use whatsapp_rust::wacore::types::lid_pn::LearningSource;
+            let device = FixtureDb::new("phone-mapping");
+            let store = SqliteDatabase::open(device.path(), SqliteDatabaseConfig::default()).await?;
+            let bot = Bot::builder().with_backend(store.store(1)).build().await?;
+            let client = bot.client();
+            let lid = s(payload, "lid").strip_suffix("@lid").unwrap();
+            let pn = s(payload, "pn").strip_suffix("@s.whatsapp.net").unwrap();
+            // The same persistence call used by the SDK for pnForLidChat.
+            client
+                .add_lid_pn_mappings(vec![(lid.into(), pn.into())], LearningSource::Other)
+                .await?;
+            let frame = json!({"op":payload["operation"],"params":payload["params"],"readOnly":true});
+            let actual = handle(&client, &db, &state, &frame, &mut None).await?;
+            assert_eq!(actual, payload["expected"], "phone mapping for {lid}");
+            assert!(client.shutdown().await.is_clean());
             continue;
         }
         if event == "delayed-media" {
@@ -589,7 +642,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 132);
+    assert_eq!(checks, 137);
     Ok(())
 }
 
@@ -809,6 +862,12 @@ async fn worker_restart() -> Result<(), Failure> {
     contact.display_name = Some("History contact".into());
     batch.conversations.push(contact);
     history(&mut open()?, &batch, "me")?;
+    open()?.add(
+        "9900@lid",
+        json!({"id":"linked","at":30,"fromMe":false,"sender":"9900@lid"}),
+        &wa::Message::text("linked after restart"),
+        true,
+    )?;
     let arrival = open()?.read_summary(chat)?["lastMessageAt"].clone();
     assert!(arrival.as_i64().unwrap() > 10);
     {
@@ -822,6 +881,17 @@ async fn worker_restart() -> Result<(), Failure> {
         let manager = client.persistence_manager();
         let pn: Jid = "33600000000:7@s.whatsapp.net".parse()?;
         manager.modify_device(|d| d.pn = Some(pn)).await;
+        use whatsapp_rust::wacore::types::lid_pn::LearningSource;
+        client
+            .add_lid_pn_mappings(
+                vec![
+                    ("9900".into(), "33655555555".into()),
+                    // This older device record must not replace the archive's explicit mapping.
+                    ("9876".into(), "33644444444".into()),
+                ],
+                LearningSource::Other,
+            )
+            .await?;
         manager.flush().await?;
         assert!(client.shutdown().await.is_clean());
     }
@@ -844,6 +914,7 @@ async fn worker_restart() -> Result<(), Failure> {
             json!({"op":"media","params":{"chat":"9876@lid","id":"saved"},"readOnly":true}),
             json!({"op":"media","params":{"chat":chat,"id":"arrival"}}),
             json!({"op":"media","params":{"chat":chat,"id":"missing"}}),
+            json!({"op":"read","params":{"chat":"+33655555555"},"readOnly":true}),
         ] {
             writeln!(input, "{frame}")?;
         }
@@ -857,7 +928,11 @@ async fn worker_restart() -> Result<(), Failure> {
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(frames.len(), 6);
+        assert_eq!(frames.len(), 7);
+        let linked = &frames[6]["result"];
+        assert_eq!(linked["chat"]["unread"], 1);
+        assert_eq!(linked["messages"][0]["id"], "linked");
+        assert_eq!(linked["messages"][0]["sender"], "33655555555@s.whatsapp.net");
         assert_eq!(frames[0]["result"], expected);
         let read = &frames[1]["result"];
         assert_eq!(read["chat"]["id"], chat);

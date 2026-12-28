@@ -407,6 +407,16 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
 }
 
 impl Archive {
+    pub fn unlinked_ids(&mut self) -> Result<std::collections::HashSet<String>, Failure> {
+        let rows = sql_query(
+            "SELECT chat AS data FROM chats WHERE chat LIKE '%@lid'
+             UNION SELECT jid FROM labels WHERE jid LIKE '%@lid'
+             EXCEPT SELECT lid FROM aliases",
+        )
+        .load::<Row>(&mut self.db)?;
+        Ok(rows.into_iter().map(|row| row.data).collect())
+    }
+
     pub fn contacts(&mut self) -> Result<Vec<Value>, Failure> {
         let mut rows = vec![];
         for row in sql_query("SELECT json_object('jid',jid,'name',name,'source',source) AS data FROM labels WHERE source!='chat' ORDER BY name COLLATE agentio_name,jid COLLATE agentio_name,CASE source WHEN 'contact' THEN 1 WHEN 'self' THEN 2 ELSE 3 END").load::<Row>(&mut self.db)?{

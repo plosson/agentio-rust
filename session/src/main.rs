@@ -284,6 +284,15 @@ async fn handle(
     if op == "status" {
         return Ok(state.lock().unwrap().status(live));
     }
+    let target = match op {
+        "read" | "media" => Some(s(p, "chat")),
+        "send" => Some(s(p, "to")),
+        _ => None,
+    };
+    if identity::reconcile(client, db, target).await.is_err() {
+        // A device-store lookup failure must not make cached history unreadable.
+        eprintln!("WhatsApp contact mappings could not be refreshed");
+    }
     if op == "send" {
         return outgoing::send(db, state, p, r["readOnly"] != false, client).await;
     }

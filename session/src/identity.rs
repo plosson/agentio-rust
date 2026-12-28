@@ -112,6 +112,80 @@ fn direct(input: &str) -> Result<Option<Recipient>, RecipientError> {
     Ok(None)
 }
 
+// Baileys emits lid-mapping.update for a standalone pnForLidChat action.
+// whatsapp-rust 0.9 saves it in the device store as LearningSource::Other
+// without emitting ContactUpdate. Consult only local SDK data, never usync.
+pub async fn reconcile(client: &Client, db: &Db, target: Option<&str>) -> Result<(), Failure> {
+    use whatsapp_rust::wacore::types::lid_pn::LearningSource;
+
+    // Direct lookups stay indexed even for a large address book. A listing
+    // or name lookup can involve every unresolved chat and contact.
+    let recipient = match target {
+        Some(input) => match direct(input) {
+            Ok(recipient) => recipient,
+            Err(_) => return Ok(()), // Let the operation report validation errors.
+        },
+        None => None,
+    };
+    let backend = client.persistence_manager().backend();
+    let mut by_number = false;
+    let pairs = if let Some(recipient) = recipient {
+        let entry = if let Some(user) = recipient.jid.strip_suffix("@lid") {
+            backend.get_lid_mapping(user).await?
+        } else if let Some(number) = recipient.jid.strip_suffix("@s.whatsapp.net") {
+            by_number = true;
+            backend.get_pn_mapping(number).await?
+        } else {
+            return Ok(());
+        };
+        entry.into_iter().collect::<Vec<_>>()
+    } else {
+        // Skip a device-store round trip per unmapped contact. Only check
+        // ownership for pairs that could actually join archive rows.
+        let pending = db.lock().unwrap().unlinked_ids()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        backend
+            .get_all_lid_mappings()
+            .await?
+            .into_iter()
+            .filter(|pair| pending.contains(&format!("{}@lid", pair.lid)))
+            .collect()
+    };
+    for entry in pairs {
+        if entry.learning_source != LearningSource::Other.as_str()
+            || ![&entry.lid, &entry.phone_number]
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        // Historical rows can outlive a phone-number change. Read both
+        // directions from storage because an SDK cache hit can reflect the
+        // same single row that populated it during the forward lookup.
+        let reverse = if by_number {
+            backend.get_lid_mapping(&entry.lid).await?
+        } else {
+            backend.get_pn_mapping(&entry.phone_number).await?
+        };
+        if !reverse.is_some_and(|other| {
+            other.lid == entry.lid && other.phone_number == entry.phone_number
+        }) {
+            continue;
+        }
+        let lid = format!("{}@lid", entry.lid);
+        let phone = format!("{}@s.whatsapp.net", entry.phone_number);
+        // Never hold the SQLCipher archive lock across SDK calls. A newer
+        // explicit mapping may have arrived while those calls were pending.
+        let mut archive = db.lock().unwrap();
+        if archive.canonical(&lid)? == lid {
+            archive.associate(&lid, &phone)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve_name(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> {
     let text = input.trim_matches(js_space);
     let needle = fold(text);

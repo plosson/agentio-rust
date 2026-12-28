@@ -398,6 +398,26 @@ await syncContact(primary,{fullName:"  ",firstName:"Wrong Name"});
 await check("read",{chat:primary,receipts:false});
 await syncContact("9972@lid",{pnJid:previous,firstName:"",username:"Sync Second"});
 await check("contacts",{query:"Sync"});
+// A phone can supply a mapping without updating the address book. The
+// native SDK persists this action without emitting a ContactUpdate.
+for(const [i,operation] of ["read","read","contacts","conversations"].entries()){
+  const lid="870"+i+"@lid",pn="3368111111"+i+"@s.whatsapp.net";
+  const name="Mapped contact "+i;
+  await emit("messages.upsert",{type:"notify",messages:[
+    {...msg(1900000000+i,"hidden "+i,lid),pushName:name},msg(1900000010+i,"number "+i,pn)
+  ]});
+  processSyncAction({index:["pnForLidChat",lid],syncAction:{value:{pnForLidChatAction:{pnJid:pn}}}} as any,
+    {emit:socket.emit.bind(socket)} as any,{id:me});
+  await tick();
+  const params=operation==="read"?{chat:i?lid:pn,receipts:false}:
+    operation==="contacts"?{query:name}:{limit:4};
+  const expected=await session.handle({operation,params,readOnly:true});
+  steps.push({event:"phone-mapping",payload:{lid,pn,operation,params,expected}});
+  await check("read",{chat:lid,receipts:false});
+  assert.equal(steps.at(-1).expected.chat.id,pn);
+  assert.equal(steps.at(-1).expected.chat.unread,2);
+  assert.equal(steps.at(-1).expected.messages.length,2);
+}
 await session.stop();
 steps.push({event:"reopen"});
 const waitMs=20;
@@ -406,6 +426,7 @@ socket=api.last;
 socket.open();
 await tick();
 await check("contacts",{query:"Sync"});
+await check("read",{chat:"8700@lid",receipts:false});
 await resolve("Sync Second");
 await send("sync SECOND","after restart");
 assert.deepEqual(steps.at(-1).sent,[{jid:previous,text:"after restart"}]);
