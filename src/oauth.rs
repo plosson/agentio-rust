@@ -741,12 +741,10 @@ pub(crate) fn token_json(
     limit: u64,
     fields: &[&str],
 ) -> Option<serde_json::Value> {
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .ok()?;
+    // A provider can rotate a refresh token in a reply with large, unrelated
+    // metadata. Read and validate that reply once before retaining the grant.
+    let bytes =
+        crate::services::response::read_object(response.body_mut(), limit, "OAuth", fields).ok()?;
     parse_grant(&crate::services::fetch_text(&bytes), fields).ok()
 }
 

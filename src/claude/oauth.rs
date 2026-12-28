@@ -45,7 +45,7 @@ fn credentials(mut c: Value, v: &Value, now: i64) -> Result<Value> {
     }
     c["kind"] = "account".into();
     c["token"] = v["access_token"].clone();
-    if !text(&v["account"], "email_address").is_empty() {
+    if js_truthy(&v["account"]["email_address"]) {
         c["email"] = v["account"]["email_address"].clone()
     }
     let seconds = v["expires_in"]

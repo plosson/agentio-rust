@@ -133,11 +133,11 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         c = sign_in(c, a.has("no-browser"))?;
     }
     let info = if c["kind"] == "account" {
-        let who = c["email"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|e| format!(" as {e}"))
-            .unwrap_or_default();
+        let who = if js_truthy(&c["email"]) {
+            format!(" as {}", interpolate_field(&c, "email")?)
+        } else {
+            String::new()
+        };
         format!(
             "Signed in to Claude{who}; prompts and artifacts use this sign-in, and agentio refreshes it"
         )

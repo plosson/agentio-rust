@@ -266,6 +266,7 @@ pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
         let c = sign_in(a.has("no-browser"), model.map(Value::from))?;
         let who = c["email"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .map(|s| format!(" as {s}"))
             .unwrap_or_default();
         (c, format!("Signed in to ChatGPT{who}"))
