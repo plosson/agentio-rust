@@ -78,16 +78,23 @@ fn history_mapping(chat: &wa::Conversation) -> Option<(&str, &str)> {
     if !chat.id.ends_with("@lid") {
         return None;
     }
-    let pn = chat.pn_jid.as_deref().filter(|s| !s.is_empty()).or_else(|| {
-        chat.messages.iter().find_map(|item| {
-            let message = item.message.as_option()?;
-            if message.key.as_option()?.from_me != Some(true) {
-                return None;
-            }
-            let jid = message.user_receipt.first()?.user_jid.as_str();
-            jid.ends_with("@s.whatsapp.net").then_some(jid)
-        })
-    })?;
+    let pn = chat
+        .pn_jid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            chat.messages.iter().find_map(|item| {
+                let message = item.message.as_option()?;
+                if message.key.as_option()?.from_me != Some(true) {
+                    return None;
+                }
+                let jid = message.user_receipt.first()?.user_jid.as_str();
+                // Baileys stops at the first phone or hosted receipt. A
+                // hosted address cannot form a phone alias, but looking past
+                // it could merge this conversation into an older account.
+                (jid.ends_with("@s.whatsapp.net") || jid.ends_with("@hosted")).then_some(jid)
+            })
+        })?;
     Some((&chat.id, pn))
 }
 
@@ -218,13 +225,13 @@ fn store_message(
     }
     let sender = source.sender.to_non_ad_string();
     if let Some(alt) = &source.sender_alt {
-        db.associate(&sender, &alt.to_non_ad_string())?;
+        db.associate_alternate(&sender, &alt.to_non_ad_string())?;
     }
     if source.is_from_me
         && !source.is_group
         && let Some(alt) = &source.recipient_alt
     {
-        db.associate(&chat, &alt.to_non_ad_string())?;
+        db.associate_alternate(&chat, &alt.to_non_ad_string())?;
     }
     let record = json!({
         "id":info.id.to_string(),

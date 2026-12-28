@@ -212,13 +212,20 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
         }
         Ok(pn.or(lid).unwrap_or(&id).to_owned())
     }
-    pub fn associate(&mut self, a: &str, b: &str) -> Result<(), Failure> {
-        let (Some(mut lid), Some(mut pn)) = (identity::normalize(a), identity::normalize(b)) else {
+    // Message keys carry a primary address and an alternate in either
+    // order. Sync records instead designate the role of each field.
+    pub fn associate_alternate(&mut self, primary: &str, alternate: &str) -> Result<(), Failure> {
+        if primary.ends_with("@lid") {
+            self.associate(primary, alternate)
+        } else {
+            self.associate(alternate, primary)
+        }
+    }
+
+    pub fn associate(&mut self, lid: &str, pn: &str) -> Result<(), Failure> {
+        let (Some(lid), Some(pn)) = (identity::normalize(lid), identity::normalize(pn)) else {
             return Ok(());
         };
-        if pn.ends_with("@lid") {
-            std::mem::swap(&mut lid, &mut pn);
-        }
         if !lid.ends_with("@lid") || !pn.ends_with("@s.whatsapp.net") || self.canonical(&lid)? == pn
         {
             return Ok(());
@@ -623,6 +630,7 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
         )?;
     }
     db.associate(lid, group)?;
+    db.associate(pn, lid)?;
     assert_eq!(db.canonical(lid)?, lid);
     let mut sync = wa::HistorySync::default();
     let mut mapping = wa::PhoneNumberToLIDMapping::default();
@@ -630,7 +638,7 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     mapping.pn_jid = Some("32400111222@c.us".into());
     sync.phone_number_to_lid_mappings.push(mapping);
     history(&mut db, &sync, "me")?;
-    db.associate(pn, lid)?;
+    db.associate_alternate(pn, lid)?;
     drop(db);
     let mut db = Archive::open_file(path, &key)?;
     assert_eq!(db.canonical("700:9@lid")?, pn);

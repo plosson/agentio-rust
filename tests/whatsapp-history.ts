@@ -443,6 +443,31 @@ for(const [i,id] of businesses.entries()){
 await check("read",{chat:businessGroup,receipts:false});
 await check("conversations",{limit:3});
 assert.deepEqual(steps.at(-1).expected.map(chat=>chat.id),[businessGroup,...businesses.slice().reverse()]);
+// The first outgoing receipt identifies a hosted account. Baileys stops
+// looking there, even though the plugin cannot use it as a phone alias.
+const receiptLid="8831@lid",oldPhone="33681111231@s.whatsapp.net";
+const reversedLid="8832@lid",otherPhone="33681111232@s.whatsapp.net";
+await emit("messages.upsert",{type:"notify",messages:[
+  msg(8200,"original hidden chat",receiptLid),msg(8201,"different account",oldPhone),
+  msg(8202,"unmapped",reversedLid),msg(8203,"other number",otherPhone),
+]});
+await wire({syncType:types.RECENT,
+  phoneNumberToLidMappings:[{lidJid:otherPhone,pnJid:reversedLid}],
+  conversations:[{id:receiptLid,messages:[
+    withReceipt(8205,receiptLid,businesses[0]),withReceipt(8204,receiptLid,oldPhone)
+  ]}]
+});
+async function checkSeparateChats(){
+  for(const [chat,ids] of [[receiptLid,["8200","8204","8205"]],[oldPhone,["8201"]],
+    [reversedLid,["8202"]],[otherPhone,["8203"]]] as const){
+    await check("read",{chat,receipts:false});
+    const result=steps.at(-1).expected;
+    assert.equal(result.chat.id,chat);
+    assert.equal(result.chat.unread,1);
+    assert.deepEqual(result.messages.map(m=>m.id),ids);
+  }
+}
+await checkSeparateChats();
 await session.stop();
 steps.push({event:"reopen"});
 const waitMs=20;
@@ -450,6 +475,21 @@ session=await WhatsAppSession.start(api,fakeHost(store),{resendWaitMs:waitMs});
 socket=api.last;
 socket.open();
 await tick();
+await checkSeparateChats();
+// Unlike the named fields above, the primary group participant may
+// be the phone or the hidden ID. The primary also receives the receipt.
+const alternateGroup="12101@g.us";
+await emit("messages.upsert",{type:"notify",messages:[
+  {...msg(8210,"hosted",alternateGroup),key:{remoteJid:alternateGroup,id:"hosted",participant:businesses[0],participantAlt:receiptLid}},
+  {...msg(8211,"phone",alternateGroup),key:{remoteJid:alternateGroup,id:"phone",participant:otherPhone,participantAlt:reversedLid}}
+]});
+await check("read",{chat:alternateGroup});
+assert.deepEqual(steps.at(-1).receipts.map(r=>r.participant),[businesses[0],otherPhone]);
+await check("read",{chat:receiptLid,receipts:false});
+assert.equal(steps.at(-1).expected.chat.id,receiptLid);
+await check("read",{chat:reversedLid,receipts:false});
+assert.equal(steps.at(-1).expected.chat.id,otherPhone);
+assert.equal(steps.at(-1).expected.chat.unread,2);
 await check("contacts",{query:"Hosted shop"});
 for(const [i,id] of businesses.entries()){
   await check("read",{chat:"Hosted shop "+i,receipts:false});
