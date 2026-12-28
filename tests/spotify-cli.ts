@@ -88,6 +88,15 @@ for(const [c,status] of checks) {
   }catch(e){console.error(c,expected,actual); failed++}
 }
 assert.equal(failed,0);
+// Keep dates containing spaces in one argument. The bad upper bound
+// prevents an API call and identifies which bound failed validation.
+for(const date of ["2026-03-01 -0800","2026-03-01 +01:00","2026-03-01 GMT +0200",
+                   "01 Mar 2026 10:60","Mar 1, 2026 10:99","1 MarchT02:30"]){
+  const args=["spotify","history","--after",date,"--before","bad","--profile","demo"];
+  const expected=run(bun,args);
+  assert.equal(expected[0],1);
+  assert.deepEqual(run(rust,args),expected,date);
+}
 console.log("Matched "+checks.length+" Spotify validation and read-only failures with Bun");
 
 await saveProfile("spotify","expired",{

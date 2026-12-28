@@ -116,6 +116,16 @@ fn legacy_time(raw: &str) -> Option<i64> {
         if !normalized.is_empty() && !continuation {
             normalized.push(' ');
         }
+        // A named month ends at the first digit, even without whitespace
+        // before a clock (for example, "1 MarchT02:30").
+        if let Some(i) = field.find(|c: char| c.is_ascii_digit())
+            && legacy_month(&field[..i]).is_some()
+            && field[i..].contains(':')
+        {
+            normalized.push_str(&field[..i]);
+            normalized.push(' ');
+            field = &field[i..];
+        }
         // Bun treats the end of fractional seconds as a token boundary
         // in legacy clocks (10:30:15.5PM or 10:30:15.5GMT+2). Whole
         // seconds still need a space before a word, and ISO stays strict.
@@ -191,6 +201,14 @@ fn legacy_time(raw: &str) -> Option<i64> {
     // offset, as in "GMT +0530". Bun uses the rightmost zone, but an
     // unrecognized abbreviation before it still invalidates the date.
     let (mut input, zone) = legacy_zone(input);
+    // Without a clock, a signed offset needs a preceding UTC zone.
+    // "Jan 1 2026 GMT +0200" is valid, "Jan 1 2026 +0200" is not.
+    if zone.is_some_and(|s| s.starts_with(['+', '-']))
+        && !input.contains(':')
+        && legacy_zone(input).1.and_then(|z| legacy_offset(z, false)) != Some(0)
+    {
+        return None;
+    }
     if zone.is_some() {
         while let (rest, Some(previous)) = legacy_zone(input) {
             legacy_offset(previous, false)?;
@@ -207,7 +225,22 @@ fn legacy_time(raw: &str) -> Option<i64> {
         _ if pm.is_some() => return None,
         _ => (input, "00:00"),
     };
-    let (mut date, named) = legacy_calendar(calendar.trim_end_matches(','), trailing_year)?;
+    // Bun retries an out-of-range final clock field as a calendar number.
+    // "03/01 10:60" supplies the missing year (1960). A full numeric
+    // date has no slot left, while a named month uses only two numbers.
+    let (clock, extra) = match clock.rsplit_once(':') {
+        Some((prefix, last))
+            if decimal(last, usize::MAX).is_some_and(|n| match prefix.matches(':').count() {
+                0 | 1 => n >= 60,
+                2 => n >= 1000,
+                _ => false,
+            }) =>
+        {
+            (&clock[..clock.len() - last.len()], Some(last))
+        }
+        _ => (clock, None),
+    };
+    let (mut date, named) = legacy_calendar(calendar.trim_end_matches(','), trailing_year, extra)?;
     let (hours, rest) = clock.split_once(':')?;
     let mut hour = decimal(hours, 2)?;
     if let Some(pm) = pm {
@@ -220,7 +253,7 @@ fn legacy_time(raw: &str) -> Option<i64> {
     let minute = if minutes.is_empty() {
         0
     } else {
-        decimal(minutes, 2)?
+        decimal(minutes, usize::MAX)?
     };
     let (second, millis) = legacy_seconds(seconds, named)?;
     if hour == 24 && minute == 0 && second == 0 && millis == 0 {
@@ -251,7 +284,7 @@ fn legacy_seconds(input: &str, named: bool) -> Option<(u32, u32)> {
         Some((s, digits)) => (s, Some(digits)),
         None => (seconds, None),
     };
-    let mut second = decimal(seconds, 2)?;
+    let mut second = decimal(seconds, usize::MAX)?;
     // Bun ignores an out-of-range final field on named-month dates.
     if named && second >= 60 && fourth.is_none() {
         second = 0;
@@ -301,6 +334,7 @@ fn legacy_month(field: &str) -> Option<u32> {
 fn legacy_calendar<'a>(
     calendar: &'a str,
     year: Option<&'a str>,
+    extra: Option<&'a str>,
 ) -> Option<(chrono::NaiveDate, bool)> {
     if calendar.contains("--") || calendar == "-000000" {
         return None;
@@ -323,6 +357,14 @@ fn legacy_calendar<'a>(
             if numbers.len() == 3 {
                 return None;
             }
+            numbers.push(decimal(field, 6)?);
+        }
+    }
+    if let Some(field) = extra {
+        if numbers.len() == 3 {
+            return None;
+        }
+        if month.is_none() || numbers.len() < 2 {
             numbers.push(decimal(field, 6)?);
         }
     }

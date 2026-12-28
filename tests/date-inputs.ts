@@ -5,6 +5,11 @@ assert(existsSync("/.dockerenv"));
 // Exercise strict ISO, locale, mail, asctime and legacy inputs against the
 // runtime used by the reference CLI. Invalid dates serialize as null.
 const inputs = [
+  ...["2026-03-01", "01 Mar 2026", "03/01/2026", "2026-03", "March 2026", "03/01", "1 March"].flatMap(date =>
+    [" -0800", " +01:00", " GMT +0200", " EST +0200", " 10:30 -0800", " 10:30 EST +0200",
+     " 10:60", " 10:99Z", " 10:60:00", " 10:60:", " 10:0001", " 10:00:60", " 10:00:00:1000"]
+      .map(suffix => date + suffix)),
+  "1 MarchT02:30", "1 Mar02:30", "1 MarchT02:30 2026", "1 MarchT02:30+01:00",
   // A fourth legacy clock field is a millisecond count. The ISO parser
   // only accepts decimal fractions, even with a valid offset.
   ...["2026-03-04 ","04 Mar 2026 ","03/04/2026 ","2026-03-04T"].flatMap(date =>
