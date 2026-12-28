@@ -1,12 +1,5 @@
 use super::*;
 
-fn optional(v: &Value, key: &str, label: &str) -> Result<()> {
-    if js_truthy(&v[key]) {
-        println!("{label}: {}", interpolate_field(v, key)?);
-    }
-    Ok(())
-}
-
 fn who(v: &Value) -> Result<String> {
     if v.is_null() {
         return Ok("unknown".into());

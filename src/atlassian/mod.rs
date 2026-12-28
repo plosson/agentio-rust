@@ -4,7 +4,7 @@ mod confluence;
 mod jira;
 use crate::{
     cli::*,
-    google::{enc, items, opt, text},
+    google::{enc, items, text},
     plugins::Context,
     profiles, services,
 };
@@ -58,6 +58,22 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         jira::prepare(a)?;
     } else {
         confluence::prepare(a)?;
+    }
+    Ok(())
+}
+
+fn map_error(source: &str, callback: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!(
+            "{source}.map is not a function. (In '{source}.map({callback})', '{source}.map' is undefined)"
+        ),
+    )
+}
+
+fn optional(v: &Value, key: &str, label: &str) -> Result<()> {
+    if js_truthy(&v[key]) {
+        println!("{label}: {}", interpolate_field(v, key)?);
     }
     Ok(())
 }

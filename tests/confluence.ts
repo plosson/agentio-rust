@@ -135,4 +135,78 @@ for(const data of [null,{}, {version:null},{version:{}}]){
     assert.equal(calls.filter(c=>c[0]!=="GET").length,1);
   }
 }
+// A malformed list must not be reported as a successful empty result.
+// Check failures in a later row separately from fields printed one line at a time.
+const bad={toString:null};
+const raw=(data:unknown)=>"raw:"+JSON.stringify(data);
+for(const cmd of [["spaces"],["pages"],["comments","77"],["search"]]){
+  for(const data of [null,{}, {results:null},{results:{}},{results:[page,null]}])
+    await check(cmd,raw(data));
+}
+for(const value of [42,["a","b"],bad]){
+  await check(["spaces"],raw({results:[space,{...space,description:{plain:{value}}}]}));
+  await check(["search"],raw({results:[{title:"first"},{excerpt:value}]}));
+  await check(["comments","77"],raw({results:[page,{...page,body:{storage:{value}}}]}));
+  for(const field of ["type","id","title"]){
+    await check(["search"],raw({results:[{content:{[field]:value,space:{key:value}},lastModified:value,url:value}]}));
+  }
+  for(const field of ["authorId","parentId","_links"]){
+    const row={...page,[field]:field==="_links"?{webui:value}:value};
+    await check(["get","77"],raw(row));
+    await check(["pages"],raw({results:[page,row]}));
+    await check(["comments","77"],raw({results:[page,row]}));
+  }
+}
+for(const field of ["key","name","id","type","status"])
+  await check(["spaces"],raw({results:[space,{...space,[field]:bad}]}));
+for(const field of ["id","title","spaceId","status","createdAt","version"]){
+  const row={...page,[field]:field==="version"?{number:bad}:bad};
+  await check(["get","77"],raw(row));
+  await check(["pages"],raw({results:[page,row]}));
+  await check(["comments","77"],raw({results:[page,row]}));
+  for(const cmd of [[...create,"--content","hi"],[...update,"--content","hi"],[...comment,"hello"]]){
+    const calls=await check(cmd,"raw:write:"+JSON.stringify(row));
+    assert.equal(calls.filter(c=>c[0]!=="GET").length,1);
+  }
+}
+// Updating the body preserves the title and status exactly as returned.
+for(const data of [{version:{number:6}}, {...page,title:null,status:null}, {...page,title:42}]){
+  for(const flags of [[],["--title","Override"]]){
+    const calls=await check([...update,"--content","hi",...flags],raw(data));
+    assert.deepEqual(calls.map(c=>c[0]),["GET","PUT"]);
+  }
+}
+for(const cmd of [["pages","--space","OPS"],[...create,"--content","hi"]]){
+  for(const data of [null,{}, {results:null},{results:[{}]},{results:[{id:42}]}])
+    await check(cmd,raw(data));
+}
+// Line breaks between paragraphs are whitespace after HTML break conversion.
+for(const value of [
+  "<p>before</p><br/><p>after</p>",
+  "<p>a</p> <BR /> <p class='inside'>b</p>",
+  "<p>one</p><br><br/><p>two</p>",
+  "<p>one<br/>two</p><p>three</p>",
+  "<p>left</p><span></span><p>right</p>",
+]){
+  const body={storage:{value},view:{value}};
+  await check(["get","77"],raw({...page,body}));
+  await check(["get","77","--format","view"],raw({...page,body}));
+  await check(["comments","77"],raw({results:[{...page,body}]}));
+  await check(["search"],raw({results:[{excerpt:value}]}));
+}
+for(const data of [null,{}, {id:42},{id:"42",results:[]}]){
+  await check(["pages","--space","42"],raw(data));
+  await check(["create","--space","42","--title","New","--content","hi"],raw(data));
+}
+for(const value of [Array(101).fill("a"),{length:101},["shown", ...Array(100).fill(null), bad]])
+  await check(["spaces"],raw({results:[{...space,description:{plain:{value}}}]}));
+const invalidLink={...page,_links:{webui:bad}};
+assert.deepEqual((await check([...update,"--content","hi"],raw(invalidLink))).map(c=>c[0]),["GET"]);
+await check([...create,"--content","hi"],"raw:write:"+JSON.stringify(invalidLink));
+// Equivalent JSON number spellings must produce the same next revision.
+for(const number of ["6.0","6e0","0.6e1"]){
+  const data=raw(page).replace('"number":6','"number":'+number);
+  const calls=await check([...update,"--content","hi"],data);
+  assert.equal(calls[1][4].version.number,7);
+}
 finish();

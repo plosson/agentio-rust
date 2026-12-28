@@ -368,7 +368,7 @@ function provider(url:URL,method:string){
     updated:null,parent:{key:"TEAM-0",fields:{summary:null}},resolutiondate:null}};
   const space={id:"42",key:"TEAM",name:"Team",type:"global"};
   const page={id:"77",spaceId:"42",title:"Release",status:"current",version:{number:method==="PUT"?7:6},
-    body:{storage:{value:"<p>Notes</p>"}},_links:{webui:"/spaces/TEAM/pages/77"}};
+    body:{storage:{value:"<p>Notes</p> <BR /> <p>Details</p>"}},_links:{webui:"/spaces/TEAM/pages/77"}};
   const path=url.pathname.replace(/^\/ex\/jira\/a\/rest\/api\/3|^\/ex\/confluence\/a\/wiki\/api\/v2/,"");
   switch(path){
     case "/project/search":return Response.json({values:[space],isLast:true});
@@ -386,7 +386,10 @@ function provider(url:URL,method:string){
     case "/spaces/42":return Response.json(space);
     case "/spaces/42/pages":return Response.json({results:[page]});
     case "/pages":
-    case "/pages/77":return Response.json(page);
+    case "/pages/77":
+      if(method==="GET")return new Response(JSON.stringify(page).replace('"number":6','"number":6e0'),
+        {headers:{"Content-Type":"application/json"}});
+      return Response.json(page);
     case "/pages/77/footer-comments":return Response.json({results:[page]});
     case "/footer-comments":return Response.json({id:"9"});
     case "/ex/confluence/a/wiki/rest/api/search":return Response.json({results:[{content:{...page,type:"page",space}}]});
@@ -491,6 +494,9 @@ async function compareHubs(){
         for(const request of result.requests){
           assert(request[1].startsWith("/ex/"+args[0]+"/a/"));
           assert.equal(request[2],"Bearer write-access");
+        }
+        if(args[0]==="confluence"&&["get","comments"].includes(args[1])){
+          assert(result.out.includes("Notes\n\nDetails"),result.out);
         }
         if(args[0]==="jira"&&args[1]==="get"){
           const issue=JSON.parse(result.out);

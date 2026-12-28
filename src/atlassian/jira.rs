@@ -17,14 +17,6 @@ fn iterable(v: &Value) -> Result<&[Value]> {
         Error("UNKNOWN_ERROR", format!("{kind} is not iterable"))
     })
 }
-fn map_error(source: &str, callback: &str) -> Error {
-    Error(
-        "UNKNOWN_ERROR",
-        format!(
-            "{source}.map is not a function. (In '{source}.map({callback})', '{source}.map' is undefined)"
-        ),
-    )
-}
 fn document(value: &Value) -> Result<String> {
     let content = &value["content"];
     if js_truthy(content) && !content.is_array() {
