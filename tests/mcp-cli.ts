@@ -76,6 +76,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(scenario==="sse-bom")return new Response('\ufeffdata: {"method":"notifications/progress"}\r\n\r\ndata: {"method":"notifications/progress","params":{"n":1.0,"3":0.000001,"2":9007199254740993}}\n\ndata: {"id":'+id+'.0,\ndata:\ufeff"result":{"content":[{"type":"text","text":"done"}]}}',{headers:{"content-type":"text/event-stream; charset=utf-8"}});
  if(scenario==="sse-byte")return new Response(new Blob(['data: {"id":'+id+',"result":{"content":[{"type":"text","text":"bad ',new Uint8Array([255]),'"}]}}']),{headers:{"content-type":"text/event-stream"}});
  if(scenario==="coerce")return reply({content:[{type:"text",text:false},{type:"resource_link",uri:null},{type:"resource",resource:{n:1e-6}},{type:"image",mimeType:""},{type:"text"},{type:"resource"},{}]});
+ if(scenario.startsWith("result:"))return reply(JSON.parse(scenario.slice(7)));
  if(scenario==="absent-result")return Response.json({jsonrpc:"2.0",id});
  if(scenario==="null-result")return reply(null);
  if(scenario==="nonboolean-error")return reply({isError:1,content:[{type:"text",text:"server failure"}]});
@@ -182,6 +183,20 @@ try {
  await check(["demo","find-record","--record-id"]);
  await check(["demo","find-record","--json"]);
  const base=["demo","find-record","--record-id","3","--team","dev"];
+ // Text conversion happens only when displaying a tool result or its failure.
+ // JSON and raw views can still return the original data on success.
+ const bad={toString:null};
+ for(const content of [null,false,42,{},"🎧a",[null],[{type:"text",text:"first"},null],
+     [{type:"text",text:bad}],[{type:"resource_link",uri:[bad]}],[{type:bad}],
+     [{type:"image",mimeType:bad}],[{type:"resource",resource:bad}]]){
+   for(const flags of [[],["--json"],["--raw"]]){
+     await check([...base,...flags],"result:"+JSON.stringify({content,structuredContent:{answer:1}}));
+   }
+   await check(["demo","call","findRecord","--json"],"result:"+JSON.stringify({content,isError:true}));
+ }
+ for(const flags of [[],["--raw"],["--json"]]){
+   await check([...base,...flags],"result:"+JSON.stringify({__raw:{n:2},content:[{type:"text",text:"first"}]}));
+ }
  await check([...base,"--data",nestedJson,"--json"]);
  await check([...base,"--data",nestedJson,"--json"],"sse");
  await check([...base,"--json"],"sse-named");
@@ -297,9 +312,12 @@ try {
  assert.equal(original.config.mcp.legacy.v,1);
  assert.equal(norm(JSON.stringify(ported.config.mcp)),norm(JSON.stringify(original.config.mcp)));
  assert.deepEqual(ported.credentials,original.credentials);
- // Compare absent and explicit null fields, including a broken row
- // after a valid one. A failed inventory must not print partial output.
+ // A missing catalog fails before printing. Invalid display fields may
+ // fail later, after earlier rows have already reached the terminal.
  for(const entry of [null,{}, {catalog:null},{catalog:{}},{catalog:{tools:null}},
+    {catalog:{tools:[]},url:bad},{catalog:{tools:{length:bad}},url},
+    {catalog:{tools:{length:"🎧"}},url},{catalog:{tools:[],fetchedAt:1e-6},url},
+    {catalog:{tools:[]},url,era:{kind:bad}},{catalog:{tools:[]},url,era:{protocolVersion:[bad]}},
     {catalog:{tools:[]}}, {catalog:{tools:[],fetchedAt:null},displayName:"Demo",url,era:null},
     {catalog:{tools:[{}]},displayName:"Demo",url,era:{}}]){
    for(const env of envs){

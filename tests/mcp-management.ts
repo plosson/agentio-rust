@@ -7,6 +7,7 @@ let mode="",calls:unknown[]=[],count=0,failed=0,listed=false;
 const digest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const tool={name:"getNote",inputSchema:{type:"object"},annotations:{readOnlyHint:true}};
 function entry(updated=false){
+ if(mode.startsWith("existing-result:"))updated=true;
  const definition={v:1,url:endpoint,displayName:updated?"Changed":"Existing",
    catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",tools:updated?[{...tool,slug:"get-note",access:"read"}]:[]}};
  return {kind:"mcp",hash:digest(definition),definition};
@@ -16,6 +17,8 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(path==="/mcp"){
    const {method,id}=await req.json();
    calls.push(method);
+   if(method==="tools/call"&&mode.startsWith("existing-result:"))
+     return Response.json({jsonrpc:"2.0",id,result:JSON.parse(mode.slice("existing-result:".length))});
    if(method==="tools/list")listed=true;
    const result=method==="server/discover"?{serverInfo:{name:"Example"}}:{tools:[tool]};
    return Response.json({jsonrpc:"2.0",id,result});
@@ -88,6 +91,26 @@ async function check(...args:string[]){
  catch(e){failed++;console.error(mode,args.join(" "),String(e).slice(0,680))}
 }
 try{
+ // A remote tool call rechecks the definition before connecting. Even if
+ // rendering fails, the tool must run only once and no profile may change.
+ for(const result of [
+   {content:[{type:"text",text:"first"},null],structuredContent:{answer:1}},
+   {content:[{type:"resource_link",uri:{toString:null}}],isError:true},
+   {content:[{type:"resource",resource:{text:"test"}},{type:"text",text:"last"}]},
+ ]){
+   mode="existing-result:"+JSON.stringify(result);
+   for(const flags of [[],["--json"],["--raw"]]){
+     const args=["custom","get-note",...flags];
+     const {calls:expectedCalls,...expected}=await run(args,"bun");
+     const {calls:actualCalls,...actual}=await run(args,"rust");
+     assert.deepEqual(actual,expected);
+     const prefix=["GET /v1/profiles","GET /v1/services/custom","POST /v1/profiles/custom/one/credentials"];
+     const rpc=["server/discover","tools/call"];
+     assert.deepEqual(expectedCalls,[...prefix,...rpc]);
+     assert.deepEqual(actualCalls,[...prefix,"GET /v1/services/custom",...rpc]);
+     count++;
+   }
+ }
  for(mode of ["existing-busy","existing-gone","existing-down","missing","legacy","denied","ok"]){
    await check("mcp","remove","custom");
  }

@@ -296,8 +296,8 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
             if js_truthy(era) {
                 row["protocol"] = format!(
                     "{} {}",
-                    js_field(era, "kind"),
-                    js_field(era, "protocolVersion")
+                    interpolate_field(era, "kind")?,
+                    interpolate_field(era, "protocolVersion")?
                 )
                 .into();
             }
@@ -317,17 +317,20 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
             rows.push(row);
         }
         if a.has("json") {
-            println!("{:#}", json!(rows))
+            println!("{}", js_json(&Value::Array(rows), true))
         } else if rows.is_empty() {
             println!("No MCP commands. Add one: agentio mcp add <cmd> <url>")
         } else {
             for r in rows {
+                let command = text(&r, "cmd");
+                let tools = interpolate_field(&r, "tools")?;
+                let trailing = 16usize.saturating_sub(command.encode_utf16().count());
+                let leading = 4usize.saturating_sub(tools.encode_utf16().count());
                 println!(
-                    "{:<16}{:>4} tools  {} profile(s)  {}",
-                    text(&r, "cmd"),
-                    js_field(&r, "tools"),
+                    "{command}{}{tools} tools  {} profile(s)  {}",
+                    " ".repeat(trailing + leading),
                     r["profiles"],
-                    js_field(&r, "url")
+                    interpolate_field(&r, "url")?
                 )
             }
         }
@@ -394,31 +397,52 @@ fn catalog_holds_and_profile_exceptions() {
     }
 }
 
-fn render(v: &Value) -> String {
-    let parts = items(v, "content")
-        .iter()
-        .map(|p| match text(p, "type") {
-            "text" => js_field(p, "text"),
-            "resource_link" => js_field(p, "uri"),
-            "resource" => p
-                .get("resource")
-                .map(|r| js_json(r, false))
-                .unwrap_or_default(),
-            _ => {
-                let ty = js_field(p, "type");
-                if js_truthy(&p["mimeType"]) {
-                    format!("[{ty} {}]", js_label(&p["mimeType"]))
-                } else {
-                    format!("[{ty}]")
+// Format only when the caller needs text. JSON and raw output can carry
+// content that cannot be converted to a string.
+fn render(v: &Value) -> Result<String> {
+    let parts = match &v["content"] {
+        Value::Array(values) => values.as_slice(),
+        Value::Null => &[],
+        Value::String(s) if s.is_empty() => &[],
+        // JS iterates a string by code point. Each character lacks a type.
+        Value::String(s) => {
+            let mut out = "[undefined]\n".repeat(s.chars().count());
+            out.pop();
+            return Ok(out);
+        }
+        other => return Err(js_not_iterable(other)),
+    };
+    if parts.is_empty() && let Some(data) = v.get("structuredContent") {
+        return Ok(js_json(data, true));
+    }
+    let mut out = String::new();
+    for (index, item) in parts.iter().enumerate() {
+        if item.is_null() {
+            return Err(js_missing_object(Some(item), "item.type"));
+        }
+        if index != 0 {
+            out.push('\n');
+        }
+        match text(item, "type") {
+            "text" => out.push_str(&interpolate_field(item, "text")?),
+            "resource_link" => out.push_str(&interpolate_field(item, "uri")?),
+            "resource" => {
+                if let Some(resource) = item.get("resource") {
+                    out.push_str(&js_json(resource, false));
                 }
             }
-        })
-        .collect::<Vec<_>>();
-    if parts.is_empty() && v.get("structuredContent").is_some() {
-        js_json(&v["structuredContent"], true)
-    } else {
-        parts.join("\n")
+            _ => {
+                out.push('[');
+                out.push_str(&interpolate_field(item, "type")?);
+                if js_truthy(&item["mimeType"]) {
+                    out.push(' ');
+                    out.push_str(&interpolate_field(item, "mimeType")?);
+                }
+                out.push(']');
+            }
+        }
     }
+    Ok(out)
 }
 fn diff(old: &[Value], next: &[Value]) -> Value {
     let mut d = json!({"tools":next.len(),"added":[],"removed":[],"changed":[],"held":[]});
@@ -657,7 +681,7 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         .map_err(suggest)?;
     let result = transport::require_result(result, "result.isError")?;
     if js_truthy(&result["isError"]) {
-        let msg = render(&result);
+        let msg = render(&result)?;
         return Err(Error(
             "API_ERROR",
             if msg.is_empty() {
@@ -682,8 +706,10 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
                 true
             )
         )
+    } else if let Some(raw) = result.get("__raw") {
+        println!("{}", js_json(raw, true));
     } else {
-        let msg = render(&result);
+        let msg = render(&result)?;
         if !msg.is_empty() {
             println!("{msg}")
         }
