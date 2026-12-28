@@ -1,6 +1,7 @@
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
 import {version} from "../../package.json";
 import { INDEX_HTML, PAGE_SCRIPT, MODEL_SCRIPT } from "../../src/daemon/ui/assets";
+import { withRustScreens } from "./dashboard-sources";
 import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -11,6 +12,8 @@ assert(existsSync("/.dockerenv"));
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const phrase="temporary dashboard passphrase";
 async function exercise(cmd:string[]){
+  const expectedScript=cmd===rust?withRustScreens(PAGE_SCRIPT):PAGE_SCRIPT;
+  const expectedHtml=INDEX_HTML.replace(PAGE_SCRIPT,()=>expectedScript);
   const home=mkdtempSync("/tmp/admin-");
   const plugin=home+"/fixture.ts";
   writeFileSync(plugin,`export default {apiVersion:1,id:"installed",displayName:"Installed plugin",
@@ -106,10 +109,8 @@ async function exercise(cmd:string[]){
       const script=html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)![1];
       // Check the served classic script parses, including the embedded names.
       new Function(script);
-      // The install command is specific to each distribution. The browser
-      // model and all screens following it must match the pinned bundle.
-      const screens=PAGE_SCRIPT.slice(PAGE_SCRIPT.indexOf(MODEL_SCRIPT));
-      assert(script.includes(screens), "admin browser bundle differs from Bun");
+      const screens=expectedScript.slice(expectedScript.indexOf(MODEL_SCRIPT));
+      assert(script.includes(screens), "unexpected admin browser bundle");
       const metadata=JSON.parse(script.match(/const PLUGIN_METADATA = (.*);/u)![1]);
       // Compare the entire page including markup, styles and icon. The
       // distribution installer and spelling of isIpHost differ by build.
@@ -121,7 +122,7 @@ async function exercise(cmd:string[]){
       const template=html.replaceAll(nonce,"__CSP_NONCE__")
         .replaceAll("?v="+encodeURIComponent(version), "?v=__VERSION__")
         .replace(/const PLUGIN_METADATA = .*;/,"const PLUGIN_METADATA = __PLUGIN_METADATA__;");
-      assert(normalize(template)===normalize(INDEX_HTML),"served admin page differs from Bun");
+      assert(normalize(template)===normalize(expectedHtml),"unexpected served admin page");
       assert(!html.includes("PRIVATE"));
       assert(!html.includes("https://example.test/mcp"));
       assert(!html.includes("</script><b>"));

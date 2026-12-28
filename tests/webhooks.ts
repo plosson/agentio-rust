@@ -183,7 +183,8 @@ try{
     const term=Bun.spawn(["script","-qec",process.env.RUST_TEST_BIN+" --exact webhook::fixture --ignored --nocapture","/dev/null"],{
       env:{...process.env,WEBHOOK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify([service,"profile","add","--profile",name])},
       stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
-    const answers=[["⏎ select",service==="slack"?"1\r":"2\r"],["? Webhook URL: ",urls[service]+"\n"]];
+    // Masked prompts omit the colon used for visible text inputs.
+    const answers=[["⏎ select",service==="slack"?"1\r":"2\r"],["? Webhook URL ",urls[service]+"\n"]];
     if(service==="slack")answers.push(["? Channel name: ","reports\n"]);
     let transcript="";
     for await(const part of term.stdout){
@@ -196,7 +197,7 @@ try{
     }
     assert(!transcript.includes(urls[service]),"terminal echoed a webhook");
     assert.equal(await term.exited,0,transcript);
-    assert.equal(answers.length,0);
+    assert.equal(answers.length,0,`Missing ${service} prompt: ${answers[0]?.[0]}`);
     assert.deepEqual(calls,[[service,"POST","application/json",JSON.stringify({text:"Test message from agentio"}),"*/*"]]);
     clearVaultCache();
     const saved=(await loadVault()).credentials[service][name];

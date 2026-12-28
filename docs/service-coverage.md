@@ -1,5 +1,26 @@
 # Built-in service command coverage
 
+## Current Docker audit
+
+The Linux ARM64 audit used [Rust 1e3402f](https://github.com/plosson/agentio-rust/commit/1e3402fd91c45215bbfbe241c0af54972c696dd4) and [Bun cfa5d7a](https://github.com/PLOSSON/agentio/commit/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56). This checks source changes since the v3.61.2 release. All 405 built-in service commands matched Bun in four [dispatch modes](../tests/dispatch.ts) covering local and hub access with default and named profiles. These 1,620 comparisons check routing and diagnostics. Successful command coverage across revisions is reported separately below.
+
+The [built-in suite](../check.sh) ran in stages. After correcting test assumptions, we reran each affected test and resumed the remaining checks. The webhook test now waits for the masked prompt without a colon. The two dashboard tests compare the served page with Bun's template and [substitute ten Rust screen sources](../tests/dashboard-sources.ts) in their original positions. [Chromium](../tests/dashboard.py) checked concurrent edits, revocation during key replacement, profile renames and usage links with a paired CLI. Dashboard requests covered all 33 services with profiles. Tests used disposable accounts and vaults. Live authorization and WhatsApp phone pairing remain unverified.
+
+The suite passed 179 standard CLI unit tests, 27 standard session worker tests and 66 Bun comparison tests. It matched 435 MCP CLI cases and 720 help pages across 2,124 invocations. Both runtime images contained identical CLI and worker binaries. Both daemon deployments passed import, edits, locked restart, health and shutdown checks. The vault handoff also passed rollback.
+
+Six separate Docker integrations passed.
+
+| Integration | Observed result |
+| --- | --- |
+| [PostgreSQL and MySQL](../tests/servers.sh) | 303 query outcomes, 63 checks per client and hub pair, and TLS checks |
+| [Elasticsearch](../tests/elastic-server.sh) | 15 authenticated comparisons |
+| [Python MCP SDK](../tests/mcp-server.sh) | 18 CLI comparisons per transport for SSE and JSON, plus scoped calls through both hubs |
+| [MeTube](../tests/metube-server.sh) | 16 responses, downloaded bytes, progress and cancellation |
+| [GitHub Atom](../tests/rss-live.sh) | Feed metadata, two newest entries and full content |
+| [Discourse](../tests/discourse-live.sh) | Nine comparisons using six public forum snapshots |
+
+## Earlier checks
+
 The download fixtures compare Latin-1 filenames from `Content-Disposition` in Docker. [Kite](../tests/kite-input.ts) saves `Café.png` and prefers an encoded UTF-8 name when both forms appear. [WhatsApp](../tests/whatsapp-cli.ts) saves `Résumé.pdf` locally and through a simulated hub. [Revolut](../tests/revolut-cli.ts) saves two receipts with the same suggested name as `Reçu.pdf` and `Reçu-2.pdf`.
 
 Spotify, Slack, Jira, Higgsfield, Kite and Recommand combine repeated `Retry-After` headers in wire order, matching Bun's Fetch API. A loopback server sends separate values of `0` and `2`. The [Spotify test](../tests/spotify-commands.ts) measures the one-second fallback before the second request. [Kite](../tests/kite-input.ts) checks the combined hint in JSON and [Recommand](../tests/recommand.ts) checks the diagnostic and verifies that the simulated invoice is submitted only once.

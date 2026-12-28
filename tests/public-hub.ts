@@ -1,3 +1,4 @@
+import { withRustScreens } from "./dashboard-sources";
 import {version} from "../../package.json";
 import {nestedMetadata} from "./nested-json";
 import assert from "node:assert/strict";
@@ -10,7 +11,7 @@ export async function checkPublicHub(url:string) {
   assert.equal(root.headers.get("location"),"/ui");
   const referencePage=await handleUiRequest(new Request(url+"/ui/"),"127.0.0.1",{version});
   assert(referencePage?.ok);
-  const referenceHtml=await referencePage.text();
+  const referenceHtml=withRustScreens(await referencePage.text());
   const catalog=/^const PLUGIN_METADATA = (.*);$/m;
   const metadata=JSON.parse(referenceHtml.match(catalog)![1]);
   const referenceNonce=referencePage.headers.get("content-security-policy")!.match(/script-src 'nonce-([^']+)'/)![1];
