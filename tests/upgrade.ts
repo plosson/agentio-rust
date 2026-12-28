@@ -4,6 +4,9 @@ import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {copyFileSync,existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
 import {networkInterfaces} from "node:os";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {createInterface} from "node:readline";
 
 assert(existsSync("/.dockerenv"));
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
@@ -29,13 +32,52 @@ function run(name:string,args:string[],input=""){
   return proc.stdout.toString().trim();
 }
 function verifyData(){
-  assert.equal(run("agentio",["secrets","get","EXAMPLE"]),"fixture value");
+  assert.equal(run("agentio",["secrets","get","EXAMPLE","--profile","demo"]),"fixture value");
   const frames=[{key:"1".repeat(64),offline:true},{op:"contacts"}];
   const output=run("agentio-session",[],frames.map(frame=>JSON.stringify(frame)).join("\n")+"\n");
   assert.match(output,/"result":\[\]/);
   for(const db of ["device.db","messages.db"]){
     const bytes=readFileSync(home+"/"+db);
     assert(bytes.length>16&&!bytes.subarray(0,16).equals(Buffer.from("SQLite format 3\0")));
+  }
+}
+// A key issued by the installed version must keep its URL and scope when
+// the hub and clients upgrade independently. Use a fixed loopback port
+// inside this container so the same key works across daemon restarts.
+const port="18437";
+let reader="";
+async function checkHub(daemon:string,clients:string[],profile:string,value:string){
+  const child=spawn(daemon,["daemon","start","--json","--host","127.0.0.1","--port",port],{
+    cwd:home,env:{...env,AGENTIO_KEEPALIVE_HOURS:"0"},stdio:["ignore","pipe","inherit"]});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),60000);
+  const exit=once(child,"close"),lines=createInterface({input:child.stdout!});
+  const events:string[]=[];
+  lines.on("line",line=>events.push(JSON.parse(line).event));
+  try{
+    await Promise.race([once(lines,"line"),exit]);
+    assert.equal(events[0],"listening");
+    for(const cli of clients){
+      const remote=(args:string[])=>Bun.spawnSync([cli,"secrets",...args],{cwd:home,
+        env:{...env,AGENTIO_HOME:home+"/client",AGENTIO_TOKEN:reader,AGENTIO_PASSPHRASE:""},
+        stdin:"ignore",timeout:10000});
+      const read=remote(["get","SHARED","--profile",profile]);
+      assert.equal(read.exitCode,0,read.stderr.toString());
+      assert.equal(read.stdout.toString().trim(),value);
+      const write=remote(["set","SHARED","forbidden","--profile",profile]);
+      assert.equal(write.exitCode,2);
+      assert.match(write.stderr.toString(),/PERMISSION_DENIED/);
+      const hidden=remote(["get","EXAMPLE","--profile","demo"]);
+      assert.notEqual(hidden.exitCode,0);
+      assert.match(hidden.stderr.toString(),/PROFILE_NOT_FOUND/);
+      assert(!hidden.stdout.toString().includes("fixture value"));
+    }
+    assert.equal(run("agentio",["secrets","get","SHARED","--profile",profile]),value);
+  }finally{
+    child.kill("SIGTERM");
+    const [code]=await exit;
+    clearTimeout(timer);
+    assert.equal(code,0);
+    assert.equal(events.at(-1),"stopped");
   }
 }
 async function undoReset(){
@@ -116,6 +158,11 @@ try{
     run("agentio",["vault","init","--no-migrate"]);
     run("agentio",["secrets","profile","add","--profile","demo"]);
     run("agentio",["secrets","set","EXAMPLE"],"fixture value\n");
+    run("agentio",["secrets","profile","add","--profile","shared"]);
+    run("agentio",["secrets","set","SHARED","--profile","shared"],"before\n");
+    reader=run("agentio",["key","create","reader","--url","http://127.0.0.1:"+port,
+      "--profiles","secrets/shared","--read-only"]);
+    await checkHub(home+"/agentio",[home+"/agentio"],"shared","before");
     await memory(["profile","add","archive","--url",server.url.origin+"/memory","--token-stdin"],memoryToken+"\n");
     verifyData();
   }
@@ -157,6 +204,11 @@ try{
     }
     assert.deepEqual(timestamps,["2026-03-04T08:50:30.005Z","2026-03-04T08:50:30.500Z"]);
     console.log("Verified upgraded Memory profile and timestamp conversion on "+platform);
+    run("agentio",["profile","rename","secrets","shared","renamed"]);
+    run("agentio",["secrets","set","SHARED","--profile","renamed"],"after\n");
+    const clients=[home+"/agentio",published+"/agentio"];
+    for(const daemon of clients)await checkHub(daemon,clients,"renamed","after");
+    console.log("Verified the original scoped reader with both clients and hubs after a rename on "+platform);
   }
   console.log("Verified "+old+" updater discovery and paired upgrade to "+version+" on "+platform);
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

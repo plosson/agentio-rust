@@ -117,6 +117,8 @@ The image build downloads and verifies the previous release and compiles that co
 
 The published CLI also saves a Memory profile against a loopback server. After the upgrade, the new CLI uses the stored profile to send timestamps with colon-separated milliseconds and decimal fractions. The test checks the UTC values received by the server. It never contacts a phone or a live provider.
 
+To check upgrades where clients and hubs change versions at different times, the published CLI issues a read-only key for one Secrets profile. The new CLI renames the profile and changes its value. Both client versions then use the original key against both hub versions. Each combination must read the updated value, reject writes and keep the other profile hidden.
+
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
 ### Desktop OAuth registrations
