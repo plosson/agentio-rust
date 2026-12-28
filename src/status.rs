@@ -20,16 +20,19 @@ pub fn run(
     let human = !a.has("json");
     if human {
         println!("agentio v{}", env!("CARGO_PKG_VERSION"));
+        streams::check_output()?;
     }
     let run = || -> Result<()> {
         if let Some(hub) = hub? {
             if human {
                 println!("Hub: {}\n", hub.url);
+                streams::check_output()?;
             }
             return hub.run(&home, cat, a);
         }
         if human {
             println!("Config: {}\n", home.display());
+            streams::check_output()?;
         }
         let snapshot = Store::open(home.clone(), a)?.detach();
         let report = local(&home, &snapshot, a, cat)?;
@@ -39,6 +42,9 @@ pub fn run(
         Ok(())
     };
     run().map_err(|e| {
+        if e.0 == "OUTPUT_FAILED" {
+            return e;
+        }
         Error(
             "STATUS_FAILED",
             e.1.split("\nSuggestion: ")
@@ -273,6 +279,9 @@ fn collect(
             drop(progress);
             if let Some(output) = &output {
                 output.print(id, &row)?;
+                // A later check may fetch credentials or rotate a token.
+                // Stop as soon as the reader stops accepting rows.
+                streams::check_output()?;
             }
             report["services"]
                 .as_object_mut()
