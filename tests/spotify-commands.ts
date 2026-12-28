@@ -259,6 +259,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
     if(mode==="cover-cut")return Response.json([{url:broken.origin+"/art"}]);
     if(mode==="cover-reset")return Response.json([{url:"http://127.0.0.1:"+reset.port+"/art"}]);
     if(mode==="cover-refused")return Response.json([{url:refusedOrigin+"/art"}]);
+    if(mode==="indexed-cover")return Response.json({0:{url:images.url.origin+"/cover"},1:{url:images.url.origin+"/smaller"}});
     if(mode==="no-cover")return Response.json([]);
     if(["cover","redirect","cover-cross","cover-chain","cover-loop","expired","missing-parent"].includes(mode))return Response.json([{url:images.url.origin+"/"+mode},{url:images.url.origin+"/smaller"}]);
   }
@@ -524,7 +525,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
       const expectedBytes=preserve?previous:
         scenario.startsWith("compressed/")?(scenario.endsWith("/empty")?Buffer.alloc(0):coverBytes):
-        scenario==="expired"?Buffer.from("Expired"):["cover","cover-deep","cover-large","redirect","cover-cross","cover-chain"].includes(scenario)?coverBytes:undefined;
+        scenario==="expired"?Buffer.from("Expired"):["cover","indexed-cover","cover-deep","cover-large","redirect","cover-cross","cover-chain"].includes(scenario)?coverBytes:undefined;
       assert.deepEqual(downloaded,expectedBytes);
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
       if(downloaded)rmSync(output);
@@ -1020,7 +1021,7 @@ try{
   await check(["playlist","update",list,"--name","New"],"updated");
   const dir=mkdtempSync("/tmp/sp-test-"),cover=dir+"/cover.jpg";
   writeFileSync(cover,Buffer.from([1,2,3]));
-  for(const art of [{},{items:[]},42,false,"art",[null],[{url:"first",width:20},null],[{}, {width:0,height:false,url:null}]])
+  for(const art of [null,{},{items:[]},42,false,"art",[null],[{url:"first",width:20},null],[{}, {width:0,height:false,url:null}]])
     await check(["playlist","cover",list],"art:"+JSON.stringify(art));
   for(const key of ["width","height","url"]){
     for(const bad of [unprintable,[unprintable]]){
@@ -1029,7 +1030,7 @@ try{
     }
   }
   const invalidUrls=["relative.jpg","/image","  ","https://","https://bad host/","http://127.0.0.1:99999",1,true,[],{},["invalid"],unprintable];
-  for(const art of [[null],[{}],[{url:false}],[{url:""},{url:"later"}],
+  for(const art of [null,{0:{url:"relative.jpg"}},{1:{url:images.url.origin+"/smaller"}},[null],[{}],[{url:false}],[{url:""},{url:"later"}],
     ...invalidUrls.map(url=>[{url},{url:images.url.origin+"/smaller"}])]){
     await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"art:"+JSON.stringify(art),"",true);
   }
@@ -1037,7 +1038,7 @@ try{
     await check(["playlist","cover",list],scenario);
     await check(["playlist","cover",list,"--output",dir+"/download.jpg"],scenario,"",true);
   }
-  for(const mode of ["cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-cut","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
+  for(const mode of ["cover","indexed-cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-cut","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
   await check(["playlist","cover",list,"--output",dir+"/absent/cover.jpg"],"missing-parent");
   for(const codec of Object.keys(codecs)){
     for(const variant of ["normal","upper","empty",...["gzip","zstd"].includes(codec)?["joined"]:[]]){

@@ -62,7 +62,12 @@ pub(super) fn run(ctx: &Context, api: &Api, source: &JsonDocument, playlist: &Va
     let doc = api.document(&route()?)?;
     let images = &doc.value;
     if let Some(file) = a.get("output").filter(|s| !s.is_empty()) {
-        let url = &images[0]["url"];
+        // JavaScript images[0] also reads the property "0" on an object.
+        // Only the first entry can supply the download URL.
+        let first = images.get(0).or_else(|| images.get("0"));
+        let url = first
+            .and_then(|image| image.get("url"))
+            .unwrap_or(&Value::Null);
         if !js_truthy(url) {
             return Err(Error("NOT_FOUND", "Playlist has no cover image".into()));
         }
