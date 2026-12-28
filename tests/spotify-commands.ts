@@ -810,6 +810,11 @@ try{
   await check(["playlist","get","\uFEFFÉté"]);
   await check(["search","song","--type","\uFEFFtrack,\uFEFFalbum","--limit","\uFEFF2"]);
   await check(["history","--before","\uFEFF2025-01-01"]);
+  for(const date of ["2024-01-02","2024-1-2","2024/01/02","01/02/2024","29 Feb 2024",
+    "Thu, 01 Jan 1970","Dec 17 1995"]){
+    await check(["history","--after",date+"-07:00"]);
+    await check(["history","--before",date+",07:30+02:00","--json"]);
+  }
   await check(["library","save","-"],"","\uFEFFspotify:track:song\r\n\uFEFFspotify:track:another\n");
   const actions=[
     ["seek","\uFEFF1:02"],["pause","--device","\uFEFFCafé"],["volume","\u008525"],

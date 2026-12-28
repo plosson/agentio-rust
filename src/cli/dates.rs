@@ -106,7 +106,25 @@ fn without_comments(input: &str) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 fn legacy_time(raw: &str) -> Option<i64> {
-    let input = without_comments(raw.trim_matches(super::js_space))?;
+    let mut input = without_comments(raw.trim_matches(super::js_space))?;
+    // In a legacy date, punctuation can introduce the local clock, e.g.
+    // "29 Feb 2024-07:00". A padded ISO calendar reserves the hyphen for
+    // date fields. A sign following whitespace or GMT still denotes a zone.
+    if let Some((prefix, _)) = input.split_once(':')
+        && let Some(i) = prefix.rfind(['-', '/', '.', ','])
+        && decimal(&prefix[i + 1..], 2).is_some()
+        && prefix[..i].ends_with(|c: char| c.is_ascii_digit())
+    {
+        let calendar = &prefix[..i];
+        let iso = matches!(calendar.len(), 4 | 7 | 10)
+            && calendar.bytes().enumerate().all(|(index, b)| match index {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+        if prefix.as_bytes()[i] != b'-' || !iso {
+            input.to_mut().replace_range(i..=i, " ");
+        }
+    }
     // Locale timestamps can use a narrow no-break space before AM/PM.
     let mut normalized = String::new();
     for mut field in input.split(super::js_space).filter(|s| !s.is_empty()) {

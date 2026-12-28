@@ -5,6 +5,12 @@ assert(existsSync("/.dockerenv"));
 // Exercise strict ISO, locale, mail, asctime and legacy inputs against the
 // runtime used by the reference CLI. Invalid dates serialize as null.
 const inputs = [
+  // A legacy calendar can run directly into a clock after punctuation.
+  // The hyphen behaves differently after a padded ISO date.
+  ...["2024-01-02","2024-1-2","2024/01/02","01/02/2024","29 Feb 2024",
+    "Thu, 01 Jan 1970","Dec 17 1995"].flatMap(date =>
+    ["-07:00","-7:30","-07:30:02","-07:00Z","-07:30 PM","-07:30+02:00",
+      "/07:30",".07:30",",07:30","+07:00"," -07:00","-25:00"].map(clock=>date+clock)),
   ...["2026-03-01", "01 Mar 2026", "03/01/2026", "2026-03", "March 2026", "03/01", "1 March"].flatMap(date =>
     [" -0800", " +01:00", " GMT +0200", " EST +0200", " 10:30 -0800", " 10:30 EST +0200",
      " 10:60", " 10:99Z", " 10:60:00", " 10:60:", " 10:0001", " 10:00:60", " 10:00:00:1000"]
