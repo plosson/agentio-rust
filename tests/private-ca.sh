@@ -42,6 +42,7 @@ if [ "${1:-}" = provider ]; then
         bun tests/google-renewal.ts --https
         bun tests/google-hub-renewal.ts --https
     fi
+    if [ "$2" = provider-keepalive ]; then bun tests/provider-rotation.ts --https; fi
     if [ "$2" = falco-auth ]; then bun tests/falco-renewal.ts --https; fi
     if [ "$2" = github-signin ]; then bun tests/github-bulk-renewal.ts --https; fi
     exit
