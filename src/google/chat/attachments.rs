@@ -207,6 +207,7 @@ pub(super) fn one(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     let n = target.write(res.body_mut().as_reader())?;
     println!("Saved: {}\nBytes: {n}", target.path().display());
     if js_truthy(&f["contentType"]) {
+        check_interpolation(&f["contentType"])?;
         println!("Type: {}", js_label(&f["contentType"]));
     }
     Ok(())

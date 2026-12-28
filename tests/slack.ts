@@ -829,6 +829,17 @@ for(const count of ["1","0",null,0.5,-1,true]){
     assert.equal(readFileSync(rows[0].savedPath,"hex"),"000204ff01");
   }
 }
+// The JSON manifest and completed files survive a CSV conversion failure.
+for(const patch of [{id:{toString:false}},{mimetype:{toString:null}},{mimetype:["text",{toString:42}]}]){
+  const file={id:"F000001",name:"result.csv",url_private_download:"https://files.slack.com/path",...patch};
+  for(const flags of [[],["--dry-run"]]){
+    await compare([...attachments,...flags],"history:"+JSON.stringify({files:[file]}),false);
+    const [row]=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+    assert.equal(row.status,flags.length?"planned":"saved");
+    assert.equal(existsSync(row.savedPath),!flags.length);
+    assert(!existsSync(folder+"/manifest.csv"));
+  }
+}
 for(const size of [1e-6,1e20,1e21,9007199254740992]){
   const file={id:"F000001",name:"data.csv",size,mimetype:["text","csv"],url_private_download:"https://files.slack.com/path"};
   const scenario="history:"+JSON.stringify({files:[file]});

@@ -80,7 +80,12 @@ const malformed={
   badfiles:{messages:[{createTime:stamp,attachment:"invalid"}]},
   badtitle:{messages:[{createTime:stamp,attachment:[{name:"fallback",contentName:42,attachmentDataRef:{resourceName:"media/file"}}]}]},
   badname:{messages:[{createTime:stamp,attachment:[{name:42,attachmentDataRef:{resourceName:"media/file"}}]}]},
+  badlabel:{messages:[{createTime:stamp,attachment:[{name:"files/doc",contentName:{toString:42}}]}]},
+  emptytype:{messages:[{createTime:stamp,attachment:[{name:"files/doc",contentType:[]}]}]},
   nullfile:{messages:[{createTime:stamp,attachment:[null]}]},
+  badcsv:{messages:[{name:"messages/one",createTime:stamp,attachment:[
+    {name:"files/doc",contentName:"doc.txt",contentType:[{toString:false}],attachmentDataRef:{resourceName:"ok"}}
+  ]}]},
 };
 const references={
   numericName:{name:42,contentName:"label",attachmentDataRef:{resourceName:"media/file"}},
@@ -167,6 +172,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.includes("/attachments/")){
     const id=path.split("/").pop()!;
     if(id==="rich")return metadataResponse(richAttachment);
+    if(id==="badcsv")return Response.json(malformed.badcsv.messages[0].attachment[0]);
     if(Object.hasOwn(references,id))return Response.json(references[id]);
     if(driveCases.includes(id))return Response.json({contentName:id,driveDataRef:{driveFileId:id}});
     if(path.endsWith("/one"))return Response.json(msg.attachment[0]);
@@ -617,7 +623,7 @@ try{
     ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
     ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
     ["download","unavailable"],["download","media/direct"],["download","forward"],["download","bad"],
-    ...[...Object.keys(references),...driveCases,"one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
+    ...[...Object.keys(references),...driveCases,"one","two","native","none","restricted","missing","badcsv"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
   ]){
     const dir=mkdtempSync("/tmp/chat-files-");
     const snapshot=()=>readdirSync(dir).sort().map(f=>[

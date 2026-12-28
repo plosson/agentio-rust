@@ -273,6 +273,13 @@ pub(crate) fn manifests(
         out.write_all(b"]\n")?;
         out.flush()
     })?;
+    // Bun writes JSON first, then converts every CSV cell to a string
+    // before opening the CSV. Preserve the previous CSV if conversion fails.
+    for entry in &entries {
+        for key in columns {
+            crate::cli::check_interpolation(&entry[*key])?;
+        }
+    }
     ensure_parent(&csvfile)?;
     save_with(&csvfile, |file| {
         let mut out = BufWriter::new(file);
@@ -418,6 +425,22 @@ fn repeated_attachment_names() {
         }
     }
     eprintln!("10,000 repeated attachment names: {:?}", start.elapsed());
+}
+
+#[test]
+fn malformed_csv_field_keeps_json_and_previous_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("manifest.csv");
+    std::fs::write(&csv, "previous\n").unwrap();
+    let rows = vec![
+        serde_json::json!({"name":"first", "type":"text/plain"}),
+        serde_json::json!({"name":"second", "type":[{"toString":false}]}),
+    ];
+    let err = manifests(dir.path(), &["name", "type"], rows.clone()).unwrap_err();
+    assert_eq!(err.message(), "No default value");
+    let json = std::fs::read(dir.path().join("manifest.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&json).unwrap(), rows);
+    assert_eq!(std::fs::read_to_string(csv).unwrap(), "previous\n");
 }
 
 #[test]

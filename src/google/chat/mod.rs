@@ -429,21 +429,24 @@ fn markers(m: &Value) -> Result<Vec<String>> {
     let mut result = vec![];
     for f in items(m, "attachment") {
         let label = if let Some(name) = f.get("contentName") {
+            check_interpolation(name)?;
             js_label(name)
         } else {
             attachment_tail(f)?.unwrap_or("file").to_owned()
         };
         let mut meta = vec![];
         if js_truthy(&f["contentType"]) {
+            check_interpolation(&f["contentType"])?;
             meta.push(js_label(&f["contentType"]));
         }
         if f["driveDataRef"].is_object() {
             meta.push("drive".into());
         }
+        let meta = meta.join(", ");
         let detail = if meta.is_empty() {
             String::new()
         } else {
-            format!(" ({})", meta.join(", "))
+            format!(" ({meta})")
         };
         result.push(format!("[attachment: {label}{detail}]"));
     }
