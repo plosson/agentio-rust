@@ -245,7 +245,11 @@ SUBMITS['rename-profile'] = async (form) => {
   if (!res.ok) { state.ui.renameError = res.error; render(); return; }
   const result = state.results.get(ref);
   state.results.delete(ref);
-  if (result) state.results.set(`${r.service}/${name}`, result);
+  if (result) {
+    const renamed = `${r.service}/${name}`;
+    if (result.status === 'testing') result.ref = renamed;
+    state.results.set(renamed, result);
+  }
   state.ui.renaming = null;
   state.ui.renameError = '';
   state.ui.renameDraft = undefined;

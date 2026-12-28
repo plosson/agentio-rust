@@ -149,6 +149,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 ### Client and hub comparisons
 
+The [Chromium dashboard test](../tests/dashboard.py) holds a profile check response while the owner tries a duplicate name and then completes a rename. When the response arrives, the renamed profile shows the result and its Test button becomes available again. [Daemon checks](../tests/dashboard-edits.ts) compare status reports with Bun while the owner removes or renames a profile during validation.
+
 The service suites below cover the 33 built-in services that use profiles. The catalog contains 402 commands for these services. The other three commands read RSS feeds directly. These suites use different fixtures and run independently. Some commands intentionally fail on a hub, including GitHub installation, which needs a local vault.
 
 [Google terminal sign-in](../tests/google-terminal.ts) runs both CLIs in a Docker pseudo-terminal. For each of the nine Google services it follows the printed callback address, compares requested scopes and the browser confirmation page, then decrypts the saved test vault. A second CLI process renews the profile with a different simulated email address and refresh token. The check verifies that the profile keeps its original name and access level. It covers both Drive access choices and the Chat OAuth menu. The token exchange and account lookup use local servers.

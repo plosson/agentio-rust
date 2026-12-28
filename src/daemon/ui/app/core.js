@@ -348,24 +348,29 @@ function formOpen() {
 }
 
 /**
- * Tests the given profiles, three at a time, so each one reports as soon as
- * it is done. Only ever called when the owner asks. Results are stored as
- * they arrive, but the page is redrawn only once at the end, and not at all
- * over a form the owner is filling in (the next redraw picks up the results).
+ * Check up to three profiles at once. A rename moves the pending check
+ * with the profile. Deletion or a newer check invalidates the old one.
  */
 async function testProfiles(refs) {
-  for (const ref of refs) state.results.set(ref, { status: 'testing', detail: '', at: Date.now() });
+  const checks = refs.map(ref => {
+    const check = { ref, status: 'testing', detail: '', at: Date.now() };
+    state.results.set(ref, check);
+    return check;
+  });
   render();
-  const queue = refs.slice();
+  let next = 0;
   let lost = false;
   const worker = async () => {
-    for (let ref = queue.shift(); ref; ref = queue.shift()) {
-      const res = await api(`/ui/api/profiles/${refPath(ref)}/status`);
+    while (!lost && next < checks.length) {
+      const check = checks[next++];
+      if (state.results.get(check.ref) !== check) continue;
+      const res = await api(`/ui/api/profiles/${refPath(check.ref)}/status`);
       if (res.lost) { lost = true; return; }
+      if (lost || state.results.get(check.ref) !== check) continue;
       const result = res.ok
         ? { status: res.body.status, detail: res.body.error || res.body.info || '', at: Date.now() }
         : { status: 'invalid', detail: res.error, at: Date.now() };
-      state.results.set(ref, result);
+      state.results.set(check.ref, result);
       // Each result shows as soon as it arrives, not when the slowest profile is done.
       if (!formOpen()) render();
     }
@@ -374,7 +379,7 @@ async function testProfiles(refs) {
   if (lost) {
     // The session or vault went away mid-run: drop results still stuck on 'testing' so
     // they do not claim to be testing forever once the owner is back.
-    for (const ref of refs) if (state.results.get(ref)?.status === 'testing') state.results.delete(ref);
+    for (const check of checks) if (state.results.get(check.ref) === check) state.results.delete(check.ref);
   }
 }
 

@@ -308,6 +308,20 @@ try:
     wait.until(EC.text_to_be_present_in_element((By.ID, "main"), "Can write."))
     assert hint not in visible("#main").text
     subprocess.run(write, env=renewed, check=True, capture_output=True, timeout=10)
+    # Hold the real check response until the owner has renamed the profile.
+    browser.execute_script("""
+        const request = window.fetch;
+        window.fetch = async (...args) => {
+            const response = await request(...args);
+            if (args[0] === '/ui/api/profiles/secrets/later/status') {
+                window.fetch = request;
+                await new Promise(resolve => { window.releaseCheck = resolve; });
+            }
+            return response;
+        };
+    """)
+    click('[data-action="test-one"][data-ref="secrets/later"]')
+    wait.until(lambda b: b.execute_script("return typeof window.releaseCheck === 'function'"))
     click('[data-action="start-rename"][data-key="profile:secrets/later"]')
     field = visible("#rename-input")
     field.clear()
@@ -326,6 +340,12 @@ try:
     click('form[data-submit="rename-profile"] button')
     visible('[data-action="delete-profile"][data-ref="secrets/renamed"]')
     assert profiles() == ["renamed"]
+    test_renamed = '[data-action="test-one"][data-ref="secrets/renamed"]'
+    assert not visible(test_renamed).is_enabled()
+    browser.execute_script("window.releaseCheck()")
+    wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, test_renamed)),
+               "The renamed profile stayed in Testing after the response arrived")
+    assert "Working" in visible("#main").text and "1 secret" in visible("#main").text
     for settings in (owner, renewed):
         assert subprocess.check_output([cli, "secrets", "get", "EXAMPLE", "--profile", "renamed"],
                                        env=settings, timeout=10) == b"synthetic-value"
