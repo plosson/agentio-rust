@@ -205,6 +205,19 @@ await compare(setup,"rows:[null]",false,"null-row");
 await compare(setup,"rows:[{}]",true,"unnamed");
 await compare(setup,'rows:[{"id":7,"name":"Seven"}]',true,"numeric");
 await compare(setup,"typed-team",true,"network");
+// A broken default must not save a profile. Only the single-company case
+// uses the company name during setup, even when --profile is supplied.
+const companyCases=[
+ [[{id:"c_bad",name:{toString:null}}],false],
+ [[{id:"c_bad",name:["team",{toString:false}]}],false],
+ [[company,{id:7,name:{toString:null}}],true],
+ [false,true],[{},true],["🧾",true],[{length:1},false],
+ [{length:1,0:{id:"c_2",name:"Second"}},true],[{length:null},true],
+ [{length:{toString:false}},false],
+] as const;
+for(const [i,[rows,accepted]] of companyCases.entries()){
+ await compare(setup,"rows:"+JSON.stringify(rows),accepted,"selection"+i);
+}
 function readProfiles(side:string){
  const result=Bun.spawnSync(["bun","-e",`
    import {loadVault} from "../src/vault/vault";
@@ -216,6 +229,10 @@ function readProfiles(side:string){
 }
 const profiles=readProfiles("rust");
 assert.deepEqual(profiles,readProfiles("bun"));
+for(const [i,[,accepted]] of companyCases.entries()){
+ assert.equal(!!profiles.credentials["selection"+i],accepted);
+}
+assert.equal(profiles.credentials.selection7.defaultCompanyId,"c_2");
 assert(!("teamId" in profiles.credentials.team0));
 assert.equal(profiles.credentials.team1.teamId,null);
 assert.equal(profiles.credentials.team2.teamName,"");
@@ -292,6 +309,16 @@ await compare(xml,"unknown",false,"demo","<doc/>");
 await compare(xml,"",true,"demo","<doc/>");
 await compare([...xml,"--dry-run"],"",false,"demo","<doc/>");
 await compare([...xml,"--email-html-body-file","-"],"",false,"demo","<doc/>");
+// No customer lookup or delivery can precede successful company selection.
+for(const rows of [[company,null],[null,company],[company,{id:42}],[{name:false},{id:null,name:["Team","B"]}],
+    [company,{id:{toString:null}}],[company,{name:[{toString:false}]}],{length:1},"pending",{length:2}]){
+ for(const flags of [[],["--json"]]){
+   const result=await compare([...invoice,"--dry-run",...flags],"rows:"+JSON.stringify(rows),false,"multi");
+   assert.equal(result.calls.length,1);
+   assert.equal(result.calls[0][0],"GET");
+   assert(result.calls[0][1].endsWith("/companies"));
+ }
+}
 // Company resolution must finish before the customer lookup or delivery.
 for(const rows of [[company,null],[null,company],[company,{vatNumber:123}],[{vatNumber:false},company],[company,{vatNumber:{}}],{}]){
  const result=await compare([...invoice,"--company","be0100"],"rows:"+JSON.stringify(rows),false);
@@ -470,6 +497,13 @@ async function exerciseHub(daemon:string[],client:string[]){
      "--requests-per-minute","unlimited",...flags);
    const manager=grant("manager","--all","--can-manage-profiles");
    const side="client-"+dir.split("/").at(-1);
+   mode="rows:"+JSON.stringify([{id:"c_bad",name:{toString:null}}]);
+   const rejected=await run(client,["recommand",...setup,"--profile","demo"],"",side,manager);
+   assert.notEqual(rejected.code,0);
+   assert.match(rejected.err,/No default value/);
+   const before=await fetch(base+"status?test=false",{headers:{cookie}});
+   assert.equal(before.status,200);
+   assert.equal((await before.json()).services.recommand?.length??0,0);
    mode="";
    const added=await run(client,["recommand",...setup,"--profile","demo"],"",side,manager);
    assert.equal(added.code,0,added.err);

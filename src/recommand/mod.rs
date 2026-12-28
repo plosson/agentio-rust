@@ -66,6 +66,21 @@ fn list_length(value: &Value) -> Value {
     }
 }
 
+// Setup and commands without --company both use companies.length === 1.
+// Keep a missing first row distinct from a row with no id.
+fn sole_company(companies: &Value) -> Result<Option<&Value>> {
+    let first = match companies {
+        Value::Array(rows) if rows.len() == 1 => rows.first(),
+        Value::Object(_) if companies["length"].as_f64() == Some(1.0) => companies.get("0"),
+        Value::String(s) if s.encode_utf16().count() == 1 => Some(companies),
+        _ => return Ok(None),
+    };
+    match first {
+        None | Some(Value::Null) => Err(js_missing_object(first, "companies[0].id")),
+        row => Ok(row),
+    }
+}
+
 fn print_rows(value: &Value, empty: &str, row: impl Fn(&Value) -> Result<()>) -> Result<()> {
     if !js_truthy(&list_length(value)) {
         println!("{empty}");
@@ -280,24 +295,34 @@ impl Api<'_> {
                 "No single company matches \"{raw}\"\nSuggestion: Give a company id: agentio recommand companies list"
             )));
         }
-        if let [company] = rows {
-            if company.is_null() {
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    "null is not an object (evaluating 'companies[0].id')".into(),
-                ));
-            }
+        let companies = list_value(v, "companies");
+        if let Some(company) = sole_company(&companies)? {
             return Ok(company.get("id").cloned());
         }
-        if rows.is_empty() {
+        if !js_truthy(&list_length(&companies)) {
             return Err(invalid(
                 "The team has no company yet\nSuggestion: Create one: agentio recommand companies create",
             ));
         }
+        let Some(rows) = companies.as_array() else {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "companies.map is not a function. (In 'companies.map((c) => `${c.id} ${c.name}`)', 'companies.map' is undefined)".into(),
+            ));
+        };
         let options = rows
             .iter()
-            .map(|c| format!("{} {}", text(c, "id"), text(c, "name")))
-            .collect::<Vec<_>>()
+            .map(|row| {
+                if row.is_null() {
+                    return Err(js_missing_object(Some(row), "c.id"));
+                }
+                Ok(format!(
+                    "{} {}",
+                    interpolate_field(row, "id")?,
+                    interpolate_field(row, "name")?
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?
             .join("; ");
         Err(invalid(format!(
             "Several companies: say which with --company\nSuggestion: {options}"
@@ -369,23 +394,18 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         )?;
         company.get("id").cloned()
     } else {
-        let v = api.get("companies")?;
-        let list = items(&v, "companies");
-        if list.len() == 1 {
-            if list[0].is_null() {
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    "null is not an object (evaluating 'companies[0].id')".into(),
-                ));
-            }
-            eprintln!("Default company: {}", js_field(&list[0], "name"))
+        let companies = list_value(api.get("companies")?, "companies");
+        if let Some(company) = sole_company(&companies)? {
+            eprintln!("Default company: {}", interpolate_field(company, "name")?);
+            company.get("id").cloned()
         } else {
-            eprintln!(
-                "{} companies: commands that act for one take --company",
-                list.len()
-            )
+            let count = match &companies {
+                Value::Array(_) | Value::String(_) => js_label(&list_length(&companies)),
+                _ => interpolate_field(&companies, "length")?.into_owned(),
+            };
+            eprintln!("{count} companies: commands that act for one take --company");
+            None
         }
-        (list.len() == 1).then(|| list[0]["id"].clone())
     };
     if env == "live" {
         eprintln!(
