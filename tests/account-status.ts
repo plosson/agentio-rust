@@ -1,14 +1,14 @@
 import {withDashboard} from "./with-dashboard";
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {encryptVault} from "../../src/vault/crypto";
 import {metadataResponse} from "./nested-json";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/account-status-"),phrase="temporary account probes";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 const services=["github","slack","dropbox","spotify","revolut","jira","confluence","falco","jev","picsi","higgsfield"];
-const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
+const scenarios=["normal","redirect303","redirect307","unicode","padded","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
 const additional:Record<string,string[]>={
   github:["userMetadata","rejectedMetadata"],
   dropbox:["accountMetadata","denialMetadata"],
@@ -52,10 +52,13 @@ for(const service of services){
   }
 }
 let calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const path=new URL(req.url).pathname;
+const server=Bun.serve({...listener,async fetch(req){
+  const url=new URL(req.url);
+  // The injected mode gives Spotify and Revolut a synthetic API root.
+  const path=url.hostname==="api.spotify.com"&&url.pathname==="/v1/me"?"/me":
+    url.hostname==="sandbox-b2b.revolut.com"?"/sandbox"+url.pathname:url.pathname;
   const credential=req.headers.get("authorization")??req.headers.get("uk");
-  calls.push([req.method,path+new URL(req.url).search,await req.text(),credential]);
+  calls.push([req.method,url.pathname+url.search,await req.text(),credential,url.hostname]);
   if(path==="/v1/profiles")return Response.json({profiles});
   if(path.startsWith("/v1/profiles/")){
     const [,,,service,name]=path.split("/");
@@ -74,6 +77,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const name=auth.split("-").at(-1)!;
   const prefix=service==="picsi"?"":service==="higgsfield"?(name==="bom"?"Key ":"Key fixture-id:"):"Bearer ";
   assert.equal(auth,prefix+"synthetic-"+service+"-"+name);
+  if(name.startsWith("redirect")&&!url.searchParams.has("follow")){
+    return new Response(null,{status:Number(name.slice(8)),headers:{location:"?follow=1"}});
+  }
   if(name==="expired")throw Error("Expired Spotify grant reached provider");
   if(name==="missingScope")return Response.json({ok:false,error:"missing_scope",needed:"users:read"});
   if(name==="revoked")return Response.json({ok:false,error:"token_revoked"});
@@ -105,7 +111,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({message:"Rejected",ok:false,error:"invalid_auth",error_summary:"rejected"},
       {status,headers:{"retry-after":"0.001"}});
   }
-  const value={normal:"sample",blank:"",nil:null,false:false,number:42,array:["a","b"],object:{a:true}}[name];
+  const value={normal:"sample",redirect303:"sample",redirect307:"sample",unicode:"Équipe 東京 🛰️",padded:"  Sample \u00a0",blank:"",nil:null,false:false,number:42,array:["a","b"],object:{a:true}}[name];
   const json=(data:unknown)=>new Response((name==="bom"?"\ufeff":"")+JSON.stringify(data),{headers:{"content-type":"application/json"}});
   if(service==="falco"){
     const organizations={noOrg:[],otherOrg:[{id:"different"}],nullOrg:[null],noOrgs:undefined,badOrgs:{},nullOrgs:null};
@@ -133,9 +139,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json({email:value,account_type:{".tag":value}});
 }});
 const hub="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"fixture"})).toString("base64url")+".demo";
-const reference=["bun","--preload","./tests/account-status-preload.ts","../src/index.ts"];
-const probe=[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"];
-const fixture={...env,JEV_FIXTURE:server.url.origin+"/v1/systemone",HF_TEST_ORIGIN:server.url.origin,
+const command=(native:boolean,args:string[]=[])=>providerCli(native,args,"status::comparison::probe_cli","account-status");
+const fixture=https?env:{...env,JEV_FIXTURE:server.url.origin+"/v1/systemone",HF_TEST_ORIGIN:server.url.origin,
   FALCO_FIXTURE:server.url.origin,PICSI_FIXTURE:server.url.origin,STATUS_PORT:String(server.port),
   SLACK_FIXTURE:server.url.origin,SPOTIFY_AUTH_FIXTURE:server.url.origin,REVOLUT_FIXTURE:server.url.origin};
 function dashboard(cmd:string[]){
@@ -163,6 +168,18 @@ function dashboard(cmd:string[]){
         if(!["expired","legacy","numericYear","invalidSession","nullToken","absentToken"].includes(name)){
           assert(result.calls.length>0,id+" "+name);
         }
+        if(name.startsWith("redirect")&&id==="picsi"){
+          // Picsi refuses redirects for authenticated API calls.
+          assert.equal(result.calls.length,1);
+          assert.equal(result.value.status,"invalid");
+        }else if(name.startsWith("redirect")){
+          const [first,second]=result.calls;
+          assert.equal(result.calls.length,2,id+" "+name);
+          assert.equal(second[1],first[1].split("?")[0]+"?follow=1");
+          assert.equal(second[0],name==="redirect303"?"GET":first[0]);
+          assert.equal(second[2],name==="redirect303"?"":first[2]);
+          assert.deepEqual(second.slice(3),first.slice(3));
+        }
         individual.push(result);
       }
     }
@@ -173,18 +190,20 @@ try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
   writeFileSync(vault,await encryptVault(JSON.stringify({version:1,config,credentials}),phrase));
+  const initial=readFileSync(vault);
   let count=0;
   for(const remote of [false,true])for(const flags of [["--json"],[],["--no-test","--json"]]){
     const args=["status",...flags];
     async function run(native:boolean){
       calls=[];
-      const cmd=native?probe:[...reference,...args];
-      const child=Bun.spawn(cmd,{env:{...fixture,AGENTIO_TOKEN:remote?hub:"",STATUS_ARGS:JSON.stringify(args)},
+      const cmd=command(native,args);
+      const child=Bun.spawn(cmd,{env:{...fixture,AGENTIO_TOKEN:remote?hub:"",...(native&&!https?{STATUS_ARGS:JSON.stringify(args)}:{})},
         stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
       const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
-      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       assert.equal(code,0,err);
       assert(!(out+err).includes("synthetic-")&&!(out+err).includes(hub));
+      assert.deepEqual(readFileSync(vault),initial,"status changed the vault");
       return {out,err,calls};
     }
     const expected=await run(false),actual=await run(true);
@@ -208,8 +227,10 @@ try{
     count+=profiles.length;
   }
   console.log(count+" local and hub account status rows matched for "+services.join(", "));
-  const expected=await dashboard(reference);
-  const actual=await dashboard(probe);
+  const expected=await dashboard(command(false));
+  assert.deepEqual(readFileSync(vault),initial,"Bun dashboard changed the vault");
+  const actual=await dashboard(command(true));
+  assert.deepEqual(readFileSync(vault),initial,"Rust dashboard changed the vault");
   // An imported key without the id:secret delimiter has no public identifier.
   // Bun prints its first eight characters. Rust deliberately hides them.
   for(const key of ["skipped","tested"] as const){
