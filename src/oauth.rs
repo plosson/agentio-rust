@@ -736,6 +736,26 @@ pub(crate) fn parse_grant(raw: &str, fields: &[&str]) -> serde_json::Result<serd
     })
 }
 
+// Claude and ChatGPT start with an empty object when parsing fails. A
+// literal JSON null parses successfully and fails on the first field read.
+pub(crate) fn account_tokens(
+    response: &mut ureq::http::Response<ureq::Body>,
+    fields: &[&str],
+    error_field: &str,
+) -> Result<serde_json::Value> {
+    let data = token_json(response, 10 * 1024 * 1024, fields)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if data.is_null() {
+        let field = if response.status().is_success() {
+            "tokens.access_token"
+        } else {
+            error_field
+        };
+        return Err(js_missing_object(Some(&data), field));
+    }
+    Ok(data)
+}
+
 pub(crate) fn token_json(
     response: &mut ureq::http::Response<ureq::Body>,
     limit: u64,

@@ -6,6 +6,8 @@ import {createHash} from "node:crypto";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
 import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/account-auth-"),phrase="temporary account fixture passphrase";
+const opened=home+"/opened";
+writeFileSync(home+"/xdg-open",'#!/bin/sh\nprintf "%s" "$1" > "'+opened+'"\n',{mode:0o700});
 const code="synthetic+code",refresh="synthetic-refresh",old="previous-refresh";
 const jwt=(v:object)=>"fixture."+Buffer.from(JSON.stringify(v)).toString("base64url")+".test";
 const account={"https://api.openai.com/auth":{chatgpt_account_id:"new-id"},email:"new@example.invalid"};
@@ -50,6 +52,7 @@ const provider=Bun.serve({...listener,async fetch(req){
   calls.push({path,method:req.method,accept:req.headers.get("accept"),type,fields});
   if(mode.startsWith("move")&&calls.length===1)return new Response(null,{status:Number(mode.slice(4)),headers:{location:"/next"}});
   if(mode==="echo-form")return Response.json({error_description:"invalid "+encodeURIComponent(fields.code)+" "+verifier},{status:400});
+  if(mode==="null"||mode==="null-error")return Response.json(null,{status:mode==="null"?200:400});
   if(mode==="plain")return new Response("maintenance",{status:503});
   if(mode==="malformed")return new Response("not JSON");
   if(mode==="invalid-byte")return new Response(new Blob(['{"error":"invalid ',new Uint8Array([255]),'"}']),{status:401});
@@ -77,15 +80,41 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   NODE_ENV:"test",ACCOUNT_FIXTURE:provider.url.origin};
 assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
 const vault=readFileSync(home+"/vault.path","utf8").trim();
+// Use the browser-facing callback with the provider's registered redirect.
+// Local setup, local renewal and both hub implementations share this path.
+async function browserCallback(redirect:string){
+  assert.equal(redirect,"http://localhost:1455/auth/callback");
+  const url=new URL(redirect);
+  url.hostname="127.0.0.1";
+  const get=(target:URL)=>fetch(target,{keepalive:false,signal:AbortSignal.timeout(3000)});
+  const unrelated=await get(new URL("/favicon.ico",url));
+  assert.equal(unrelated.status,404);
+  assert.equal(await unrelated.text(),"Not found");
+  url.searchParams.set("state",mode==="callback-state"?"different":state);
+  if(mode==="callback-denied"){
+    url.searchParams.set("error","access_denied");
+    url.searchParams.set("error_description","Cancelled in browser");
+  }else if(mode!=="callback-missing")url.searchParams.set("code",code);
+  const response=await get(url);
+  const html=await response.text();
+  assert.equal(response.status,["callback-state","callback-missing"].includes(mode)?400:200);
+  assert.equal(response.headers.get("content-type"),"text/html");
+  assert(!html.includes(state)&&!html.includes(code));
+  return html;
+}
 async function invoke(native:boolean,args:string[],client:NodeJS.ProcessEnv){
   calls.length=0;challenge=state="";
   const cmd=providerCli(native,args,"oauth::account_cli","account-oauth");
   const start=Date.now();
-  const child=Bun.spawn(cmd,{env:{...client,ACCOUNT_ARGS:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+  rmSync(opened,{force:true});
+  const browser=mode.startsWith("callback-")||mode==="busy"?{PATH:home+":"+client.PATH}:{};
+  const child=Bun.spawn(cmd,{env:{...client,...browser,ACCOUNT_ARGS:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
   let err="",stdout="";
+  let callback:Promise<string>|undefined,authorization="";
   function answer(){
       const address=err.match(/https:\/\/(?:auth.openai.com|claude.com)\/\S+/)?.[0];
       if(state||!address||!(err+stdout).includes(service==="claude"?"Code shown after signing in":"Redirect URL (or code)"))return;
+      authorization=address;
       const params=new URL(address).searchParams;
       state=params.get("state")!;
       challenge=params.get("code_challenge")!;
@@ -93,6 +122,12 @@ async function invoke(native:boolean,args:string[],client:NodeJS.ProcessEnv){
       params.set("state","dynamic");params.set("code_challenge","dynamic");
       params.sort();
       err=err.replace(address,params.toString());
+      if(mode.startsWith("callback-")){
+        if(mode==="callback-closed")child.stdin.end();
+        callback=browserCallback(params.get("redirect_uri")!);
+        callback.catch(()=>child.kill());
+        return;
+      }
       child.stdin.write(code+(service==="claude"?"#"+state:"")+"\n");
       child.stdin.end();
   }
@@ -109,17 +144,22 @@ async function invoke(native:boolean,args:string[],client:NodeJS.ProcessEnv){
     }
   })();
   const [status]=await Promise.all([child.exited,output,stderr]);
+  const html=await callback;
+  if(mode.startsWith("callback-")&&!args.includes("--no-browser")){
+    assert(authorization);
+    assert.equal(readFileSync(opened,"utf8"),authorization);
+  }else assert(!existsSync(opened));
   assert(status!==null&&status>=0&&status<128,"unexpected exit "+status+" "+err);
   const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
   assert(out!==undefined);
   for(const secret of [token,code,encodeURIComponent(code),old,refresh,"sk-ant-oat-fixture"])assert(!(out+err).includes(secret));
   if(client.AGENTIO_TOKEN)assert(!(out+err).includes(client.AGENTIO_TOKEN));
-  return {out,err,status,start};
+  return {out,err,status,start,html};
 }
 async function add(native:boolean,seed:string){
   writeFileSync(vault,seed);
   const args=[service,"profile","add","--method",service==="claude"?"account":"chatgpt","--model","model","--profile","new","--read-only"];
-  const {out,err,status,start}=await invoke(native,args,{...env,AGENTIO_TOKEN:""});
+  const {out,err,status,start,html}=await invoke(native,args,{...env,AGENTIO_TOKEN:""});
   const after=readFileSync(vault,"utf8");
   if(status!==0)assert.equal(after,seed);
   const data=JSON.parse(await decryptVault(after,phrase));
@@ -133,14 +173,14 @@ async function add(native:boolean,seed:string){
       delete grant.expiresAt;
     }
   }
-  return {out,err,status,calls:calls.slice(),grant,profiles:data.config.profiles[service]};
+  return {out,err,status,html,calls:calls.slice(),grant,profiles:data.config.profiles[service]};
 }
 async function run(native:boolean,seed:string,renew:boolean){
   writeFileSync(vault,seed);
   const hub=mode.startsWith("hub-");
   written=null;
   const args=renew?["profile","reauth",service,"demo","--no-browser"]:["status","--json"];
-  const {out,err,status,start}=await invoke(native,args,{...env,AGENTIO_TOKEN:hub?token:""});
+  const {out,err,status,start,html}=await invoke(native,args,{...env,AGENTIO_TOKEN:hub?token:""});
   const after=readFileSync(vault,"utf8");
   const data=JSON.parse(await decryptVault(after,phrase));
   if(hub){
@@ -156,7 +196,7 @@ async function run(native:boolean,seed:string,renew:boolean){
       delete grant.expiresAt;
     }
   }
-  return {out,err,status,calls:calls.slice(),changed:after!==seed,grant,profiles:data.config.profiles[service]};
+  return {out,err,status,html,calls:calls.slice(),changed:after!==seed,grant,profiles:data.config.profiles[service]};
 }
 try{
   for(service of ["claude","chatgpt"]){
@@ -164,14 +204,33 @@ try{
       ...service==="chatgpt"?{kind:"chatgpt",accessToken:"old-access",accountId:"old-id"}:{kind:"account",token:"sk-ant-oat-old"}};
     const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{[service]:[{name:"demo",readOnly:true,description:"keep"}]}},
       credentials:{[service]:{demo:original}}}),phrase);
-    for(mode of ["ok","empty-email","numeric-email","bad-email","omit","wide","400"]){
+    for(mode of ["ok","empty-email","numeric-email","bad-email","omit","wide","400","null","null-error"]){
       const expected=await add(false,seed);
-      assert.equal(expected.status===0,!(["omit","400"].includes(mode)||service==="claude"&&mode==="bad-email"),expected.err);
+      assert.equal(expected.status===0,!(["omit","400","null","null-error"].includes(mode)||service==="claude"&&mode==="bad-email"),expected.err);
       assert.deepEqual(await add(true,seed),expected,service+" setup "+mode);
       count++;
     }
     mode="truncated";
     assert.notEqual((await add(true,seed)).status,0);
+    if(service==="chatgpt"){
+      for(mode of ["callback-ok","callback-closed","callback-denied","callback-missing","callback-state","busy"]){
+        const busy=mode==="busy"?Bun.serve({hostname:"127.0.0.1",port:1455,fetch(){return new Response("occupied")}}):null;
+        try{
+          for(const renew of [false,true]){
+            const attempt=(native:boolean)=>renew?run(native,seed,true):add(native,seed);
+            const expected=await attempt(false),actual=await attempt(true);
+            assert.deepEqual(actual,expected,mode+" "+(renew?"reauth":"setup"));
+            const success=["callback-ok","callback-closed"].includes(mode);
+            assert.equal(actual.status===0,success,actual.err);
+            assert.equal(actual.calls.length,success?1:0);
+            if(mode==="busy")assert.match(actual.err,/needs port 1455/);
+            else assert(actual.html);
+            if(!success)assert.equal(readFileSync(vault,"utf8"),seed);
+            count++;
+          }
+        }finally{busy?.stop(true)}
+      }
+    }
     // Imported vaults can hold JSON values outside the current model type.
     // Renewal copies truthy settings without converting them to strings.
     for(const model of [42,["legacy"],{name:"custom"},false,0,""]){
@@ -191,7 +250,7 @@ try{
     assert(!failure.changed&&failure.status!==0);
     assert.match(failure.err,/invalid \[token\] \[token\]/);
     for(const renew of [true,false]){
-      for(mode of [...service==="chatgpt"?["nested-claims"]:[],...renew?["hub-ok","hub-reader","hub-deleted","hub-denied","hub-legacy"]:[],"wide","extra-token-data","ok","bom","omit","move301","move302","move307","move308","move303","invalid-byte","malformed","plain","400","401","429","503"]){
+      for(mode of [...service==="chatgpt"?["nested-claims"]:[],...renew?["hub-ok","hub-reader","hub-deleted","hub-denied","hub-legacy"]:[],"null","null-error","wide","extra-token-data","ok","bom","omit","move301","move302","move307","move308","move303","invalid-byte","malformed","plain","400","401","429","503"]){
         const expected=await run(false,seed,renew),actual=await run(true,seed,renew);
         try{
           assert(expected.calls.length>0);
@@ -230,15 +289,21 @@ async function compareHubs(){
       const results=[];
       for(service of services){
         // A failed exchange must leave the expired grant intact for retry.
-        for(mode of ["400","omit","ok"]){
-          const {out,err,status,start}=await invoke(native,["profile","reauth",service,"demo","--no-browser"],client);
-          assert.equal(status===0,mode==="ok",service+" "+mode+" "+err);
-          assert.equal(calls.length,1);
-          assert.equal(calls[0].fields.grant_type,"authorization_code");
+        for(mode of ["400","omit",...(service==="chatgpt"?["callback-denied","callback-ok"]:[]),"ok"]){
+          const {out,err,status,start,html}=await invoke(native,["profile","reauth",service,"demo","--no-browser"],client);
+          const success=mode==="ok"||mode==="callback-ok";
+          assert.equal(status===0,success,service+" "+mode+" "+err);
+          if(mode==="callback-denied"){
+            assert.equal(calls.length,0);
+            assert(html?.includes("Authorization Failed"));
+          }else{
+            assert.equal(calls.length,1);
+            assert.equal(calls[0].fields.grant_type,"authorization_code");
+          }
           const data=JSON.parse(await decryptVault(readFileSync(file,"utf8"),phrase));
           assert.deepEqual(data.config.profiles[service],profiles[service]);
           const grant=data.credentials[service].demo;
-          if(mode!=="ok")assert.deepEqual(grant,credentials[service].demo);
+          if(!success)assert.deepEqual(grant,credentials[service].demo);
           else{
             assert(err.includes("Stored on the vault hub at "+url));
             assert.equal(grant.refreshToken,refresh);
@@ -256,7 +321,7 @@ async function compareHubs(){
               delete grant.expiresAt;
             }
           }
-          results.push({service,mode,status,out,err:err.replaceAll(url,"HUB"),grant,request:calls[0]});
+          results.push({service,mode,status,html,out,err:err.replaceAll(url,"HUB"),grant,request:calls[0]});
         }
       }
       const response=await fetch(base+"status?test=false",{headers:{cookie}});
@@ -273,5 +338,5 @@ async function compareHubs(){
     const actual=await exercise(daemon,native);
     for(const [index,result] of actual.entries())assert.deepEqual(result,expected[index]);
   }
-  console.log("24 Claude and ChatGPT renewals matched across both clients and hubs");
+  console.log(expected.length*4,"Claude and ChatGPT renewals matched across both clients and hubs");
 }
