@@ -7,7 +7,8 @@ type Run=(args:string[],scenario:string,input:string,native:boolean,env:NodeJS.P
   Promise<{code:number|null,out:string,err:string,calls:any[],saved:unknown[]}>;
 type Case=[string[],string?,string?];
 
-export async function compareSlackHubs(home:string,folder:string,run:Run){
+export async function compareSlackHubs(home:string,folder:string,run:Run,
+  local?:(args:string[],scenario:string,ok:boolean,profile:string,input:string)=>Promise<void>){
   const range=["--since","2024-01-01","--until","2024-01-02","--include-public","--json"];
   const download=["download","F000001","--json","--out",folder];
   const attachments=["attachments",...range,"--out",folder];
@@ -31,6 +32,13 @@ export async function compareSlackHubs(home:string,folder:string,run:Run){
   ];
   const names=catalog.docs.commands.filter(c=>c.group==="service"&&c.command.startsWith("agentio slack ")).map(c=>c.command);
   assert.deepEqual([...reads,...writes].map(([args])=>names.find(n=>("agentio slack "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
+  if(local){
+    for(const [args,scenario="",input=""] of [...reads,...writes]){
+      await local(args,scenario,true,"demo",input);
+    }
+    await local(["send","Hello"],"",true,"hook","");
+    console.log("Matched all 24 Slack commands locally and an additional webhook send");
+  }
   let count=0;
   for(const [index,daemon] of [["bun","../src/index.ts"],["./target/release/agentio"]].entries()){
     const client=home+"/client-"+index;

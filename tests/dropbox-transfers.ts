@@ -5,7 +5,9 @@ import {encryptVault} from "../../src/vault/crypto";
 import catalog from "../catalog.json";
 import {withDashboard} from "./with-dashboard";
 
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const https=process.argv.includes("--https");
+assert(existsSync("/.dockerenv")&&(https||process.env.RUST_TEST_BIN));
+const tls=https?{key:Bun.file(process.env.HOME+"/server.key"),cert:Bun.file(process.env.HOME+"/server.pem")}:undefined;
 const home=mkdtempSync("/tmp/dbx-files-"),phrase="temporary Dropbox fixture passphrase";
 const payload=randomBytes(128*1024+53),input=home+"/input.bin",output=home+"/output.bin";
 const folder="/Équipe",file=folder+"/notes 🌲.bin",copy=folder+"/copy.bin",moved=folder+"/final.bin";
@@ -22,8 +24,10 @@ function metadata(path:string){
   return {".tag":path===folder?"folder":"file",name:path.split("/").at(-1),id:"id:5",path_display:path,
     size:files.get(path)?.length,rev:"rev1",server_modified:"2026-03-01T10:00:00Z"};
 }
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const route=new URL(req.url).pathname;
+const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,tls,async fetch(req){
+  const u=new URL(req.url);
+  if(https)assert(["api.dropboxapi.com","content.dropboxapi.com"].includes(u.hostname));
+  const route=(u.hostname==="content.dropboxapi.com"?"/content":"")+u.pathname;
   const header=req.headers.get("Dropbox-API-Arg");
   const args=header?JSON.parse(header):await req.json();
   const data=header?Buffer.from(await req.arrayBuffer()):null;
@@ -87,12 +91,12 @@ async function exercise(daemon:string[]|null,native:boolean){
     const results=[];
     async function invoke(step:string[],profile:string,success=true,answer=""){
       const args=["dropbox",...step,"--profile",profile];
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::signin_cli","--ignored","--nocapture"]:
+      const cmd=https?[...clients[Number(native)],...args]:native?[process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::signin_cli","--ignored","--nocapture"]:
         ["bun","--preload","./tests/dropbox-signin-preload.ts","../src/index.ts",...args];
-      const child=Bun.spawn(cmd,{env:{...client,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:server.url.origin,
+      const child=Bun.spawn(cmd,{env:https?client:{...client,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:server.url.origin,
         DROPBOX_HUB_FIXTURE:url},stdout:"pipe",stderr:"pipe",stdin:answer?Buffer.from(answer):"ignore",timeout:12000});
       const [code,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       assert(![token,"fixture-reader","fixture-writer","fixture-renew"].some(v=>v&&(stdout+err).includes(v)));
       assert.equal(code===0,success,args.join(" ")+" "+out+err);
       for(const call of calls)assert.equal(call[2],"Bearer fixture-"+profile);

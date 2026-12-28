@@ -6,7 +6,11 @@ for flags in /sys/class/net/*/flags; do
     test "$(( $(cat "$flags") & 1 ))" = 0
 done
 hosts=api.spotify.com
-if [ "$#" -gt 0 ]; then
+if [ "${1:-}" = slack ]; then
+    hosts="slack.com files.slack.com hooks.slack.com cdn.example.test"
+elif [ "${1:-}" = dropbox ]; then
+    hosts="api.dropboxapi.com content.dropboxapi.com"
+elif [ "$#" -gt 0 ]; then
     hosts=
     for service in www chat people gmail tasks docs sheets slides script; do
         hosts="$hosts $service.googleapis.com"
@@ -30,6 +34,13 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 echo "subjectAltName=$san" > "$dir/server.ext"
 openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
     -CAcreateserial -days 1 -extfile "$dir/server.ext" -out "$dir/server.pem"
+if [ "${1:-}" = slack ]; then
+    bun tests/slack.ts --hubs --https
+    exit
+elif [ "${1:-}" = dropbox ]; then
+    bun tests/dropbox-transfers.ts --https
+    exit
+fi
 if [ "$#" -gt 0 ]; then
     # Chromium runs as root only inside this offline disposable container.
     test ! -e /usr/bin/google-chrome

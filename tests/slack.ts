@@ -4,7 +4,9 @@ import {brotliCompressSync,deflateRawSync,deflateSync,gzipSync} from "node:zlib"
 import {messageDates,invalidMessageDates} from "./message-dates";
 import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const https=process.argv.includes("--https");
+assert(existsSync("/.dockerenv")&&(https?process.argv.includes("--hubs"):process.env.RUST_TEST_BIN));
+const tls=https?{key:Bun.file(process.env.HOME+"/server.key"),cert:Bun.file(process.env.HOME+"/server.pem")}:undefined;
 const home=mkdtempSync("/tmp/slack-"),token="xoxp-synthetic-slack",webhookUrl="https://hooks.slack.com/services/fixture/secret";
 const importedToken=token+"-éÿ";
 let expectedToken=token;
@@ -38,7 +40,7 @@ function encoded(req:Request,data:Uint8Array,type:string) {
   const compress=({zstd:Bun.zstdCompressSync,gzip:gzipSync,deflate:deflateSync,raw:deflateRawSync,br:brotliCompressSync} as const)[codec];
   return new Response(compress(data),{headers:{"content-encoding":codec==="raw"?"deflate":codec,"content-type":type}});
 }
-const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+function storage(req:Request){
   const u=new URL(req.url);
   calls.push(["cdn",u.pathname+u.search,req.headers.has("authorization")]);
   if(req.headers.has("authorization"))return new Response(null,{status:403});
@@ -46,12 +48,13 @@ const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(mode==="api-cross")return Response.json({ok:true,members:users});
   if(mode==="cdn-chain"&&u.pathname==="/signed")return new Response(null,{status:307,headers:{location:"/finished"}});
   if(mode==="cdn-return"){
-    const location=native?"https://files.slack.com/returned":server.url.origin+"/storage/returned";
+    const location=(native||https)?"https://files.slack.com/returned":server.url.origin+"/storage/returned";
     return new Response(null,{status:303,headers:{location}});
   }
   if(mode==="cdn-denied")return new Response(null,{status:403});
   return new Response(new Uint8Array([0,8,7,128]));
-}});
+}
+const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch:storage});
 // Deliver headers and part of the promised body before closing the socket.
 const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
   data(socket,data){
@@ -67,8 +70,16 @@ const apiCut=await interruptedProvider(async req=>{
   calls.push([new URL(req.url).pathname,req.method,await req.text()]);
   return {status:200,chunked:mode.endsWith(":chunked"),data:{ok:true,channel:"C01",ts:"171.123"}};
 });
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const method=new URL(req.url).pathname.replace("/api/",""),hook=method==="/webhook";
+const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,tls,async fetch(req){
+  const u=new URL(req.url);
+  if(https&&u.hostname==="cdn.example.test")return storage(req);
+  let path=u.pathname;
+  if(https){
+    if(u.hostname==="files.slack.com")path="/storage"+path;
+    else if(u.href===webhookUrl)path="/webhook";
+    else assert(u.hostname==="slack.com"&&path.startsWith("/api/"));
+  }
+  const method=path.replace("/api/",""),hook=method==="/webhook";
   if(method==="/storage/returned"){
     calls.push(["return",req.headers.has("authorization")]);
     if(req.headers.has("authorization"))return new Response(null,{status:403});
@@ -84,11 +95,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       if(hop<24)return new Response(null,{status:307,headers:{location:String(hop+1)}});
     }
     if(mode==="cut"){
-      const origin=native?"https://cdn.example.test":"http://localhost:"+interrupted.port;
+      const origin=(native||https)?"https://cdn.example.test":"http://localhost:"+interrupted.port;
       return new Response(null,{status:302,headers:{location:origin+"/cut"}});
     }
     if(mode.startsWith("cdn")){
-      const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
+      const origin=(native||https)?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
       return new Response(null,{status:302,headers:{location:origin+"/signed?file=letter%20one"}});
     }
     if(mode==="html-invalid")return new Response(new Blob(["<div class=quip-canvas-content><p>A",new Uint8Array([255]),"B</p></div>"]),{headers:{"content-type":"text/html"}});
@@ -169,7 +180,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(mode==="deep-receipt")return ok({channel:"C01",ts:"171.123",extra:nestedMetadata});
   if(mode==="api-cross"){
-    const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
+    const origin=(native||https)?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
     return new Response(null,{status:303,headers:{location:origin+"/users"}});
   }
   if(mode.startsWith("api-move:")){
@@ -379,9 +390,9 @@ async function run(args:string[],input:string,rust:boolean,channel?:string,env=p
     writeFileSync(output,"old",{mode:0o640});
     return statSync(output);
   })():undefined;
-  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
+  const cmd=https?[...(rust?["./target/release/agentio"]:["bun","../src/index.ts"]),...args]:rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
+  const child=Bun.spawn(cmd,{env:https?env:{...env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
     SLACK_FILES_FIXTURE:mode==="cut-canvas"?"http://127.0.0.1:"+interrupted.port:undefined,
     SLACK_CDN_FIXTURE:mode==="cut"?"http://127.0.0.1:"+interrupted.port:cdn.url.origin},
     stdin:channel!==undefined?"pipe":input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
@@ -419,7 +430,7 @@ async function run(args:string[],input:string,rust:boolean,channel?:string,env=p
     err=err.split("\n").sort().join("\n");
     if(!args.includes("--dry-run"))assert.equal(peak,4);
   }
-  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+  const out=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&![token,webhookUrl].some(s=>out.includes(s)||err.includes(s)),err);
   return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).sort().map(p=>{
     const file=folder+"/"+p,stat=statSync(file);
@@ -440,7 +451,7 @@ if(process.argv.includes("--hubs")){
     await compareSlackHubs(home,folder,async(args,scenario,input,native,env)=>{
       mode=scenario;
       return run(args,input,native,undefined,env);
-    });
+    },https?compare:undefined);
   }finally{
     apiCut.stop();
     interrupted.stop(true);

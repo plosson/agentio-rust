@@ -60,6 +60,11 @@ run_dev bun tests/notifications.ts
 run_dev bun tests/rss.ts
 docker run --network none --rm --add-host api.spotify.com:127.0.0.1 --add-host wrong.test:127.0.0.1 \
   "$image_prefix:dev" sh tests/private-ca.sh
+docker run --network none --rm --add-host slack.com:127.0.0.1 --add-host files.slack.com:127.0.0.1 \
+  --add-host hooks.slack.com:127.0.0.1 --add-host cdn.example.test:127.0.0.1 \
+  "$image_prefix:dev" sh tests/private-ca.sh slack
+docker run --network none --rm --add-host api.dropboxapi.com:127.0.0.1 --add-host content.dropboxapi.com:127.0.0.1 \
+  "$image_prefix:dev" sh tests/private-ca.sh dropbox
 run_dev bun tests/ask-setup.ts
 run_dev bun tests/native-prompts.ts
 run_dev bun tests/ask-tools.ts
