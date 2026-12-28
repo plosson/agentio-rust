@@ -137,10 +137,13 @@ fn credentials(tokens: &Value, previous: &Value) -> Result<Value> {
             "OpenAI answered without an access token".into(),
         ));
     }
-    let refresh = tokens["refresh_token"]
-        .as_str()
-        .unwrap_or_else(|| text(previous, "refreshToken"));
-    if refresh.is_empty() {
+    // Only an absent or null replacement retains the previous grant.
+    // As in the Bun lifecycle, only strings are eligible for later refresh.
+    let refresh = tokens
+        .get("refresh_token")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&previous["refreshToken"]);
+    if !js_truthy(refresh) {
         return Err(Error(
             "API_ERROR",
             "OpenAI answered without a refresh token".into(),
@@ -165,7 +168,7 @@ fn credentials(tokens: &Value, previous: &Value) -> Result<Value> {
     let mut c = previous.clone();
     c["kind"] = "chatgpt".into();
     c["accessToken"] = access.into();
-    c["refreshToken"] = refresh.into();
+    c["refreshToken"] = refresh.clone();
     c["expiresAt"] = expires;
     c["accountId"] = account.into();
     if let Some(id) = id {

@@ -37,7 +37,7 @@ fn credentials(mut c: Value, v: &Value, now: i64) -> Result<Value> {
     if !v["refresh_token"].is_null() {
         c["refreshToken"] = v["refresh_token"].clone()
     }
-    if text(&c, "refreshToken").is_empty() {
+    if !js_truthy(&c["refreshToken"]) {
         return Err(Error(
             "API_ERROR",
             "Claude answered without a refresh token".into(),

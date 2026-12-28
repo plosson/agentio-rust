@@ -59,7 +59,7 @@ const provider=Bun.serve({...listener,async fetch(req){
   if(Number(mode))return Response.json({error_description:"invalid "+(fields.code??fields.refresh_token)},{status:Number(mode)});
   const tokens:any=service==="claude"?{access_token:"sk-ant-oat-fixture",expires_in:3600}:{access_token:jwt({exp:2100000000})};
   if(mode!=="omit"){
-    tokens.refresh_token=refresh;
+    tokens.refresh_token=mode==="typed-refresh"?[refresh]:mode==="false-refresh"?false:refresh;
     const email=mode==="empty-email"?"":mode==="numeric-email"?42:mode==="bad-email"?{toString:null}:account.email;
     if(service==="claude")tokens.account={email_address:email};
     else tokens.id_token=jwt({...account,email});
@@ -289,9 +289,9 @@ async function compareHubs(){
       const results=[];
       for(service of services){
         // A failed exchange must leave the expired grant intact for retry.
-        for(mode of ["400","omit",...(service==="chatgpt"?["callback-denied","callback-ok"]:[]),"ok"]){
+        for(mode of ["400","omit","false-refresh",...(service==="chatgpt"?["callback-denied","callback-ok"]:[]),"typed-refresh","ok"]){
           const {out,err,status,start,html}=await invoke(native,["profile","reauth",service,"demo","--no-browser"],client);
-          const success=mode==="ok"||mode==="callback-ok";
+          const success=["ok","callback-ok","typed-refresh"].includes(mode);
           assert.equal(status===0,success,service+" "+mode+" "+err);
           if(mode==="callback-denied"){
             assert.equal(calls.length,0);
@@ -306,7 +306,7 @@ async function compareHubs(){
           if(!success)assert.deepEqual(grant,credentials[service].demo);
           else{
             assert(err.includes("Stored on the vault hub at "+url));
-            assert.equal(grant.refreshToken,refresh);
+            assert.deepEqual(grant.refreshToken,mode==="typed-refresh"?[refresh]:refresh);
             assert.deepEqual(grant.model,["legacy"]);
             assert.equal(grant.email,account.email);
             const response=await fetch(url+"/v1/profiles/"+service+"/demo/credentials?refresh=false",

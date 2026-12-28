@@ -1,7 +1,7 @@
 import {strict as assert} from "node:assert";
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
-import {withDashboard} from "./with-dashboard";
+import {withDashboard,keepalivePass} from "./with-dashboard";
 
 import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/google-dashboard-"),phrase="temporary dashboard fixture";
@@ -125,38 +125,7 @@ try{
   const initial=await encryptVault(JSON.stringify(background),phrase);
   async function keepalive(native:boolean,locked:boolean){
     calls=[];
-    const args=["daemon","start","--json","--host","127.0.0.1","--port","0"];
-    const harness=native&&!https;
-    const child=Bun.spawn(command(native,args),{
-      env:{...env,AGENTIO_KEEPALIVE_HOURS:"1",AGENTIO_PASSPHRASE:locked||harness?"":phrase,
-        ...(harness?{STATUS_DAEMON_PASSWORD:locked?"":phrase,STATUS_ARGS:JSON.stringify(args)}:{})},
-      stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:30000});
-    let logs="";
-    const drain=(async()=>{for await(const chunk of child.stderr)logs+=Buffer.from(chunk).toString()})();
-    try{
-      const reader=child.stdout.getReader();
-      let output="";
-      const marker=harness?"BEGIN OUTPUT\n":"";
-      while(!output.includes(marker)||!output.slice(output.indexOf(marker)+marker.length).includes("\n")){
-        const {value,done}=await reader.read();
-        assert(!done,logs);
-        output+=Buffer.from(value).toString();
-      }
-      const ready=JSON.parse(output.slice(output.indexOf(marker)+marker.length).split("\n")[0]);
-      assert.equal(ready.locked,locked,JSON.stringify({native,locked,logs}));
-      if(locked){
-        assert.deepEqual(calls,[]);
-        const res=await fetch(ready.url+"/ui/api/unlock",{method:"POST",headers:{"content-type":"application/json"},
-          body:JSON.stringify({passphrase:phrase}),signal:AbortSignal.timeout(6000)});
-        assert.equal(res.status,200);
-      }
-      for(let n=0;n<400&&!logs.includes("keepalive outcome=pass");n++)await Bun.sleep(50);
-      assert.match(logs,/keepalive outcome=pass/);
-    }finally{
-      child.kill();
-      await child.exited;
-      await drain;
-    }
+    const logs=await keepalivePass(command(native),env,locked,()=>assert.deepEqual(calls,[]));
     assert(!/refresh-g|new-g|old-g|test-secret/.test(logs));
     const events=logs.match(/keepalive (?:profile|outcome)=.*/g);
     const saved=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),phrase));
