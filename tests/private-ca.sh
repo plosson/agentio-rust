@@ -38,6 +38,10 @@ openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
     -CAcreateserial -days 1 -extfile "$dir/server.ext" -out "$dir/server.pem"
 if [ "${1:-}" = provider ]; then
     bun "tests/$2.ts" --https
+    if [ "$2" = google-dashboard ]; then
+        bun tests/google-renewal.ts --https
+        bun tests/google-hub-renewal.ts --https
+    fi
     if [ "$2" = github-signin ]; then bun tests/github-bulk-renewal.ts --https; fi
     exit
 elif [ "${1:-}" = slack ]; then

@@ -1,13 +1,20 @@
 import {strict as assert} from "node:assert";
-import {existsSync,readFileSync,writeFileSync} from "node:fs";
+import {readFileSync,writeFileSync} from "node:fs";
 import {decryptVault} from "../../src/vault/crypto";
+
+import {https} from "./provider-https";
+
+export function googleCli(native:boolean,args:string[]){
+  if(!native)return ["bun","--preload",https?"./tests/google-registration.ts":"./tests/google-oauth-preload.ts","../src/index.ts",...args];
+  return https?["./target/release/agentio",...args]:
+    [process.env.RUST_TEST_BIN!,"--exact","google::comparison::renewal_cli","--ignored","--nocapture"];
+}
 
 // Use the published redirect, including the state supplied by each CLI.
 // Only the provider endpoints are simulated. The callback listener, profile
 // selection and encrypted vault are the ones used by the command.
 export async function terminalGoogle(id:string,env:Record<string,string>,vault:string,seed:string,
   code:string,begin:(renew:boolean)=>string[]){
-  assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
   const name="replacement@example.org";
   const drive=id==="gdrive",chat=id==="gchat";
   async function flow(native:boolean,full:boolean){
@@ -16,8 +23,7 @@ export async function terminalGoogle(id:string,env:Record<string,string>,vault:s
     let priorScope="";
     for(const renew of [false,true]){
       const args=renew?["profile","reauth",id,name,"--no-browser"]:[id,"profile","add"];
-      const cmd=native?process.env.RUST_TEST_BIN+" --exact google::comparison::renewal_cli --ignored --nocapture":
-        "bun --preload ./tests/google-oauth-preload.ts ../src/index.ts "+args.join(" ");
+      const cmd=googleCli(native,args).join(" ");
       const requests=begin(renew);
       const child=Bun.spawn(["script","-qec",cmd,"/dev/null"],{
         env:{...env,TERM:"xterm",GOOGLE_ARGS:JSON.stringify(args),GOOGLE_CHAT_SETUP:chat&&!renew?"1":"0"},

@@ -1,3 +1,4 @@
+import {googleCli} from "./google-terminal";
 import {strict as assert} from "node:assert";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
@@ -6,7 +7,7 @@ import {networkInterfaces} from "node:os";
 import {createInterface} from "node:readline";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 
-assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
+import {https,listener} from "./provider-https";
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const rust=["./target/release/agentio"], bun=["bun","../src/index.ts"];
 const phrase="temporary hub renewal fixture";
@@ -17,7 +18,7 @@ const cases=[];
 for(const id of services){
   credentials[id]={};
   profiles[id]=[];
-  for(const name of ["renew","typed",...(["gmail","gdrive","gchat"].includes(id)?["denied","deleted","no-refresh","edited"]:[])]){
+  for(const name of ["renew","typed",...(["gmail","gdrive","gchat"].includes(id)?["denied","deleted","no-refresh","edited","invalid-email","extra-data"]:[])]){
     profiles[id].push({name,readOnly:true,description:"Owner settings",custom:id});
     credentials[id][name]={custom:42,email:"old@example.org",scope:"old",
       ...(id==="gdrive"?{accessLevel:"full"}:id==="gchat"?{type:"oauth"}:{}),
@@ -47,7 +48,7 @@ async function exercise(server:string[],native:boolean){
     const headers={authorization:"Bearer "+token};
     let scenario="",path="",service="";
     const calls:string[]=[];
-    provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+    provider=Bun.serve({...listener,async fetch(req){
       const endpoint=new URL(req.url).pathname;
       calls.push(endpoint);
       if(endpoint==="/token"){
@@ -71,10 +72,12 @@ async function exercise(server:string[],native:boolean){
       }
       assert.equal(endpoint,"/oauth2/v2/userinfo");
       assert.equal(req.headers.get("authorization"),scenario==="typed"?"Bearer 12345":"Bearer new-access");
+      if(scenario==="invalid-email")return Response.json({email:{toString:false}});
+      if(scenario==="extra-data")return new Response('{"extra":1e400,"email":"renewed@example.org"}');
       return Response.json({email:"renewed@example.org"});
     }});
     const clientEnv={...env,AGENTIO_PASSPHRASE:"",AGENTIO_TOKEN:token,HOME:home+"/client",AGENTIO_HOME:home+"/client",
-      AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",GOOGLE_FIXTURE:provider.url.origin};
+      AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",...(https?{}:{GOOGLE_FIXTURE:provider.url.origin})};
     const results=[];
     for(const {id,name} of cases){
       scenario=name;
@@ -82,8 +85,7 @@ async function exercise(server:string[],native:boolean){
       path=url+"/v1/profiles/"+id+"/"+name;
       calls.length=0;
       const args=["profile","reauth",id,name,"--no-browser"];
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","google::comparison::renewal_cli","--ignored","--nocapture"]:
-        ["bun","--preload","./tests/google-oauth-preload.ts","../src/index.ts",...args];
+      const cmd=googleCli(native,args);
       const child=Bun.spawn(cmd,{env:{...clientEnv,GOOGLE_ARGS:JSON.stringify(args)},stdin:Buffer.from("test-code\n"),
         stdout:"pipe",stderr:"pipe",timeout:15000});
       const [code,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -95,11 +97,11 @@ async function exercise(server:string[],native:boolean){
       if(id==="gdrive")assert(scope.split(" ").includes("https://www.googleapis.com/auth/drive"));
       const err=stderr.replace(auth,"AUTH-URL").replaceAll(url,"HUB");
       assert.deepEqual(calls,name==="denied"?["/token"]:["/token","/oauth2/v2/userinfo"],err);
-      const success=["renew","typed","no-refresh","edited"].includes(name);
+      const success=["renew","typed","no-refresh","edited","extra-data"].includes(name);
       assert.equal(code===0,success,err);
       if(name==="deleted")assert.match(err,/no longer exists/);
       if(success)assert(stderr.includes("Stored on the vault hub at "+url));
-      results.push({id,name,code,scope,err,out:native?stdout.split("BEGIN OUTPUT\n")[1]:stdout});
+      results.push({id,name,code,scope,err,out:native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout});
     }
     const data=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),phrase));
     for(const id of services){
@@ -112,7 +114,8 @@ async function exercise(server:string[],native:boolean){
       const grants=data.credentials[id];
       assert(!Object.hasOwn(grants,"deleted"));
       assert.deepEqual(grants.denied,credentials[id].denied);
-      for(const name of ["renew","typed","no-refresh","edited"]){
+      assert.deepEqual(grants["invalid-email"],credentials[id]["invalid-email"]);
+      for(const name of ["renew","typed","no-refresh","edited","extra-data"]){
         if(!credentials[id][name])continue;
         const grant=grants[name];
         assert.equal(grant.custom,42);

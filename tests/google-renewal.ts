@@ -1,17 +1,17 @@
-import {terminalGoogle} from "./google-terminal";
+import {googleCli,terminalGoogle} from "./google-terminal";
 import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 
-assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
+import {https,listener} from "./provider-https";
 const home=mkdtempSync("/tmp/google-renewal-");
 const phrase="temporary Google renewal passphrase";
 const code="fixture+code/123";
 let scenario="",calls:string[]=[],issued=0,lookup=0;
 const accounts:Record<string,unknown>={"typed-email":{email:["reader",42]},"null-account":null,"empty-email":{email:""},"null-email":{email:null}};
 const errors=["rejected","no-token","no-email","empty-email","null-email","null-account","bad-account","empty-account"];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const path=new URL(req.url).pathname;
   calls.push(path);
   if(path==="/token"){
@@ -54,6 +54,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   assert.equal(req.headers.get("authorization"),scenario==="typed-grant"?"Bearer 12345":"Bearer new-access");
   lookup=Date.now();
   if(scenario==="slow")await Bun.sleep(400);
+  if(scenario==="invalid-email")return Response.json({email:["reader",{toString:null}]});
+  if(scenario==="truncated-account")return new Response(JSON.stringify({email:"reader@example.org",extra:"x".repeat(1024*1024)}).slice(0,-1));
+  if(scenario==="oversized-email")return Response.json({email:"x".repeat(1024*1024)});
+  if(scenario==="wide-account")return Response.json({extra:"x".repeat(1024*1024),email:"replacement@example.org"});
+  if(scenario==="overflow-account")return new Response('{"email":"old@example.org","extra":1e400,"email":"replacement@example.org"}');
   if(scenario==="deep-account")return Response.json({email:"replacement@example.org",extra:nestedMetadata});
   if(scenario==="echo-account")return new Response("new-access");
   if(scenario==="bad-account")return new Response("not JSON");
@@ -63,7 +68,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",
-  GOOGLE_FIXTURE:server.url.origin,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+  ...(https?{}:{GOOGLE_FIXTURE:server.url.origin}),AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
@@ -83,11 +88,10 @@ try{
       const args=add?[id,"profile","add","--read-only","--profile","added"]:["profile","reauth",id,"demo","--no-browser"];
       calls=[];
       writeFileSync(vault,seed);
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","google::comparison::renewal_cli","--ignored","--nocapture"]:
-        ["bun","--preload","./tests/google-oauth-preload.ts","../src/index.ts",...args];
+      const cmd=googleCli(native,args);
       const child=Bun.spawn(cmd,{env:{...env,GOOGLE_ARGS:JSON.stringify(args),GOOGLE_CHAT_SETUP:chatSetup?"1":"0"},stdin:Buffer.from(code+"\n"),stdout:"pipe",stderr:"pipe",timeout:12000});
       const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       const err=stderr.replace(/https:\/\/accounts\.google\.com\/\S+/,"AUTH-URL");
       assert(![code,"test-secret","old-refresh","new-access","new-refresh","probe-access"].some(s=>(out+err).includes(s)));
       const expectedCalls=["/token"];
@@ -102,8 +106,9 @@ try{
       }
       assert.deepEqual(calls,expectedCalls,scenario+" "+err);
       const after=readFileSync(vault,"utf8");
-      if(errors.includes(scenario)||scenario==="echo-account"||["chat-invalid","chat-denied","chat-rejected","chat-no-refresh","chat-short-no-refresh"].includes(scenario)){
-        assert.notEqual(status,0);
+      if(errors.includes(scenario)||["invalid-email","invalid-level","echo-account","truncated-account","oversized-email"].includes(scenario)||["chat-invalid","chat-denied","chat-rejected","chat-no-refresh","chat-short-no-refresh"].includes(scenario)){
+        assert.notEqual(status,0,scenario);
+        if(scenario.startsWith("invalid-"))assert.match(err,/No default value/);
         assert(after===seed,"failed sign-in changed the vault");
         return {status,out,err};
       }
@@ -131,17 +136,22 @@ try{
       return calls=[];
     });
     const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email","deep-account","deep-grant"]:["success","no-refresh"];
-    for(scenario of [...cases,"typed-grant"]){
+    for(scenario of [...cases,"typed-grant","invalid-email","overflow-account","wide-account"]){
       const expected=await run(false);
       assert.deepEqual(await run(true),expected,id+" "+scenario);
       count++;
     }
-    for(scenario of ["success","typed-email",...(id==="gchat"?["chat-denied","chat-invalid","chat-recover","chat-short","chat-no-refresh","chat-rejected","chat-short-no-refresh"]:[])]){
+    for(scenario of ["success","typed-email","invalid-email",...(id==="gchat"?["chat-denied","chat-invalid","chat-recover","chat-short","chat-no-refresh","chat-rejected","chat-short-no-refresh"]:[])]){
       const expected=await run(false,true);
       assert.deepEqual(await run(true,true),expected,id+" add "+scenario);
       count++;
     }
     if(id==="gdrive"){
+      scenario="invalid-level";
+      const invalid=await vaultWith({...original,accessLevel:{toString:null}});
+      const rejected=await run(false,false,invalid);
+      assert.deepEqual(await run(true,false,invalid),rejected);
+      count++;
       scenario="success";
       for(const accessLevel of ["legacy",null]){
         const seed=await vaultWith({...original,accessLevel});
@@ -152,9 +162,10 @@ try{
       }
     }
     if(id==="gmail"){
-      scenario="echo-account";
-      const result=await run(true);
-      assert.match(result.err,/Invalid userinfo response/);
+      for(scenario of ["echo-account","truncated-account","oversized-email"]){
+        const result=await run(true);
+        assert.match(result.err,/Invalid userinfo response/);
+      }
     }
   }
   console.log(terminal+" Google terminal callback and encrypted vault comparisons passed");

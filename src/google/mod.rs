@@ -790,17 +790,20 @@ fn account_email(token: &str) -> Result<Value> {
                 res.status().as_u16()
             )));
         }
-        let bytes = res
-            .body_mut()
-            .with_config()
-            .limit(1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| config("Invalid userinfo response"))?;
+        // Userinfo may include large, unrelated account metadata. Retain
+        // only the email on overflow, still requiring a complete response.
+        let bytes = services::response::read_object(
+            res.body_mut(),
+            1024 * 1024,
+            "Google userinfo",
+            &["email"],
+        )
+        .map_err(|_| config("Invalid userinfo response"))?;
         let raw = services::fetch_text(&bytes);
         let info: Value = if raw.is_empty() {
             Value::Null
         } else {
-            parse_bounded(raw.as_bytes()).map_err(|err| {
+            crate::oauth::parse_grant(&raw, &["email"]).map_err(|err| {
                 // Parsing diagnostics can quote just a prefix of an echoed token.
                 if !safe_message(&raw, token) {
                     return config("Invalid userinfo response");
@@ -999,7 +1002,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
         eprintln!(
             "  Done ({}, {})",
             js_field(&next, "email"),
-            js_field(&next, "accessLevel")
+            interpolate_field(&next, "accessLevel")?
         );
     } else {
         eprintln!("  Done ({})", js_field(&next, "email"));
@@ -1170,9 +1173,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
         &tokens,
         !matches!(svc, "gmail" | "gtasks" | "gcal"),
     );
-    let account = account_email(&js_field_ref(&tokens, "access_token"))?;
-    let email = js_label(&account);
-    credentials["email"] = account;
+    credentials["email"] = account_email(&js_field_ref(&tokens, "access_token"))?;
     if svc == "gchat" {
         credentials["type"] = "oauth".into();
         if !a.has("chat-method") {
@@ -1186,6 +1187,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     if svc == "gdrive" {
         credentials["accessLevel"] = if full_drive { "full" } else { "readonly" }.into();
     }
+    let email = interpolate_field(&credentials, "email")?;
     let summary = match svc {
         "gchat" => {
             format!("OAuth profile ({email})\nTest with: agentio gchat send \"Hello from agentio\"")
