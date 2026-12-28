@@ -30,6 +30,16 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
     [["canvases","rename",canvas,"Updates"]],[["canvases","share",canvas,"--to","U02","#news","--level","write"]],
     [["canvases","unshare",canvas,"--from","bob@example.org","C01"]],[["canvases","delete",canvas,"--yes"]]
   ];
+  const permissions:Case[]=[];
+  for(const [args,method,errors] of [
+    [["users","list","--json"],"users.list",[{error:"missing_scope"},{error:"not_allowed_token_type"}]],
+    [["send","Hello","--channel","U01"],"conversations.open",[{error:"missing_scope",needed:"im:write"}]],
+    [["send","Hello","--channel","C01"],"chat.postMessage",[{error:"not_in_channel"},{error:"restricted_action"}]],
+    [["channels","set","C01","--name","updates","--topic","new"],"conversations.rename",
+      [{error:"missing_scope",needed:"channels:manage,groups:write"},{error:"restricted_action"}]],
+  ] as const){
+    for(const error of errors)permissions.push([[...args],"reply:"+JSON.stringify([method,{ok:false,...error}])]);
+  }
   const names=catalog.docs.commands.filter(c=>c.group==="service"&&c.command.startsWith("agentio slack ")).map(c=>c.command);
   assert.deepEqual([...reads,...writes].map(([args])=>names.find(n=>("agentio slack "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
   if(local){
@@ -37,7 +47,8 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
       await local(args,scenario,true,"demo",input);
     }
     await local(["send","Hello"],"",true,"hook","");
-    console.log("Matched all 24 Slack commands locally and an additional webhook send");
+    for(const [args,scenario] of permissions)await local(args,scenario!,false,"demo","");
+    console.log("Matched all 24 Slack commands locally, a webhook send and",permissions.length,"workspace denials");
   }
   let count=0;
   for(const [index,daemon] of [["bun","../src/index.ts"],["./target/release/agentio"]].entries()){
@@ -53,7 +64,7 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
         return value;
       };
       const token=grant("full"),restricted=grant("limited","--read-only");
-      async function check([args,scenario="",input=""]:Case,profile:string,key:string,expect:"ok"|"denied"|"scope"|"metadata"="ok"){
+      async function check([args,scenario="",input=""]:Case,profile:string,key:string,expect:"ok"|"denied"|"scope"|"metadata"|"workspace"="ok"){
         const cmd=["slack",...args,"--profile",profile];
         const env={...process.env,HOME:client,AGENTIO_HOME:client,AGENTIO_PASSPHRASE:"",AGENTIO_TOKEN:key,SLACK_HUB_FIXTURE:new URL(base).origin};
         async function invoke(native:boolean){
@@ -66,6 +77,11 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
             assert.deepEqual(calls,[]);
           }else{
             assert(calls.length>0,cmd.join(" "));
+            if(expect==="workspace"){
+              const [target]=JSON.parse(scenario.slice(6));
+              assert.equal(calls.at(-1)[0],target);
+              assert.equal(calls.filter(call=>call[0]===target).length,1);
+            }
             if(expect==="metadata"){
               const metadata=JSON.parse(scenario.slice(5)).file;
               const saved=folder+"/report.bin";
@@ -118,6 +134,7 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
         await check(row,"reader",token,"denied");
         await check(row,"demo",restricted,"denied");
       }
+      for(const row of permissions)await check(row,"demo",token,"workspace");
       await check([download,"scope-list"],"demo",token,"scope");
       await check([attachments,"mixed-file-scope"],"reader",token,"scope");
       await check([["send","Hello"]],"hook",token);

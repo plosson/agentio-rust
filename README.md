@@ -627,7 +627,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
 - If an imported Claude token is an object with a string in its `startsWith` field, Rust reports the field type in the CLI and dashboard. Bun prints the string, which may contain a credential.
 - Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.
-- Slack live downloads and workspace-specific scope errors remain unverified.
+- The [Slack fixture](tests/slack-hubs.ts) checks missing scopes, token type restrictions, channel membership and workspace policy errors locally and through both vault daemons. Downloads and permission errors in a live Slack workspace remain unverified.
 - The Rust Spotify client blocks writes when the hub key is read-only, even if the Spotify profile grants write access. The pinned Bun client checks the Spotify credential’s read-only flag.
 - Spotify live account authorization and device behavior remain unverified. Some validation and error paths differ from Bun.
 
