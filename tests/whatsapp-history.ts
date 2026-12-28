@@ -527,6 +527,19 @@ for(const [i,id] of businesses.entries()){
   const {chat,messages}=steps.at(-1).expected;
   assert.equal(chat.unread,3);
   assert.deepEqual(messages.map(m=>m.sender),[id,id]);
+  // Both a saved name and a registration result can select a hosted
+  // account. Only the device suffix should disappear from the result.
+  const number="3367000099"+i;
+  socket.registered.set(number,id.replace("@",":4@"));
+  for(const to of ["Hosted shop "+i,"+"+number]){
+    await send(to,"reply via "+to);
+    const step=steps.at(-1);
+    assert.deepEqual(step.sent,[{jid:id,text:"reply via "+to}]);
+    assert.equal(step.expected.toName,"Hosted shop "+i);
+  }
+  await check("read",{chat:"Hosted shop "+i,receipts:false});
+  assert.deepEqual(steps.at(-1).expected.messages.filter(m=>m.fromMe).map(m=>m.text),
+    ["reply via Hosted shop "+i,"reply via +"+number]);
 }
 await check("read",{chat:businessGroup});
 assert.deepEqual(steps.at(-1).receipts.map(r=>r.participant),businesses);
@@ -538,6 +551,38 @@ assert.deepEqual(steps.at(-1).sent,[{jid:previous,text:"after restart"}]);
 await check("read",{chat:previous,receipts:false});
 await check("read",{chat:linkedChat});
 await check("read",{chat:primary,receipts:false});
+// Bot histories are visible alongside regular conversations, whereas
+// newsletter and broadcast messages stay out of the conversation list.
+const bot="13135551234@bot";
+await wire({syncType:types.RECENT, conversations:[
+  {id:bot,displayName:"Booking assistant",unreadCount:1,messages:[wrap(msg(2100000010,"schedule",bot))]},
+  ...["123@newsletter","123@broadcast"].map(id=>({id,messages:[wrap(msg(2100000011,"announcement",id))]}))
+]});
+await check("conversations",{limit:1});
+assert.equal(steps.at(-1).expected[0].id,bot);
+await check("contacts",{query:"Booking assistant"});
+assert.equal(steps.at(-1).expected[0].jid,bot);
+await check("read",{chat:"Booking assistant",receipts:false});
+assert.equal(steps.at(-1).expected.messages[0].sender,bot);
+await send(bot,"invalid destination");
+assert.equal(steps.at(-1).expected.code,"INVALID_PARAMS");
+await emit("messages.upsert",{type:"notify",messages:[msg(2100000012,"updated schedule",bot)]});
+await check("read",{chat:"Booking assistant"});
+assert.equal(steps.at(-1).receipts.length,2);
+await send("Booking assistant","confirm schedule");
+assert.deepEqual(steps.at(-1).sent,[{jid:bot,text:"confirm schedule"}]);
+for(const suffix of ["msgr","interop","call"]){
+  const id="13135551234@"+suffix;
+  const name="External "+suffix;
+  await wire({syncType:types.RECENT,conversations:[
+    {id,displayName:name,messages:[wrap(msg(2100000013,suffix,id))]}
+  ]});
+  await check("read",{chat:name,receipts:false});
+  assert.equal(steps.at(-1).expected.chat.id,id);
+  assert.equal(steps.at(-1).expected.messages.length,1);
+  await send(id,"invalid destination");
+  assert.equal(steps.at(-1).expected.code,"INVALID_PARAMS");
+}
 // The phone delivers the image before acknowledging the request.
 const resend=socket.requestPlaceholderResend.bind(socket);
 const history=socket.fetchMessageHistory.bind(socket);

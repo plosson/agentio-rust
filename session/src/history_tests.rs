@@ -675,7 +675,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 168);
+    assert_eq!(checks, 186);
     Ok(())
 }
 
@@ -803,6 +803,8 @@ impl outgoing::Socket for FakeSocket {
         self.offline.set(self.disconnect_during_lookup);
         Ok(match number.user.as_str() {
             "33670000999" => Some((true, "33670000008@s.whatsapp.net".parse()?)),
+            "33670000990" => Some((true, "33681111110:4@hosted".parse()?)),
+            "33670000991" => Some((true, "8700:4@hosted.lid".parse()?)),
             _ => Some((false, number.clone())),
         })
     }
@@ -929,7 +931,18 @@ async fn worker_restart() -> Result<(), Failure> {
     shop.id = hosted.into();
     shop.display_name = Some("Hosted shop".into());
     batch.conversations.push(shop);
+    let bot = "9876@bot";
+    let mut assistant = wa::Conversation::default();
+    assistant.id = bot.into();
+    assistant.display_name = Some("Booking assistant".into());
+    batch.conversations.push(assistant);
     history(&mut open()?, &batch, "me")?;
+    open()?.add(
+        bot,
+        json!({"id":"schedule","at":21,"fromMe":false,"sender":bot}),
+        &wa::Message::text("schedule updated"),
+        true,
+    )?;
     open()?.add(
         hosted,
         json!({"id":"invoice","at":20,"fromMe":false,"sender":hosted}),
@@ -991,6 +1004,7 @@ async fn worker_restart() -> Result<(), Failure> {
             json!({"op":"read","params":{"chat":"+33655555555"},"readOnly":true}),
             json!({"op":"read","params":{"chat":"Hosted shop"},"readOnly":true}),
             json!({"op":"read","params":{"chat":hosted},"readOnly":true}),
+            json!({"op":"read","params":{"chat":"Booking assistant"},"readOnly":true}),
         ] {
             writeln!(input, "{frame}")?;
         }
@@ -1004,7 +1018,11 @@ async fn worker_restart() -> Result<(), Failure> {
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(frames.len(), 9);
+        assert_eq!(frames.len(), 10);
+        let assistant = &frames[9]["result"];
+        assert_eq!(assistant["chat"]["id"], bot);
+        assert_eq!(assistant["messages"][0]["id"], "schedule");
+        assert_eq!(assistant["messages"][0]["sender"], bot);
         let shop = &frames[7]["result"];
         assert_eq!(shop["chat"]["id"], hosted);
         assert!(shop["chat"].get("phone").is_none());

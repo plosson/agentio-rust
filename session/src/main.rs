@@ -25,18 +25,17 @@ fn js_space(c: char) -> bool {
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
-// Hosted accounts can arrive in history or as group participants. Keep
-// their server suffix so a matching phone or hidden ID stays separate.
+// Bun skips broadcasts and newsletters. Preserve every other SDK chat
+// namespace, even when it isn't a valid destination to type at the CLI.
 fn archive_jid(j: &str) -> bool {
+    use whatsapp_rust::Server;
     j.split_once('@').is_some_and(|(user, server)| {
         !user.is_empty()
             && user
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-            && matches!(
-                server,
-                "g.us" | "s.whatsapp.net" | "lid" | "hosted" | "hosted.lid"
-            )
+            && Server::parse_known(server)
+                .is_some_and(|s| !matches!(s, Server::Broadcast | Server::Newsletter))
     })
 }
 fn phone(j: &str) -> Option<String> {
