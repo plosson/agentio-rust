@@ -366,15 +366,7 @@ fn membership(raw: &str, remaining: usize) -> serde_json::Result<Value> {
             let mut flags = Vec::new();
             while let Some(item) = seq.next_element::<&RawValue>()? {
                 if flags.len() < self.0 {
-                    let truthy = match item.get() {
-                        "null" | "false" | "\"\"" => false,
-                        "true" => true,
-                        number if matches!(number.as_bytes()[0], b'-' | b'0'..=b'9') => {
-                            number.parse::<f64>().is_ok_and(|n| n != 0.)
-                        }
-                        _ => true,
-                    };
-                    flags.push(Value::Bool(truthy));
+                    flags.push(Value::Bool(services::fields::raw_truthy(item)));
                 }
             }
             Ok(Value::Array(flags))

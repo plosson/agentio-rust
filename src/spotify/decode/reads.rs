@@ -10,8 +10,8 @@ const DEVICE: Fields = &[
     ("id", Output),
     ("name", Output),
     ("type", Output),
-    ("is_active", Output),
-    ("is_restricted", Output),
+    ("is_active", Truthy),
+    ("is_restricted", Truthy),
     ("volume_percent", Output),
 ];
 
@@ -74,10 +74,10 @@ pub(super) fn selection(path: &str, query: &str) -> Option<Shape> {
         "/me/player" => Object(&[
             ("device", Object(DEVICE)),
             ("item", Object(PLAYABLE)),
-            ("is_playing", Output),
+            ("is_playing", Truthy),
             ("context", Object(&[("type", Output), ("uri", Output)])),
             ("progress_ms", Output),
-            ("shuffle_state", Output),
+            ("shuffle_state", Truthy),
             ("repeat_state", Output),
             ("currently_playing_type", Output),
         ]),

@@ -72,6 +72,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
   calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("player-flags:")){
+    if(req.method!=="GET")return new Response(null,{status:204});
+    const flag=mode.slice("player-flags:".length);
+    const device='{"id":"desk","name":"Desk","type":"Speaker","is_active":'+flag+',"is_restricted":'+flag+'}';
+    const data=path==="/me/player/devices"?'{"devices":['+device+','+JSON.stringify(devices[0])+']}':
+      '{"device":'+device+',"is_playing":'+flag+',"shuffle_state":'+flag+'}';
+    return new Response(data,{headers:{"Content-Type":"application/json"}});
+  }
   if(mode.startsWith("library-scan:")){
     const bad={toString:null};
     const value=mode.slice("library-scan:".length);
@@ -384,6 +392,25 @@ const broken=await interruptedProvider(async req=>{
   const u=new URL(req.url);
   const path=u.pathname;
   calls.push({path,method:req.method,query:u.search,body:await req.text(),auth:req.headers.get("authorization")});
+  if(mode.startsWith("queue-wire:")){
+    const failure=mode.slice(11);
+    if(path==="/v1/me/player/devices"){
+      if(calls.length===1)return {status:200,data:{devices},complete:true};
+      if(failure==="lost-cut")return {status:200,data:{devices},chunked:true};
+      if(failure==="lost-empty")return {status:200,data:{devices:[]},complete:true};
+      return {status:200,data:{devices:devices.slice(1,2)},complete:true};
+    }
+    if(calls.length===3){
+      if(failure==="closed")return null;
+      if(failure==="retry")return {status:429,data:{error:"busy"},complete:true};
+      if(failure==="quota")return {status:429,data:{error:"QUOTA_EXCEEDED"},complete:true};
+      if(failure==="busy")return {status:503,data:{error:"busy"},complete:true};
+      if(failure==="invalid")return {status:200,data:new Response('{"ok":',{headers:{"Content-Type":"application/json"}}),complete:true};
+      if(failure.startsWith("lost"))return {status:404,data:{error:{reason:"NO_ACTIVE_DEVICE"}},complete:true};
+      return {status:failure==="cut429"?429:200,data:{ok:true},chunked:failure==="chunked"};
+    }
+    return {status:204,data:new Response(null),complete:true};
+  }
   if(mode.startsWith("batch-wire:")){
     if(path==="/v1/playlists/mix")return {status:200,data:playlist,complete:true};
     const part=calls.filter(r=>r.path===path).length;
@@ -411,7 +438,7 @@ const broken=await interruptedProvider(async req=>{
   const status=Number(mode.split(":")[1]||200);
   return {status,data:status===200?{id:"owner",snapshot_id:"changed"}:{error:{message:"incomplete"}},chunked:mode.endsWith(":chunked")};
 });
-const origin=()=>mode.startsWith("batch-wire:")||mode==="retry-headers"||mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+const origin=()=>mode.startsWith("queue-wire:")||mode.startsWith("batch-wire:")||mode==="retry-headers"||mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
 if(process.argv.includes("--profiles")){
   const {compareSpotifyProfiles}=await import("./spotify-profiles");
   try{
@@ -452,7 +479,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
   catch(e){
-    const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
+    const badJson=(scenario==="queue-wire:invalid"||malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
     const badShape=(scenario.startsWith("diagnostic:") || scenario.startsWith("library-scan:") || scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
     if(!e.code && !corrupt && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
@@ -473,6 +500,22 @@ async function check(argv:string[],scenario="",input="",ro=false){
     assert.equal(code,0,err);
     const requests=calls.splice(0);
     assert.deepEqual(requests,reference);
+    if(scenario.startsWith("player-flags:")&&argv[1]==="queue"){
+      const active=!!JSON.parse(scenario.slice("player-flags:".length));
+      assert.equal(requests.length,2);
+      assert.equal(requests[1].query.device_id,active?"desk":"speaker");
+    }
+    if(scenario.startsWith("queue-wire:")){
+      const writes=requests.filter(r=>r.method==="POST");
+      const retry=scenario==="queue-wire:retry",lost=scenario.startsWith("queue-wire:lost");
+      const [first,second,third]=queueItems;
+      assert.deepEqual(writes.map(r=>new URLSearchParams(r.query).get("uri")),
+        retry?[first,second,second,third]:[first,second]);
+      assert(writes.every(r=>new URLSearchParams(r.query).get("device_id")===(input?"other":"speaker")));
+      assert.deepEqual(requests.map(r=>r.method),["GET",...writes.map(()=>"POST"),...(lost?["GET"]:[])]);
+      assert.equal(diagnostics.includes("Queued 3 item(s)"),retry);
+      if(lost)assert.equal(diagnostics.includes("Available devices:"),scenario!=="queue-wire:lost-cut");
+    }
     if(scenario==="retry-headers"){
       assert.equal(requests.length,2);
       assert.deepEqual(requests[0],requests[1]);
@@ -631,7 +674,19 @@ async function checkValidation(){
     count++;
   }
 }
+const queueItems=["spotify:track:first","spotify:episode:second","spotify:track:third"];
 try{
+  // After the second enqueue, a lost response must not replay the first
+  // item or advance the queue. Only a complete, retryable 429 can resume it.
+  for(const failure of ["closed","short","chunked","cut429","retry","quota","busy","invalid","lost","lost-cut","lost-empty"]){
+    await check(["player","queue","add",...queueItems],"queue-wire:"+failure);
+    await check(["player","queue","add","-","--device","Office"],"queue-wire:"+failure,queueItems.join("\r\n"));
+  }
+  // Check which device is selected, even if a flag is not a JSON boolean.
+  for(const flag of ["1e400","-1e400","1e-400","0","false","null",'""','"false"', "[]","{}", "[".repeat(540)+"0"+"]".repeat(540)]){
+    for(const action of [["devices","--json"],["status","--json"],["status"],["queue","add",queueItems[0]]])
+      await check(["player",...action],"player-flags:"+flag);
+  }
   // Stop at the failed batch. Only a complete, retryable 429 can
   // repeat a write, and the next batch must use the acknowledged snapshot.
   const songs=Array.from({length:201},(_,i)=>"spotify:track:batch"+i);

@@ -12,12 +12,26 @@ pub(crate) enum Shape {
     Output,
     /// Values used only for plain-text display, such as Sheets cells.
     Display,
+    /// The caller uses only the JavaScript boolean conversion of a field.
+    Truthy,
     /// The caller only reads the length of a collection.
     Length,
     Object(Fields),
     Rows(Fields),
 }
 use Shape::*;
+
+// Inspect a validated token before JSON output conversion turns infinity
+// into null. Objects and arrays are truthy regardless of their contents.
+pub(crate) fn raw_truthy(item: &RawValue) -> bool {
+    match item.get() {
+        "null" | "false" | "\"\"" => false,
+        number if matches!(number.as_bytes()[0], b'-' | b'0'..=b'9') => {
+            number.parse::<f64>().is_ok_and(|n| n != 0.)
+        }
+        _ => true,
+    }
+}
 
 impl Shape {
     pub(crate) fn read(&self, raw: &str) -> Result<Value> {
@@ -30,6 +44,7 @@ impl Shape {
                     Value::Bool(true)
                 })
             }
+            Truthy => Ok(Value::Bool(raw_truthy(serde_json::from_str(raw)?))),
             Output => crate::cli::json_for_output(raw),
             Display => crate::cli::JsonDocument::for_display(raw),
             Length if raw.starts_with('[') => {
@@ -77,4 +92,17 @@ fn length_validates_skipped_replies_and_preserves_non_arrays() {
     assert_eq!(Length.read(r#""A😀""#).unwrap(), json!("A😀"));
     assert_eq!(Output.read("[{},1e400]").unwrap(), json!([{}, null]));
     assert!(Output.read(&deep).is_err());
+}
+
+#[test]
+fn boolean_fields_validate_the_entire_value() {
+    for raw in ["null", "false", "\"\"", "-0", "1e-400"] {
+        assert_eq!(Truthy.read(raw).unwrap(), false);
+    }
+    for raw in ["true", "1e400", "-1e400", "[]", "{}", "\"0\""] {
+        assert_eq!(Truthy.read(raw).unwrap(), true);
+    }
+    for raw in ["[false,]", "{", "0e", "true false"] {
+        assert!(Truthy.read(raw).is_err());
+    }
 }

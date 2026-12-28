@@ -41,6 +41,11 @@ const server=Bun.serve({...listener,async fetch(req){
   if(u.pathname==="/token"&&mode==="expired")return Response.json({error:"invalid_grant"},{status:400});
   if(u.pathname==="/token")return Response.json({access_token:"fixture-new",refresh_token:"fixture-rotated",expires_in:3600});
   if(u.pathname==="/me/player/devices"){
+    if(mode.startsWith("active:")){
+      const first=JSON.stringify(devices[0]).replace('"is_active":true','"is_active":'+mode.slice(7));
+      const fallback=JSON.stringify({...devices[1],is_active:true});
+      return new Response('{"devices":['+first+','+fallback+']}',{headers:{"Content-Type":"application/json"}});
+    }
     return Response.json({devices:mode==="lost"&&attempt>0?devices.slice(2):devices});
   }
   if(u.pathname==="/playlists/mix")return Response.json({id:"mix",name:"Road trip",uri:"spotify:playlist:mix"});
@@ -239,6 +244,9 @@ try{
   await check(["queue","add","--profile","accent",song,episode],2,"lost");
   await check(["playlist","replace",mix,song,"--yes","--profile","accent"],1);
   await check(["playlist","delete",mix,"--yes","--profile","accent"],1);
+  for(const flag of ["1e400","-1e400","[".repeat(540)+"0"+"]".repeat(540)]){
+    await check([...queue,song,episode],2,"active:"+flag);
+  }
   await check([...queue,song,episode,song],2,"lost");
   await check([...queue,song],1,"premium");
   await check([...queue,song],2,"retry");
