@@ -23,6 +23,13 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
+// Bun constructs URLSearchParams inside the request's network error handler.
+fn form_id(record: &Value, method: &str) -> Result<String> {
+    interpolate_field(record, "id")
+        .map(|id| id.into_owned())
+        .map_err(|_| errors::offline(method))
+}
+
 fn target(api: &Api, key: &str) -> Result<(String, String)> {
     if ident(key, "CGD") {
         return Ok((key.into(), key.into()));
@@ -68,30 +75,30 @@ fn target(api: &Api, key: &str) -> Result<(String, String)> {
                 }
                 [user] => (*user).clone(),
                 _ => {
+                    let ids = matches.iter().map(|u| u["id"].clone()).collect::<Vec<_>>();
+                    for id in &ids {
+                        check_interpolation(id)?;
+                    }
                     return Err(invalid(format!(
                         "@{key} matches {} members: {}\nSuggestion: Pass the user id or email address of the one you mean",
                         matches.len(),
-                        matches
-                            .iter()
-                            .map(|u| text(u, "id"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        js_join(&ids, ", ")
                     )));
                 }
             }
         };
-        let opened = api.call("conversations.open", json!({"users":user["id"]}))?;
+        let id = form_id(&user, "conversations.open")?;
+        let opened = api.call("conversations.open", json!({"users":id}))?;
         let channel = decode::required(
             opened.get("channel"),
             r#"(await this.call("conversations.open", { users: user.id })).channel.id"#,
         )?;
-        return Ok((
-            js_field(channel, "id"),
-            format!("@{}", js_field(&user, "name")),
-        ));
+        let label = format!("@{}", interpolate_field(&user, "name")?);
+        return Ok((form_id(channel, "chat.postMessage")?, label));
     }
     let c = api.channel(key)?;
-    Ok((text(&c, "id").into(), format!("#{}", text(&c, "name"))))
+    let label = format!("#{}", interpolate_field(&c, "name")?);
+    Ok((form_id(&c, "chat.postMessage")?, label))
 }
 
 // Slack omits literal null fields, but JSON.stringify on a non-finite
@@ -162,7 +169,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         let result = api.call("chat.postMessage", params)?;
         println!("Message sent");
         if js_truthy(&result["channel"]) {
-            let channel = js_field(&result, "channel");
+            let channel = interpolate_field(&result, "channel")?;
             if result["channel"] == label {
                 println!("Channel: {channel}")
             } else {
@@ -170,7 +177,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
             }
         }
         if js_truthy(&result["ts"]) {
-            println!("Timestamp: {}", js_field(&result, "ts"))
+            println!("Timestamp: {}", interpolate_field(&result, "ts")?)
         }
     }
     if is_block {

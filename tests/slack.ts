@@ -67,8 +67,13 @@ const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
 const names=["Report.pdf","report.PDF","a,b.csv","Cafe\u0301.pdf","Café.pdf","../sheet:1.txt","gone"];
 
 const apiCut=await interruptedProvider(async req=>{
-  calls.push([new URL(req.url).pathname,req.method,await req.text()]);
-  return {status:200,chunked:mode.endsWith(":chunked"),data:{ok:true,channel:"C01",ts:"171.123"}};
+  const method=new URL(req.url).pathname.split("/").pop()!;
+  calls.push([method,req.method,await req.text()]);
+  const [,stop="chat.postMessage",failure]=mode.split(":");
+  if(method===stop&&failure==="drop")return null;
+  const data=method==="users.list"?{members:users}:method==="conversations.open"?{channel:{id:"D01"}}:
+    {channel:"D01",ts:"171.123"};
+  return {status:200,complete:method!==stop,chunked:method===stop&&failure==="chunked",data:{ok:true,...data}};
 });
 const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,tls,async fetch(req){
   const u=new URL(req.url);
@@ -481,6 +486,26 @@ const rejectedHtml=JSON.parse(readFileSync(folder+"/manifest.json","utf8")).find
 assert.equal(rejectedHtml.status,"failed");
 assert.match(rejectedHtml.error,/sign-in page/);
 assert(!existsSync(rejectedHtml.savedPath));
+const replyFor=(method:string,data:object)=>"reply:"+JSON.stringify([method,data]);
+const sendTo=(key:string)=>["send","hello","--channel",key];
+for(const bad of [{toString:null},["a",{toString:false}]]){
+  // A label failure after opening a DM must prevent posting. A receipt
+  // failure after posting must preserve the lines already printed.
+  await compare(sendTo("U01"),replyFor("users.info",{user:{id:"U01",name:bad}}),false);
+  assert.deepEqual(calls.map(c=>c[0]),["users.info","conversations.open"]);
+  for(const field of ["channel","ts"]){
+    await compare(sendTo("D01"),replyFor("chat.postMessage",{channel:"D01",ts:"171.123",[field]:bad}),false);
+    assert.deepEqual(calls.map(c=>c[0]),["chat.postMessage"]);
+  }
+}
+for(const id of [undefined,null,42,false,["U01"],{}, {toString:null}]){
+  const valid=!(id&&typeof id==="object"&&Object.hasOwn(id,"toString"));
+  await compare(sendTo("U01"),replyFor("users.info",{user:{id,name:"alice"}}),valid);
+  await compare(sendTo("U01"),replyFor("conversations.open",{channel:{id}}),valid);
+  await compare(sendTo("#news"),replyFor("conversations.list",{channels:[{id,name:"news"}]}),valid);
+  await compare(sendTo("@alice"),replyFor("users.list",{members:[users[0],{id,name:"alice"}]}),false);
+  assert.deepEqual(calls.map(c=>c[0]),["users.list"]);
+}
 if(process.argv.includes("--hubs")){
   const {compareSlackHubs}=await import("./slack-hubs");
   try{
@@ -736,7 +761,14 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   }
   count++;
 }
-for(const mode of ["cut-api","cut-api:chunked","deep-receipt"]){
+const delivery=["users.list","conversations.open","chat.postMessage"];
+for(const [index,method] of delivery.entries()){
+  for(const failure of ["drop","short","chunked"]){
+    await compare(sendTo("@alice"),"cut-api:"+method+":"+failure,false);
+    assert.deepEqual(calls.map(c=>c[0]),delivery.slice(0,index+1));
+  }
+}
+for(const mode of ["cut-api","cut-api:chat.postMessage:chunked","deep-receipt"]){
   await compare(["send","Hello","--channel","C01"],mode,mode==="deep-receipt");
   assert.equal(calls.length,1);
 }
@@ -750,7 +782,6 @@ for(const codec of ["deflate","raw","br","gzip","zstd"]){
   await compare(["canvases","get","F000002","--json"],"canvas:"+codec);
   await compare(["users","list","--json"],"compressed:"+codec);
 }
-const replyFor=(method:string,data:object)=>"reply:"+JSON.stringify([method,data]);
 // A successful HTTP exchange may still lack the object needed for the
 // next request. Verify the last call as well as the diagnostic.
 for(const [method,key,args] of [

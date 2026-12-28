@@ -64,7 +64,7 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
         return value;
       };
       const token=grant("full"),restricted=grant("limited","--read-only");
-      async function check([args,scenario="",input=""]:Case,profile:string,key:string,expect:"ok"|"denied"|"scope"|"metadata"|"workspace"|"prompt"="ok"){
+      async function check([args,scenario="",input=""]:Case,profile:string,key:string,expect:"ok"|"denied"|"scope"|"metadata"|"workspace"|"prompt"|"label"|"receipt"="ok"){
         const cmd=["slack",...args,"--profile",profile];
         const env={...process.env,HOME:client,AGENTIO_HOME:client,AGENTIO_PASSPHRASE:"",AGENTIO_TOKEN:key,SLACK_HUB_FIXTURE:new URL(base).origin};
         async function invoke(native:boolean){
@@ -79,6 +79,10 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
             assert(calls.length>0,cmd.join(" "));
             if(expect==="prompt"){
               assert.deepEqual(calls.map(call=>call[0]),["files.info"]);
+              assert.match(err,/No default value/);
+            }
+            if(expect==="label"||expect==="receipt"){
+              assert.deepEqual(calls.map(call=>call[0]),expect==="label"?["users.info","conversations.open"]:["chat.postMessage"]);
               assert.match(err,/No default value/);
             }
             if(expect==="workspace"){
@@ -126,6 +130,10 @@ export async function compareSlackHubs(home:string,folder:string,run:Run,
         await check([["canvases","delete",canvas],"reply:"+JSON.stringify(["files.info",info]),"yes\n"],
           "demo",token,"prompt");
       }
+      await check([["send","hello","--channel","U01"],"reply:"+JSON.stringify(["users.info",{user:{id:"U01",name:{toString:null}}}])],
+        "demo",token,"label");
+      await check([["send","hello","--channel","D01"],"reply:"+JSON.stringify(["chat.postMessage",{channel:"D01",ts:{toString:null}}])],
+        "demo",token,"receipt");
       const plain=download.filter(arg=>arg!=="--json");
       for(const value of [{toString:null},["a",{toString:null}]]){
         const info=(changes:object)=>"info:"+JSON.stringify({file:{...file,...changes}});
