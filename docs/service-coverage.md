@@ -1,6 +1,6 @@
 # Built-in service command coverage
 
-The Docker regression run for Rust 3.61.2 at [401eb7f](https://github.com/PLOSSON/agentio-rust/commit/401eb7fd8451065ab86050226b2a591ba9302802) passed all 141 scheduled groups. The run split [check.sh](../check.sh) into parallel jobs and skipped nine dedicated external plugin suites. To repeat the same coverage, run these scripts from the repository root.
+On 2026-12-28, [Rust 38768e3](https://github.com/plosson/agentio-rust/commit/38768e33189f97073d74f2a518519b418a26e55c) passed the four Docker checks below on Linux ARM64 against [Bun source cfa5d7a](https://github.com/PLOSSON/agentio/commit/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56). This builds the source on `main`, which includes changes made after the v3.61.2 release. Run the scripts from the repository root.
 
 ```sh
 ./check.sh --builtins
@@ -9,7 +9,9 @@ The Docker regression run for Rust 3.61.2 at [401eb7f](https://github.com/PLOSSO
 ./tests/rss-live.sh
 ```
 
-The run included 166 Rust unit tests, 66 Bun comparison tests, 600 help pages, 309 MCP CLI cases, Chromium, installation, packaging, both hub deployment modes and vault upgrade and rollback. The comparison image sets the Bun package version to match Rust for version-sensitive output. The database suites matched 303 PostgreSQL and MySQL query outcomes and 15 authenticated Elasticsearch cases. The RSS check used the public GitHub releases feed. Account tests used disposable vaults and local fixtures. Live account authorization and WhatsApp phone pairing remain unverified.
+The [built-in suite](../check.sh) passed 170 CLI unit tests, 27 standard session worker tests, 66 Bun comparison tests, 600 help pages and 309 MCP CLI cases. All 405 service commands matched Bun in each dispatch mode (local, hub and named profile). These checks verify command routing and diagnostics. The successful operations described below have separate evidence. The comparison image sets the Bun package version to match Rust for version-sensitive output. The nine dedicated external plugin suites were skipped.
+
+The same run checked Chromium dashboard handoff in both directions, installation from source and archive, identical binaries in both runtime images, both daemon deployments and vault upgrade and rollback. The database suites matched 303 PostgreSQL and MySQL query outcomes and 15 authenticated Elasticsearch cases. The public GitHub Atom feed matched for metadata, the two newest articles and full content. Account tests used disposable vaults and local fixtures. Live account authorization and WhatsApp phone pairing remain unverified.
 
 The Docker audit of Agentio 3.61.1 at Rust revision `86d9827` with the expanded Kite cases exercised a successful path for each of the 405 service commands in [the catalog](../catalog.json). The reference was [Bun revision cfa5d7a](https://github.com/PLOSSON/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56).
 
