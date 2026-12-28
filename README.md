@@ -121,6 +121,15 @@ To check upgrades where clients and hubs change versions at different times, the
 
 The same script compares the packaged CLI with the pinned Bun CLI during GitHub setup and reauthentication. In a separate offline container, both GitHub hostnames resolve to a local HTTPS server with a temporary certificate. Both clients use a disposable app registration. The checks cover IPv4 and IPv6 callbacks, pasted redirects, cancellation and partial failures during bulk renewal. Each dashboard then reads the encrypted vault saved by the other client.
 
+After publication, [the live upgrade test](tests/update-live.sh) checks the real GitHub release URLs from a disposable Docker container. Supply the previous version and the expected latest version without the `v` prefix. Choose versions from the same major release so the automatic update can proceed.
+
+```sh
+./tests/update-live.sh linux/arm64 3.61.1 3.61.2
+./tests/update-live.sh linux/amd64 3.61.1 3.61.2
+```
+
+The test upgrades two copies of the previous release, one automatically during a documentation command and one with `update --yes`. It compares both binaries with a fresh installation of the latest release, checks that the encrypted vault is unchanged and readable, and starts the WhatsApp worker offline. It needs public GitHub access. It uses no host mounts or GitHub credentials.
+
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
 ### Desktop OAuth registrations
