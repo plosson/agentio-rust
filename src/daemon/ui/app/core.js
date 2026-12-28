@@ -191,6 +191,7 @@ function resetRename(key = null) {
   state.ui.renameError = '';
   state.ui.renameDraft = undefined;
   state.ui.renameSave = null;
+  state.ui.descriptionEdit = null;
 }
 
 // A PATCH can finish after navigation or a new edit of the same field.
@@ -201,8 +202,9 @@ function beginInlineSave() {
   const hash = location.hash;
   const token = Symbol();
   state.ui.renameSave = token;
-  const current = () => state.ui.renameSave === token && location.hash === hash;
+  const current = () => dashboard === state && state.ui.renameSave === token && location.hash === hash;
   return {
+    current,
     failed(res) {
       if (res.lost || dashboard !== state) return true;
       if (res.ok) return false;
@@ -228,6 +230,12 @@ function beginInlineSave() {
 /** Starts an inline edit: the H1's rename, or another field (`data-focus` names its input) sharing the same state. */
 ACTIONS['start-rename'] = (el) => {
   resetRename(el.dataset.key);
+  if (el.dataset.key.startsWith('description:')) {
+    const row = rowByRef(el.dataset.key.slice('description:'.length));
+    const original = row?.description ?? '';
+    state.ui.descriptionEdit = { original, conflict: false };
+    state.ui.renameDraft = original;
+  }
   render();
   const input = $(el.dataset.focus || 'rename-input');
   if (input) { input.focus(); input.select(); }

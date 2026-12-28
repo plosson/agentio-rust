@@ -50,7 +50,7 @@ function descriptionSection(r, ref) {
         <input class="input" id="description-input" name="description" value="${state.ui.renameDraft ?? r.description ?? ''}" data-input="rename"
           maxlength="300" placeholder="Work mail; use it for anything about customers" autocomplete="off"
           ${state.ui.renameError ? raw('aria-invalid="true" aria-describedby="description-error"') : ''}>
-        <button class="button">Save</button>
+        <button class="button">${state.ui.descriptionEdit?.conflict ? 'Replace' : 'Save'}</button>
         <button type="button" class="button link" data-action="cancel-rename">Cancel</button>
         ${state.ui.renameError ? html`<span class="field-error" id="description-error" role="alert">✗ ${state.ui.renameError}</span>` : ''}
       </form>`;
@@ -258,10 +258,22 @@ SUBMITS['describe-profile'] = async (form) => {
   const ref = form.dataset.key.slice('description:'.length);
   const r = rowByRef(ref);
   const description = form.elements.description.value.trim();
-  if (!r || description === (r.description ?? '')) { ACTIONS['cancel-rename'](); return; }
+  const edit = state.ui.descriptionEdit;
+  if (!r || !edit || description === edit.original) { ACTIONS['cancel-rename'](); return; }
   state.ui.renameDraft = description;
   const save = beginInlineSave();
-  const res = await api(`/ui/api/profiles/${refPath(ref)}`, { method: 'PATCH', body: JSON.stringify({ description }) });
+  const expectedDescription = typeof edit.original === 'string' ? edit.original : undefined;
+  const res = await api(`/ui/api/profiles/${refPath(ref)}`, {
+    method: 'PATCH', body: JSON.stringify({ description, expectedDescription }),
+  });
+  if (res.body?.code === 'DESCRIPTION_CHANGED') {
+    await loadAll();
+    if (save.current()) {
+      edit.original = res.body.currentDescription;
+      edit.conflict = true;
+      res.error += edit.original ? ` Saved description: “${edit.original}”` : ' The description was removed.';
+    }
+  }
   if (save.failed(res)) return;
   await loadAll();
   save.finish(description ? 'Description saved' : 'Description removed');

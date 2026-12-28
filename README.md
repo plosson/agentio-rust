@@ -280,6 +280,8 @@ Profile renames move credentials and update API key allow-lists in the same vaul
 
 Machine keys use text references such as `secrets/42`. When an imported profile has a numeric name, the hub uses its text form to check the allowed profiles and keeps the original number in the listing. Credential requests still require an exact string name. A machine can therefore see that a numeric profile has credentials and receive `PROFILE_NOT_FOUND` when it asks for them.
 
+If another tab changes or clears a profile description while you edit it, the dashboard keeps your draft and shows the latest saved value. Choose **Replace** to save your draft or **Cancel** to keep the other edit. The hub checks again on each attempt. Older clients that omit `expectedDescription` can still save directly.
+
 The dashboard shows the read-only flag stored on each profile. Machines receive a boolean that combines the profile and API key restrictions. For imported profiles, the hub treats any nonempty string (including `"false"`) or nonzero number as read-only, matching Bun. New settings must be booleans.
 
 **Imported profiles** can display `[read-only]` for a non-boolean flag such as `1`. Bun and Rust both require boolean `true` for the standard local write check. To enforce the restriction locally, run `agentio <service> profile update --profile <name> --read-only` on the vault host.

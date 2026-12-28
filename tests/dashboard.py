@@ -218,6 +218,67 @@ try:
     click('[data-focus="description-input"]')
     finish_save("Description saved", "#description-input", "New draft")
     assert "Shared inbox saved" in visible("#main").text
+
+    # Keep one draft open while another tab saves a new description.
+    # Delay the first tab's response so we can inspect the committed state.
+    first_tab = browser.current_window_handle
+    profile_url = browser.current_url
+    click('[data-focus="description-input"]')
+    field = visible("#description-input")
+    field.clear()
+    field.send_keys("First tab draft")
+    browser.switch_to.new_window("tab")
+    browser.get(profile_url)
+    click('[data-focus="description-input"]')
+    field = visible("#description-input")
+    field.clear()
+    other_label = "Second tab <b>saved</b>"
+    field.send_keys(other_label)
+    click('form[data-submit="describe-profile"] button')
+    wait.until(lambda b: other_label in visible("#main").text)
+    browser.close()
+    browser.switch_to.window(first_tab)
+    wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+    hold_save("describe-profile")
+    def saved_description():
+        return browser.execute_async_script("""
+            const done = arguments[0];
+            fetch('/ui/api/profiles').then(r => r.json()).then(data => done(data.profiles[0].description));
+        """)
+    assert saved_description() == other_label, "A stale description replaced the second tab's edit"
+    release_refresh()
+    assert other_label in visible("#description-error").text
+    assert not browser.find_elements(By.CSS_SELECTOR, "#description-error b")
+    assert visible("#description-input").get_property("value") == "First tab draft"
+    def check_conflict_log():
+        errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
+        assert len(errors) == 1 and errors[0]["source"] == "network" and "409" in errors[0]["message"], errors
+
+    check_conflict_log()
+    # An older client can still clear the description. Replace must check
+    # again if that happens while the owner reviews the first conflict.
+    assert browser.execute_async_script("""
+        const done = arguments[0];
+        fetch('/ui/api/profiles/secrets/demo', {
+            method: 'PATCH', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({description: ''})
+        }).then(r => done(r.status));
+    """) == 200
+    click('form[data-submit="describe-profile"] button')
+    wait.until(EC.text_to_be_present_in_element((By.ID, "description-error"), "The description was removed."))
+    assert saved_description() in (None, "")
+    assert visible("#description-input").get_property("value") == "First tab draft"
+    check_conflict_log()
+    # After seeing the conflicting value the owner can explicitly replace it.
+    field = visible("#description-input")
+    field.clear()
+    field.send_keys("Shared inbox saved")
+    replace = visible('form[data-submit="describe-profile"] button')
+    assert replace.text == "Replace"
+    replace.click()
+    wait.until(lambda b: "Shared inbox saved" in visible("#main").text)
+    assert saved_description() == "Shared inbox saved"
+    print("Chromium verified conflicting descriptions preserve both the saved value and the owner's draft")
     hold_refresh()
     click('[data-focus="description-input"]')
     label = "Finance <b>example</b>"

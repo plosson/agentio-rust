@@ -110,6 +110,7 @@ pub(super) enum Change {
     Update {
         read_only: Option<bool>,
         description: Option<String>,
+        expected_description: Option<String>,
     },
 }
 
@@ -133,6 +134,11 @@ impl Change {
         Ok(Self::Update {
             read_only,
             description: description.map(str::to_owned),
+            expected_description: if description.is_some() {
+                body.string("expectedDescription")?
+            } else {
+                None
+            },
         })
     }
 
@@ -143,11 +149,16 @@ impl Change {
         svc: &str,
         id: &str,
     ) -> Result<(u16, Value)> {
-        let (read_only, description) = match &self {
+        let (read_only, description, expected) = match &self {
             Self::Update {
                 read_only,
                 description,
-            } => (*read_only, description.as_deref()),
+                expected_description,
+            } => (
+                *read_only,
+                description.as_deref(),
+                expected_description.as_deref(),
+            ),
             edit => {
                 let to = if let Self::Rename(name) = edit {
                     Some(name.as_str())
@@ -166,6 +177,21 @@ impl Change {
             }
         };
         let p = crate::profiles::stored_entry_mut(&mut store.data, svc, id)?;
+        // Compare with the vault we just locked, before applying either
+        // field of a combined PATCH. Older clients omit the precondition.
+        if let Some(expected) = expected {
+            let current = p["description"].as_str().unwrap_or_default();
+            if expected != current && description != Some(current) {
+                return Ok((
+                    409,
+                    json!({
+                        "code":"DESCRIPTION_CHANGED",
+                        "error":"Description changed elsewhere.",
+                        "currentDescription":current
+                    }),
+                ));
+            }
+        }
         crate::profiles::edit_entry(p, read_only, description)?;
         let mut response = json!({"service":svc,"name":id});
         if let Some(d) = description {
