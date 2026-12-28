@@ -692,6 +692,21 @@ fn safe_message(message: &str, token: &str) -> bool {
     crate::oauth::redact(message.to_owned(), [token]) == message
 }
 
+fn redact_refresh(detail: String, credentials: &Value) -> String {
+    let values = ["refreshToken", "refresh_token"]
+        .map(|key| js_truthy(&credentials[key]).then(|| js_field_ref(credentials, key)));
+    crate::oauth::redact(detail, values.iter().flatten().map(|value| value.as_ref()))
+}
+
+#[test]
+fn google_errors_hide_refresh_values_as_sent() {
+    let credentials = json!({"refreshToken":67890,"refresh_token":["old","token"]});
+    assert_eq!(
+        redact_refresh("Rejected 67890 and old%2Ctoken".into(), &credentials),
+        "Rejected [redacted] and [redacted]"
+    );
+}
+
 #[test]
 fn transfer_errors_hide_reflected_credentials() {
     for data in [
@@ -876,10 +891,9 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         return Err(Error(kind, reason));
     }
     let tokens = data.ok_or_else(|| config("Invalid token response"))?;
+    // The SDK requires a non-null access value and retains its JSON type.
+    // Only the HTTP header or form field needs a string.
     require_field(&tokens["access_token"], "access token")?;
-    if !tokens["access_token"].is_string() {
-        return Err(config("Missing access token"));
-    }
     Ok(tokens)
 }
 // A refresh reuses the established Google grant. A sign-in starts
@@ -891,7 +905,7 @@ fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
         ("access_token", "refresh_token", "token_type", "expiry_date")
     };
     c[access] = tokens["access_token"].clone();
-    if !js_truthy(&c[refresh]) && !text(tokens, "refresh_token").is_empty() {
+    if !js_truthy(&c[refresh]) && js_truthy(&tokens["refresh_token"]) {
         c[refresh] = tokens["refresh_token"].clone();
     }
     if js_truthy(&tokens["scope"]) {
@@ -1159,7 +1173,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
         &tokens,
         !matches!(svc, "gmail" | "gtasks" | "gcal"),
     );
-    let account = account_email(text(&tokens, "access_token"))?;
+    let account = account_email(&js_field_ref(&tokens, "access_token"))?;
     let email = js_label(&account);
     credentials["email"] = account;
     if svc == "gchat" {
@@ -1168,7 +1182,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
             check_chat_access(&credentials)
                 .map_err(|e| Error("AUTH_FAILED", format!(
                     "Failed to validate Google Chat access: {}\nSuggestion: Google Chat API requires a Google Workspace account. Personal Gmail accounts cannot use the Chat API.",
-                    crate::oauth::redact(e.1, [text(&credentials, "refreshToken")])
+                    redact_refresh(e.1, &credentials)
                 )))?;
         }
     }
@@ -1669,11 +1683,7 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<Option<Value>> {
         if err.1.contains("invalid_grant") || err.1.contains("Token has been expired or revoked") {
             err.1 = "refresh token expired, re-authenticate".into();
         }
-        for field in ["refreshToken", "refresh_token"] {
-            if let Some(secret) = c[field].as_str().filter(|s| !s.is_empty()) {
-                err.1 = err.1.replace(secret, "[redacted]");
-            }
-        }
+        err.1 = redact_refresh(err.1, c);
         err
     })?;
     let label = |value: &Value, fallback: &str| {

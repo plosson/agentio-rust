@@ -24,6 +24,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
     assert.equal(form.get("code"),code);
     assert.equal(form.get("client_secret"),"test-secret");
+    if(scenario==="typed-grant")return Response.json({access_token:12345,refresh_token:67890});
     if(scenario==="terminal-renew")return Response.json({access_token:"renewed-access",refresh_token:"renewed-refresh"});
     issued=Date.now();
     if(scenario==="chat-short-no-refresh")return Response.json({access_token:"new-access",expires_in:60});
@@ -50,7 +51,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     assert.equal(req.headers.get("authorization"),"Bearer renewed-access");
     return Response.json({email:"renewed@example.org"});
   }
-  assert.equal(req.headers.get("authorization"),"Bearer new-access");
+  assert.equal(req.headers.get("authorization"),scenario==="typed-grant"?"Bearer 12345":"Bearer new-access");
   lookup=Date.now();
   if(scenario==="slow")await Bun.sleep(400);
   if(scenario==="deep-account")return Response.json({email:"replacement@example.org",extra:nestedMetadata});
@@ -119,7 +120,10 @@ try{
         delete grant[expiry];
       }
       assert.equal(grant.custom,add?undefined:42);
-      assert.equal(grant[snake?"refresh_token":"refreshToken"],scenario==="no-refresh"?undefined:"new-refresh");
+      if(scenario==="typed-grant"){
+        assert.equal(grant[snake?"access_token":"accessToken"],12345);
+        assert.equal(grant[snake?"refresh_token":"refreshToken"],67890);
+      }else assert.equal(grant[snake?"refresh_token":"refreshToken"],scenario==="no-refresh"?undefined:"new-refresh");
       return {status,out,err,grant};
     }
     terminal+=await terminalGoogle(id,env,vault,standard,code,renew=>{
@@ -127,7 +131,7 @@ try{
       return calls=[];
     });
     const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email","deep-account","deep-grant"]:["success","no-refresh"];
-    for(scenario of cases){
+    for(scenario of [...cases,"typed-grant"]){
       const expected=await run(false);
       assert.deepEqual(await run(true),expected,id+" "+scenario);
       count++;

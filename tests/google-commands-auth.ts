@@ -11,11 +11,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(u.pathname==="/token"){
     const form=new URLSearchParams(await req.text());
     calls.push("refresh "+form.get("refresh_token"));
-    return Response.json({access_token:"fixture-new",expires_in:3600});
+    return Response.json({access_token:scenario==="typed"?12345:"fixture-new",expires_in:3600});
   }
   const access=req.headers.get("authorization");
   calls.push([req.method,u.pathname,access,await req.text()].join(" "));
-  if(access==="Bearer fixture-old" || scenario==="twice"){
+  if(access==="Bearer fixture-old" || access==="Bearer 24680" || scenario==="twice"){
     const status=scenario==="forbidden"?403:scenario==="bad"?400:401;
     return Response.json({error:{code:status,message:"Denied"}},{status});
   }
@@ -30,10 +30,10 @@ try{
   let count=0;
   for(const args of [["gtasks","lists"],["gtasks","lists","create","Example"],["gdrive","list"]]){
     const id=args[0],snake=id==="gtasks";
-    for(scenario of ["legacy","forbidden","missing","fresh","bad","twice"]){
+    for(scenario of ["legacy","typed","forbidden","missing","fresh","bad","twice"]){
       const credentials={[id]:{demo:{email:"owner@example.org",accessLevel:"full",
-        [snake?"access_token":"accessToken"]:scenario==="missing"?undefined:"fixture-old",
-        [snake?"refresh_token":"refreshToken"]:"fixture-refresh",
+        [snake?"access_token":"accessToken"]:scenario==="missing"?undefined:scenario==="typed"?24680:"fixture-old",
+        [snake?"refresh_token":"refreshToken"]:scenario==="typed"?67890:"fixture-refresh",
         [snake?"expiry_date":"expiryDate"]:scenario==="fresh"?Date.now()+3600000:undefined}}};
       const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{[id]:[{name:"demo",readOnly:false}]}},credentials}),phrase);
       async function run(native:boolean){
@@ -43,14 +43,19 @@ try{
           ["bun","--preload","./tests/google-dashboard-preload.ts","../src/index.ts",...args];
         const child=Bun.spawn(cmd,{env:{...env,GOOGLE_ARGS:JSON.stringify(args)},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:30000});
         const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-        assert(!/fixture-(old|new|refresh)/.test(out+err));
+        assert(!/fixture-(old|new|refresh)|12345|67890|24680/.test(out+err));
         const saved=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),phrase));
         assert.deepEqual(saved.credentials,JSON.parse(JSON.stringify(credentials)));
         return {code,out:native?out.split("BEGIN OUTPUT\n")[1]:out,err,calls:[...calls]};
       }
       const expected=await run(false);
       assert.equal(expected.calls.length,scenario==="missing"?2:["fresh","bad"].includes(scenario)?1:3,JSON.stringify({args,scenario,expected}));
-      assert.equal(expected.code===0,["legacy","forbidden","missing"].includes(scenario),JSON.stringify(expected));
+      assert.equal(expected.code===0,["legacy","typed","forbidden","missing"].includes(scenario),JSON.stringify(expected));
+      if(scenario==="typed"){
+        assert(expected.calls[0].includes("Bearer 24680"));
+        assert.equal(expected.calls[1],"refresh 67890");
+        assert(expected.calls[2].includes("Bearer 12345"));
+      }
       assert.deepEqual(await run(true),expected,args.join(" ")+" "+scenario);
       count++;
     }

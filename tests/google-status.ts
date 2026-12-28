@@ -190,6 +190,15 @@ async function compareTokens(plugin:any,snake:boolean){
     ["forced",1,{access_token:"metadata",expires_in:3600,scope:"new",token_type:"Bearer"}],
     ["signin",1,{access_token:"metadata",refresh_token:"replacement",scope:"new",expires_in:900}],
     ["local",1,{access_token:"fresh",expires_in:3600,scope:"new",token_type:"Bearer"}],
+    // The SDK retains the provider's JSON types. Only a request header
+    // or a form field converts a value to its string representation.
+    ["signin",1,{access_token:"fresh",refresh_token:321}],
+    ["signin",1,{access_token:123,refresh_token:["replacement"]}],
+    ["signin",1,{access_token:["token","second"],refresh_token:false}],
+    ["signin",1,{access_token:0,refresh_token:0}],
+    ["forced",1,{access_token:123,refresh_token:"ignored"}],
+    ["forced",1,{access_token:["fresh"],expires_in:3600}],
+    ["forced",1,{access_token:false}],
     ["forced",1,{access_token:"typed",scope:["read","write"],token_type:42}],
     ["signin",1,{access_token:"typed",scope:["read"],token_type:["Bearer"]}],
     ["forced",1,{access_token:"brief",expires_in:30.5}],
@@ -284,6 +293,9 @@ try{
   body={error:{message:"Denied for synthetic-refresh"}};
   const sanitized=await rust("gdrive",{accessToken:token,refreshToken:"synthetic-refresh",expiryDate:Date.now()+3600000});
   assert.equal(sanitized.result.error,"Denied for [redacted]");
+  body={error:{message:"Denied for 67890"}};
+  const numeric=await rust("gmail",{access_token:token,refresh_token:67890,expiry_date:Date.now()+3600000});
+  assert.equal(numeric.result.error,"Denied for [redacted]");
   body={error:{message:"Denied for "+token}};
   assert.equal((await rust("gmail",{access_token:token})).result.error,"Service returned HTTP 403");
   console.log(tokenCases+" Google refresh and reauthentication comparisons passed");

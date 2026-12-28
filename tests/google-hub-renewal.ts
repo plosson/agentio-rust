@@ -17,7 +17,7 @@ const cases=[];
 for(const id of services){
   credentials[id]={};
   profiles[id]=[];
-  for(const name of ["renew",...(["gmail","gdrive","gchat"].includes(id)?["denied","deleted","no-refresh","edited"]:[])]){
+  for(const name of ["renew","typed",...(["gmail","gdrive","gchat"].includes(id)?["denied","deleted","no-refresh","edited"]:[])]){
     profiles[id].push({name,readOnly:true,description:"Owner settings",custom:id});
     credentials[id][name]={custom:42,email:"old@example.org",scope:"old",
       ...(id==="gdrive"?{accessLevel:"full"}:id==="gchat"?{type:"oauth"}:{}),
@@ -65,11 +65,12 @@ async function exercise(server:string[],native:boolean){
           const removed=await fetch(path,{method:"DELETE",headers});
           assert.equal(removed.status,204);
         }
+        if(scenario==="typed")return Response.json({access_token:12345,refresh_token:67890});
         if(scenario==="denied")return Response.json({error:"invalid_grant"},{status:400});
         return Response.json({access_token:"new-access",...(scenario==="no-refresh"?{}:{refresh_token:"new-refresh"})});
       }
       assert.equal(endpoint,"/oauth2/v2/userinfo");
-      assert.equal(req.headers.get("authorization"),"Bearer new-access");
+      assert.equal(req.headers.get("authorization"),scenario==="typed"?"Bearer 12345":"Bearer new-access");
       return Response.json({email:"renewed@example.org"});
     }});
     const clientEnv={...env,AGENTIO_PASSPHRASE:"",AGENTIO_TOKEN:token,HOME:home+"/client",AGENTIO_HOME:home+"/client",
@@ -94,7 +95,7 @@ async function exercise(server:string[],native:boolean){
       if(id==="gdrive")assert(scope.split(" ").includes("https://www.googleapis.com/auth/drive"));
       const err=stderr.replace(auth,"AUTH-URL").replaceAll(url,"HUB");
       assert.deepEqual(calls,name==="denied"?["/token"]:["/token","/oauth2/v2/userinfo"],err);
-      const success=["renew","no-refresh","edited"].includes(name);
+      const success=["renew","typed","no-refresh","edited"].includes(name);
       assert.equal(code===0,success,err);
       if(name==="deleted")assert.match(err,/no longer exists/);
       if(success)assert(stderr.includes("Stored on the vault hub at "+url));
@@ -111,19 +112,21 @@ async function exercise(server:string[],native:boolean){
       const grants=data.credentials[id];
       assert(!Object.hasOwn(grants,"deleted"));
       assert.deepEqual(grants.denied,credentials[id].denied);
-      for(const name of ["renew","no-refresh","edited"]){
+      for(const name of ["renew","typed","no-refresh","edited"]){
         if(!credentials[id][name])continue;
         const grant=grants[name];
         assert.equal(grant.custom,42);
         assert.equal(grant.email,"renewed@example.org");
-        assert.equal(grant[snake(id)?"access_token":"accessToken"],"new-access");
-        assert.equal(grant[snake(id)?"refresh_token":"refreshToken"],name==="no-refresh"?undefined:"new-refresh");
+        const access=name==="typed"?12345:"new-access";
+        assert.equal(grant[snake(id)?"access_token":"accessToken"],access);
+        assert.equal(grant[snake(id)?"refresh_token":"refreshToken"],name==="no-refresh"?undefined:name==="typed"?67890:"new-refresh");
         if(id==="gdrive")assert.equal(grant.accessLevel,"full");
         const response=await fetch(url+"/v1/profiles/"+id+"/"+name+"/credentials?refresh=false",{method:"POST",headers});
         assert.equal(response.status,200);
         const row=await response.json();
         assert.equal(row.readOnly,name!=="edited");
-        assert.equal(row.credentials[snake(id)?"access_token":"accessToken"],"new-access");
+        assert.equal(row.credentials[snake(id)?"access_token":"accessToken"],access);
+        assert(!Object.hasOwn(row.credentials,snake(id)?"refresh_token":"refreshToken"));
         assert(!JSON.stringify(row).includes("new-refresh"));
       }
     }
