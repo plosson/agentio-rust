@@ -43,7 +43,7 @@ For this audit a disposable Docker build recorded canonical command names on suc
 | jira | 8 | 0 | 8 | [jira.ts](../tests/jira.ts) |
 | kite | 39 | 39 | 0 | [kite-cli.ts](../tests/kite-cli.ts), [kite-input.ts](../tests/kite-input.ts), [kite-service.ts](../tests/kite-service.ts) |
 | memory | 5 | 5 | 0 | [memory.ts](../tests/memory.ts) |
-| metube | 6 | 6 | 0 | [metube.ts](../tests/metube.ts) |
+| metube | 6 | 6 | 0 | [metube.ts](../tests/metube.ts), [MeTube server](../tests/metube-server.sh) |
 | notes | 7 | 7 | 0 | [notes.ts](../tests/notes.ts) |
 | pagerio | 1 | 1 | 0 | [pagerio.ts](../tests/pagerio.ts) |
 | picsi | 2 | 0 | 2 | [picsi.ts](../tests/picsi.ts) |
@@ -222,6 +222,8 @@ Jev covers all three question types, model selection, threshold exits and a prov
 [Recommand profile checks](../tests/recommand.ts) compare setup, `whoami` and `playground show` when a provider omits fields or returns unexpected team data. The tests decrypt both disposable vaults and verify that failed setup leaves no profile, an omitted team ID stays absent and an explicit null ID stays null.
 
 [Recommand hub checks](../tests/recommand.ts) replay all 64 service commands with a management key and a scoped read-only key across all four Rust and Bun client and daemon combinations. Each run creates a remote profile and checks its dashboard status. The suite compares provider requests, idempotency keys, CLI output and downloads with the local Bun results. It checks that denied writes make no provider requests and that read-only Peppol lookups still work over POST. All deliveries go to a simulated provider inside Docker.
+
+[MeTube server checks](../tests/metube-server.sh) compare the standalone clients against MeTube 2026.12.25 with yt-dlp 2026.12.12. The 16 comparisons cover profile setup, all six commands, requeueing, filename collisions and automatic removal. The test compares final progress because a short download can finish between polls. It verifies the SHA-256 digest of each saved file against a silent video generated inside the server container. With `DELETE_FILE_ON_TRASHCAN=ask`, the test also verifies that the files disappear from the server. No external video site is involved.
 
 [MeTube hub checks](../tests/metube.ts) run all six commands across both clients and hubs using an imported profile. The 56 comparisons cover scoped keys with and without write permission. A read-only key can fetch a file with `--keep`. Fetching without that flag would delete the server copy, so both clients reject the command before contacting MeTube.
 
