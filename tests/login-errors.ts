@@ -8,13 +8,15 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_NO_AUTO_
 let mode="",seen=0,stored="";
 const replacements:unknown[]=[];
 const polls:number[]=[];
+const peers:number[]=[];
 const timing:Record<string,[unknown,number]>={
   quoted:["2",0.01], omitted:[undefined,0.01], invalid:["never",0.01],
   negative:[-30,0.01], nil:[null,0.01],
+  reconnect:[2,0.03],
   fractional:[1.5,0.04], delayed:[0.05,0.15], throttle:[2,0.08],
   pending:[2,0.03], unknown:[2,0.03], immediate:[0,0.04], decimal:[2,1], approved:[2,0.04], "approved-old":[2,0.04], empty:[2,0.04],
 };
-const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req,server){
   const path=new URL(req.url).pathname;
   seen++;
   if(mode==="rotate"&&path==="/v1/profiles"){
@@ -24,6 +26,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   assert.equal(req.method,"POST");
   assert(!req.headers.has("authorization"));
+  if(mode==="pending"||mode==="reconnect")peers.push(server.requestIP(req)!.port);
   const raw=await req.text(),body=JSON.parse(raw);
   assert.equal(raw,JSON.stringify(body));
   if(mode==="redirect"&&!new URL(req.url).search)
@@ -38,7 +41,10 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
         return Response.json({status:"approved",token:issued,key:{id:"fixture",name:"test",readOnly:true,allowedProfiles:"*",canManageProfiles:false,...(mode==="approved"?{requestsPerMinute:120}:{})}});
       }
       if(mode==="throttle" && polls.length===2)return Response.json({code:"RATE_LIMITED",error:"slow down"},{status:429});
-      if(mode==="pending" && polls.length<4)return Response.json({status:"pending"});
+      if((mode==="pending"||mode==="reconnect") && polls.length<4){
+        const close=mode==="reconnect"&&polls.length===2;
+        return Response.json({status:"pending"},close?{headers:{connection:"close"}}:{});
+      }
       if(mode==="unknown" && polls.length===2)return Response.json({status:"waiting"});
     }
     if(mode==="expired")return Response.json({code:"NOT_FOUND",error:"expired"},{status:404});
@@ -105,8 +111,16 @@ try{
     for(const flags of [[],["--json"]]){
       const results=[];
       for(const reference of [true,false]){
-        polls.length=0;
+        polls.length=peers.length=0;
         const result=await run(reference,[origin,...flags]);
+        if(kind==="pending"||kind==="reconnect"){
+          assert.equal(peers.length,4);
+          // The hub may close a connection between polls. Reconnect once
+          // and keep using the new socket for the rest of the login.
+          const first=peers[0],last=peers[3];
+          assert.equal(first===last,kind==="pending");
+          assert.deepEqual(peers,[first,first,last,last]);
+        }
         results.push({...result,requests:polls.length});
         if(kind==="throttle")assert(polls[2]-polls[1]>=145,"retry must double the 80 ms poll interval");
         if(kind==="delayed")assert(polls[1]-polls[0]>=135,"do not shorten an already scheduled poll");

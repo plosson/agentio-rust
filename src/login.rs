@@ -83,13 +83,13 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Token>) -> Resul
     {
         body["replaces"] = token.as_str().into()
     }
-    let post = |path: &str, body| crate::remote::device_request(&url, path, body);
+    let post = crate::remote::device_requests(&url);
     let unsupported = || {
         config(format!(
             "{url} does not offer device login\nSuggestion: Is this the hub URL, and is the hub up to date?"
         ))
     };
-    let start = match post("", body.clone()) {
+    let start = match post("", &body) {
         Err(Error("NOT_FOUND" | "AUTH_FAILED", _)) => return Err(unsupported()),
         res => res?,
     };
@@ -134,12 +134,13 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Token>) -> Resul
         eprintln!("Waiting for approval…")
     }
     let started = Instant::now();
+    let poll = json!({"deviceCode":device});
     let mut denied = false;
     while started.elapsed().as_secs_f64() < expires {
         // The deadline governs starting another wait. Shortening a wait
         // would poll earlier than the hub requested, especially after a 429.
         thread::sleep(crate::services::timer_delay(interval_ms));
-        let reply = match post("/token", json!({"deviceCode":device})) {
+        let reply = match post("/token", &poll) {
             Err(Error("NOT_FOUND", _)) => break,
             Err(Error("RATE_LIMITED", _)) => {
                 interval_ms *= 2.0;

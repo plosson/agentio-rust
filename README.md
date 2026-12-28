@@ -244,7 +244,7 @@ When another process holds the vault writer lock, dashboard edits, login approva
 
 A passkey challenge is single-use even while the sign-in is waiting. The hub checks the saved credential and counter again before issuing a session. If the owner removes that passkey or a newer counter has already been saved, the pending sign-in fails.
 
-`agentio login` uses the polling interval and expiry supplied by the hub, including fractional seconds. A rate-limit response doubles the interval for subsequent polls. A denial or expiry leaves the existing login intact.
+`agentio login` reuses the connection to the hub while waiting for approval. If the hub asks to close the connection, the next poll opens a new one. The CLI uses the polling interval and expiry supplied by the hub, including fractional seconds. A rate-limit response doubles the interval for subsequent polls. A denial or expiry leaves the existing login intact.
 
 While one browser approves a login, other browsers cannot approve or deny the same request. The CLI continues to see `pending` until the hub saves the new key. The hub checks the old key again before replacing it, so a rotation during the wait preserves the rotated key. If the approval fails or is cancelled, the request becomes available again until it expires. Switching vaults clears all login requests.
 

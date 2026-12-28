@@ -814,14 +814,23 @@ impl HubHttp<'_> {
     }
 }
 
-pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
-    let path = format!("/v1/device{suffix}");
-    let mut res = HubHttp {
-        agent: &hub_agent(),
-        base,
-        token: None,
+// A device login can poll for ten minutes. Keep one connection pool for
+// the whole exchange, separate from the authenticated discovery client.
+pub(crate) fn device_requests(base: &str) -> impl Fn(&str, &Value) -> Result<Value> + '_ {
+    let agent = hub_agent();
+    move |suffix, body| {
+        let http = HubHttp {
+            agent: &agent,
+            base,
+            token: None,
+        };
+        device_request(&http, suffix, body)
     }
-    .fetch("POST", &path, Some(&body), None, HUB_TIMEOUT)?;
+}
+
+fn device_request(http: &HubHttp<'_>, suffix: &str, body: &Value) -> Result<Value> {
+    let path = format!("/v1/device{suffix}");
+    let mut res = http.fetch("POST", &path, Some(body), None, HUB_TIMEOUT)?;
     let fields = if suffix.is_empty() {
         Object(&[
             ("userCode", Keep),
