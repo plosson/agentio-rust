@@ -135,6 +135,10 @@ COPY scripts/install.sh /install.sh
 ARG VERSION
 RUN AGENTIO_INSTALL_DIR=/release AGENTIO_INSTALL_VERSION="$VERSION" sh /install.sh
 
+FROM reference AS published-rss
+WORKDIR /work/rust
+COPY --from=published /release /work/rust/target/release
+
 FROM debian:trixie-slim AS packaged-upgrade
 COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=previous-updater /previous-test /previous-test

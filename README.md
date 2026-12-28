@@ -662,7 +662,14 @@ The first script builds Docker development and Chromium test images, runs Rust t
 
 Run `./tests/elastic-server.sh` to compare both CLIs against Elasticsearch 8.17.3 on an internal Docker network. It uses disposable vaults and a temporary API key restricted to one index. No ports are published.
 
-For an optional live comparison, run `./tests/rss-live.sh`. It uses Docker with outbound HTTPS and separate disposable vaults. Both CLIs discover the Atom feed on this repository’s public GitHub releases page, list the newest article and retrieve its full content. The script compares stdout and stderr. It needs no GitHub credentials. A new release published during the test can change the feed between requests.
+For an optional live comparison, run `./tests/rss-live.sh` to test the current checkout. To test a published Linux build, choose the Docker platform and release version.
+
+```sh
+./tests/rss-live.sh --release linux/arm64 3.61.2
+./tests/rss-live.sh --release linux/amd64 3.61.2
+```
+
+The release check installs the requested version inside Docker and compares it with the pinned Bun source. Both clients use separate disposable vaults and outbound HTTPS without GitHub credentials. They discover the Atom feed from the public releases page, list one and two articles, and retrieve both articles by link. The script checks article order and compares stdout and stderr. A release published during the test can change the feed between requests.
 
 The [vault handoff test](tests/vault-handoff.sh) starts the Bun hub, switches to standalone Rust and returns to Bun. Three isolated containers share one disposable Docker volume. The test verifies that the original read-only key follows a renamed profile, hidden profiles stay inaccessible, and SQLite data and usage history survive both switches.
 The Rust CLI and worker share a Cargo package version. The `reference` image and checked-in `catalog.json` retain the pinned Bun version. The `comparison` image sets only the disposable Bun package’s version to the Rust version so tests can compare versioned headers, status reports and generated documentation. Release tests check both packed binaries and both documentation formats independently of Bun.

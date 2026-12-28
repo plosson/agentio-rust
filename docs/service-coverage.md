@@ -82,7 +82,7 @@ The [provider suites](../tests/provider-hosts.sh) run the Rust executable and Bu
 
 ## Live RSS verification
 
-The [public feed test](../tests/rss-live.sh) passed in Docker at Rust revision `909de8e` against Bun revision `cfa5d7a`. Both CLIs discovered the release feed from the GitHub releases page, listed the newest article and retrieved the full v3.61.1 release notes by link. All three commands produced identical stdout and stderr. This covers public HTTPS access without credentials. The [offline RSS tests](../tests/rss.ts) also check which URLs were requested when a page advertises multiple feeds.
+The [public feed test](../tests/rss-live.sh) passed with both [v3.61.2 Linux downloads](https://github.com/plosson/agentio-rust/releases/tag/v3.61.2) against Bun revision `cfa5d7a`. Docker installed each release pair from GitHub on `linux/amd64` and `linux/arm64`. Each architecture matched Bun’s stdout and stderr on five calls. The clients discovered the Atom feed from the GitHub releases page, listed one and two articles in the same order, and fetched the full v3.61.2 and v3.61.1 notes by link. This covers public HTTPS access without credentials. The [offline RSS tests](../tests/rss.ts) also check which URLs were requested when a page advertises multiple feeds.
 
 ## Profile management
 
