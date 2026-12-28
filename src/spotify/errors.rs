@@ -103,14 +103,21 @@ const DIAGNOSTIC: services::fields::Fields = &[
     ("error_description", Shape::Display),
 ];
 
-pub(super) const PLAYLIST_EVENT: &str = "SPOTIFY_PLAYLIST_EVENT";
+pub(super) const PROVIDER_EVENT: &str = "SPOTIFY_PROVIDER_EVENT";
 const PLAYLIST_MESSAGE: &str =
     "Spotify only allows reading or changing playlists you own or collaborate on.";
 
 // The upstream CLI puts the provider value itself in the JSON suggestion.
 // Redact before serializing so a token containing quotes cannot break JSON.
-fn playlist_event(body: &str, field: Option<&str>, fallback: &str, token: &str) -> Error {
-    let mut event = Error::event("PERMISSION_DENIED", PLAYLIST_MESSAGE);
+fn provider_event(
+    body: &str,
+    field: Option<&str>,
+    fallback: &str,
+    token: &str,
+    api_error: Option<(&str, &str)>,
+) -> Error {
+    let (code, message) = api_error.unwrap_or(("PERMISSION_DENIED", PLAYLIST_MESSAGE));
+    let mut event = Error::event(code, "");
     let doc = field
         .and_then(|path| {
             JsonDocument::project(body, |safe| {
@@ -126,24 +133,39 @@ fn playlist_event(body: &str, field: Option<&str>, fallback: &str, token: &str) 
         .unwrap_or_else(|| Value::from(fallback).into());
     let redact = !token.is_empty() && {
         let quoted = js_json(&Value::from(token), false);
-        doc.render(false).contains(&quoted[1..quoted.len() - 1])
+        fallback.contains(token) || doc.render(false).contains(&quoted[1..quoted.len() - 1])
     };
     let event = doc.map(|value| {
-        event["suggestion"] = if redact { "[token]".into() } else { value };
+        let reason = if redact { "[token]".into() } else { value };
+        // Provider text may contain a literal newline followed by "Suggestion: ".
+        // Keep it in the message instead of parsing it as CLI formatting.
+        if api_error.is_some() {
+            let detail = format!("{message}{}", js_label(&reason));
+            event["message"] = if token.is_empty() {
+                detail
+            } else {
+                detail.replace(token, "[token]")
+            }
+            .into();
+        } else {
+            event["message"] = message.into();
+            event["suggestion"] = reason;
+        }
         event
     });
-    Error(PLAYLIST_EVENT, event.render(false))
+    Error(PROVIDER_EVENT, format!("{code}\n{}", event.render(false)))
 }
 
 #[test]
 fn playlist_json_redacts_reflected_tokens() {
-    let err = playlist_event(
+    let err = provider_event(
         r#"{"error":{"details":["quote\u0022secret"]}}"#,
         Some("/error"),
         "",
         "quote\"secret",
+        None,
     );
-    let event: Value = serde_json::from_str(&err.1).unwrap();
+    let event: Value = serde_json::from_str(err.1.split_once('\n').unwrap().1).unwrap();
     assert_eq!(event["suggestion"], "[token]");
 }
 
@@ -234,15 +256,23 @@ pub(super) fn api(
             "Add their email under User Management in the Spotify Developer Dashboard (max 5 users)",
         ),
         403 if path.to_ascii_lowercase().contains("playlist") => match json_token {
-            Some(token) => playlist_event(body, reason_field, &reason, token),
+            Some(token) => provider_event(body, reason_field, &reason, token, None),
+            // An empty array is truthy in JS, even though String([]) is empty.
+            None if reason_field.is_some() && reason.is_empty() => Error(
+                PROVIDER_EVENT,
+                format!("PERMISSION_DENIED\nError [PERMISSION_DENIED]: {PLAYLIST_MESSAGE}\nSuggestion: "),
+            ),
             None => suggestion("PERMISSION_DENIED", PLAYLIST_MESSAGE, &reason),
         },
         _ => {
             let code = crate::services::http_code(status);
-            Error(
-                code,
-                format!("Spotify API error ({status} {method} {path}): {reason}"),
-            )
+            let prefix = format!("Spotify API error ({status} {method} {path}): ");
+            if let Some(token) = json_token
+                && (reason.contains("\nSuggestion: ") || reason.contains(char::REPLACEMENT_CHARACTER))
+            {
+                return provider_event(body, reason_field, &reason, token, Some((code, &prefix)));
+            }
+            Error(code, format!("{prefix}{reason}"))
         }
     }
 }

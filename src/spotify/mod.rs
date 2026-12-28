@@ -275,7 +275,7 @@ impl Api<'_> {
                     LIMIT,
                     self.json_errors.then_some(self.token.as_ref()),
                 );
-                if err.0 == errors::PLAYLIST_EVENT {
+                if err.0 == errors::PROVIDER_EVENT {
                     return Err(err);
                 }
                 // Providers may JSON-escape a token in the diagnostic.
@@ -502,7 +502,17 @@ fn folded_name(row: &Value) -> Result<String> {
 }
 
 fn fold_field(value: &Value) -> Result<String> {
-    value.as_str().map(fold).ok_or_else(|| Error("UNKNOWN_ERROR",r#"value.normalize is not a function. (In 'value.normalize("NFD")', 'value.normalize' is undefined)"#.into()))
+    if let Some(name) = value.as_str() {
+        return Ok(fold(name));
+    }
+    let actual = match value.get("normalize") {
+        None => "undefined".into(),
+        Some(Value::Array(_)) => "an instance of Array".into(),
+        Some(Value::Object(_)) => "an instance of Object".into(),
+        Some(Value::String(s)) => format!("\"{s}\""),
+        Some(other) => js_label(other),
+    };
+    Err(Error("UNKNOWN_ERROR", format!(r#"value.normalize is not a function. (In 'value.normalize("NFD")', 'value.normalize' is {actual})"#)))
 }
 fn matching_names<'a>(rows: &'a [Value], name: &str) -> Result<Vec<&'a Value>> {
     let needle = fold(name);
@@ -527,9 +537,14 @@ pub fn run(ctx: &Context) -> Result<()> {
     // A playlist lookup can fail and then fall back to a name search.
     // Only report a provider error if it reaches the command boundary.
     match execute(ctx, &api) {
-        Err(Error(errors::PLAYLIST_EVENT, event)) => {
-            println!("{event}");
-            Err(Error("REPORTED_ERROR", "PERMISSION_DENIED".into()))
+        Err(Error(errors::PROVIDER_EVENT, event)) => {
+            let (code, output) = event.split_once('\n').expect("provider event has a code");
+            if api.json_errors {
+                println!("{output}");
+            } else {
+                eprintln!("{output}");
+            }
+            Err(Error("REPORTED_ERROR", code.into()))
         }
         result => result,
     }

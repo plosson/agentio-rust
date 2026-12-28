@@ -26,6 +26,11 @@ const server=Bun.serve({...listener,async fetch(req){
   }
   if(mode.startsWith("denied:")&&u.pathname==="/me")return Response.json({id:"owner"});
   if(mode.startsWith("denied:"))return new Response(mode.slice(7),{status:403});
+  if(mode.startsWith("error:"))return new Response(mode.slice(6),{status:400});
+  if(mode.startsWith("bad-name:")){
+    const name={normalize:JSON.parse(mode.slice(9))};
+    return Response.json({devices:[{...devices[0],name}]});
+  }
   if(mode==="imported"){
     const bearer=req.headers.get("authorization");
     if(bearer!=="Bearer 123456"&&bearer!=="Bearer legacy-token"&&bearer!=="Bearer fixture-éÿ"){
@@ -107,6 +112,17 @@ try{
     const playback=expected.calls.filter(c=>c.path!=="/token");
     const sent=playback.filter(c=>c.method!=="GET");
     assert.equal(sent.length,writes);
+    if(mode.startsWith("error:")||mode.startsWith("bad-name:")){
+      assert.notEqual(expected.status,0);
+      assert.deepEqual(playback.map(c=>c.path),["/me/player/devices"]);
+      if(mode.startsWith("error:")&&command.includes("--json")){
+        const event=JSON.parse(expected.out);
+        assert.equal(event.code,"API_ERROR");
+        assert(!("suggestion" in event));
+      }
+      count++;
+      return;
+    }
     if(mode.startsWith("denied:")){
       assert.notEqual(expected.status,0);
       const paths=command[1]==="list"?["/me","/me/playlists?limit=50&offset=0"]:
@@ -157,9 +173,18 @@ try{
     count++;
   }
   const mix = "spotify:playlist:mix";
+  for(const normalize of [42,null,false,[],{},"test"]){
+    await check(["pause","--device","cafe","--profile","demo"],0,"bad-name:"+JSON.stringify(normalize));
+  }
+  for(const flags of [[],["--json"]]){
+    for(const message of ["first\nSuggestion: second","a\udfff",["a\udfff","b"],"a\ufffd"]){
+      await check(["devices","--profile","demo",...flags],0,"error:"+JSON.stringify({error:{message}}));
+    }
+    await check(["playlist","list","--profile","demo",...flags],0,"denied:");
+  }
   // The provider can supply a reason code without a human-readable message.
   for(const reason of [{reason:"ACCESS_DENIED",status:403},{message:["private",42]},
-      {message:"Private playlist"},{message:403},{message:"Private\udfff"},null]){
+      {message:[]},{message:"Private playlist"},{message:403},{message:"Private\udfff"},null]){
     for(const flags of [[],["--json"]]){
       await check(["playlist","list","--profile","demo",...flags],0,"denied:"+JSON.stringify({error:reason}));
     }
