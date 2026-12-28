@@ -38,15 +38,46 @@ pub(super) fn decode_body(response: Response<Body>) -> Result<Response<Body>, ur
         builder = builder.charset(charset);
     }
     let decoded = builder.reader(Decoded {
-        wire: Some((codec, body.into_reader())),
+        wire: Some(body.into_reader()),
+        codec,
         stream: Box::new(io::empty()),
     });
     Ok(Response::from_parts(parts, decoded))
 }
 
 struct Decoded {
-    wire: Option<(Vec<u8>, ureq::BodyReader<'static>)>,
+    wire: Option<ureq::BodyReader<'static>>,
+    codec: Vec<u8>,
     stream: Box<dyn Read + Send + Sync>,
+}
+
+// Distinguish a premature HTTP close from a decoder reaching the end
+// of a fully transferred but invalid frame. Both can yield UnexpectedEof.
+struct Wire(ureq::BodyReader<'static>);
+
+impl Read for Wire {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.0.read(out).map_err(|e| io::Error::new(e.kind(), e))
+    }
+}
+
+fn unwrap_wire(error: io::Error) -> io::Error {
+    error.downcast::<io::Error>().unwrap_or_else(|e| e)
+}
+
+#[derive(Debug)]
+struct DecodeFailure(&'static str);
+
+impl std::fmt::Display for DecodeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.trim_start_matches(": "))
+    }
+}
+
+impl std::error::Error for DecodeFailure {}
+
+pub(super) fn detail(error: &io::Error) -> Option<&'static str> {
+    Some(error.get_ref()?.downcast_ref::<DecodeFailure>()?.0)
 }
 
 impl Read for Decoded {
@@ -56,19 +87,30 @@ impl Read for Decoded {
         }
         // Delay even the first byte until the caller requests the body.
         // An empty wire body has no compression frame to validate.
-        if let Some((codec, wire)) = self.wire.take() {
-            let mut reader = BufReader::new(wire);
-            if reader.fill_buf()?.is_empty() {
+        if let Some(wire) = self.wire.take() {
+            let mut reader = BufReader::new(Wire(wire));
+            if reader.fill_buf().map_err(unwrap_wire)?.is_empty() {
                 return Ok(0);
             }
-            self.stream = match codec.as_slice() {
+            self.stream = match self.codec.as_slice() {
                 b"zstd" => Box::new(zstd::stream::read::Decoder::with_buffer(reader)?),
                 b"gzip" => Box::new(Gzip::new(reader)),
                 b"br" => Box::new(brotli_decompressor::Decompressor::new(reader, 16 * 1024)),
                 _ => Box::new(Deflate::new(reader)),
             };
         }
-        self.stream.read(out)
+        self.stream.read(out).map_err(|e| {
+            if let Ok(original) = e.downcast::<io::Error>() {
+                return original;
+            }
+            // Keep the fetch error name without exposing signed URLs.
+            let detail = match self.codec.as_slice() {
+                b"zstd" => ": ZstdDecompressionError while decoding the response body",
+                b"br" => ": BrotliDecompressionError while decoding the response body",
+                _ => ": ZlibError while decoding the response body",
+            };
+            io::Error::new(io::ErrorKind::InvalidData, DecodeFailure(detail))
+        })
     }
 }
 
@@ -199,6 +241,25 @@ mod tests {
         Compression,
         read::{DeflateEncoder, ZlibEncoder},
     };
+    #[test]
+    fn buffered_decode_errors_identify_the_codec() {
+        for (codec, name) in [
+            ("gzip", "ZlibError"),
+            ("deflate", "ZlibError"),
+            ("br", "BrotliDecompressionError"),
+            ("zstd", "ZstdDecompressionError"),
+        ] {
+            let response = Response::builder()
+                .header(header::CONTENT_ENCODING, codec)
+                .body(Body::builder().data(b"broken payload".to_vec()))
+                .unwrap();
+            let mut decoded = decode_body(response).unwrap();
+            let error = super::super::response_bytes(decoded.body_mut(), 512, "test").unwrap_err();
+            assert_eq!(error.0, "UNKNOWN_ERROR");
+            assert_eq!(error.1, format!("{name} while decoding the response body"));
+        }
+    }
+
     #[test]
     fn padded_gzip_members_and_incomplete_transfers() {
         use flate2::read::GzEncoder;

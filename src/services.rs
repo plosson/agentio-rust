@@ -458,9 +458,13 @@ fn interrupted_body(error: &std::io::Error) -> bool {
     )
 }
 
-/// Bun reports a disconnected body separately from a failed initial fetch.
+/// Distinguish HTTP body failures from local file errors during streaming.
 pub(crate) fn body_disconnect(error: &std::io::Error) -> Option<Error> {
-    interrupted_body(error).then(incomplete_body)
+    if interrupted_body(error) {
+        return Some(incomplete_body());
+    }
+    encoding::detail(error)
+        .map(|detail| Error("UNKNOWN_ERROR", detail.trim_start_matches(": ").into()))
 }
 
 pub(crate) fn incomplete_body() -> Error {
@@ -522,6 +526,7 @@ pub(crate) fn transport_detail(error: ureq::Error) -> &'static str {
             ": ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
         }
         ureq::Error::Io(e) if interrupted_body(&e) => CONNECTION_RESET,
+        ureq::Error::Io(e) => encoding::detail(&e).unwrap_or_default(),
         ureq::Error::Timeout(_) => ": The operation timed out.",
         _ => "",
     }

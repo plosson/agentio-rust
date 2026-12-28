@@ -29,7 +29,8 @@ const images=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(u.pathname.startsWith("/compressed/")){
     const [, ,codec,variant]=u.pathname.split("/");
     const encode=codecs[codec as keyof typeof codecs];
-    const data=variant==="padded"?Buffer.concat([encode(coverBytes),Buffer.alloc(32)]):
+    const data=variant==="broken"?Buffer.from("broken payload"):
+      variant==="padded"?Buffer.concat([encode(coverBytes),Buffer.alloc(32)]):
       variant==="tail"?Buffer.concat([encode(coverBytes),Buffer.from("tail")]):
       variant==="empty"?Buffer.alloc(0):variant==="joined"?
       Buffer.concat([encode(coverBytes.subarray(0,3)),encode(coverBytes.subarray(3))]):encode(coverBytes);
@@ -250,7 +251,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
     calls.at(-1).mime=req.headers.get("content-type");
     calls.at(-1).accept=req.headers.get("accept");
     if(req.method==="PUT")return new Response(null,{status:202});
-    if(mode.startsWith("compressed/"))return Response.json([{url:images.url.origin+"/"+mode}]);
+    if(mode.startsWith("compressed/"))return Response.json([{url:images.url.origin+"/"+mode+(mode.endsWith("/broken")?"?signature=fixture-only":"")}]);
     if(mode==="cover-large"||mode==="cover-deep"){
       const extra=mode==="cover-large"?'"'+"x".repeat(32*1024*1024)+'"':"[".repeat(600)+"0"+"]".repeat(600);
       const url=JSON.stringify(images.url.origin+"/cover");
@@ -426,7 +427,8 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const program=new Command();
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const previous=Buffer.from("old, longer cover bytes");
-  const preserve=(!!output&&scenario.startsWith("art:"))||scenario.startsWith("cover-cut")||["cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
+  const corrupt=scenario.startsWith("compressed/")&&scenario.endsWith("/broken");
+  const preserve=corrupt||(!!output&&scenario.startsWith("art:"))||scenario.startsWith("cover-cut")||["cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
   const seed=()=>{if(output && (scenario==="redirect"||scenario.startsWith("compressed/")||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
@@ -439,7 +441,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   catch(e){
     const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
     const badShape=(scenario.startsWith("diagnostic:") || scenario.startsWith("library-scan:") || scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
-    if(!e.code && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
+    if(!e.code && !corrupt && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
   finally{console.log=log;console.error=error;process.stdout.write=write}
@@ -552,6 +554,13 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.deepEqual(downloaded,expectedBytes);
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
       if(downloaded)rmSync(output);
+    }
+    if(corrupt){
+      // Bun includes the full signed URL and a Bun-specific fetch debugging hint.
+      // Compare the diagnosis while ensuring the Rust error keeps the URL private.
+      assert.match(diagnostics,/^UNKNOWN_ERROR: (ZlibError|BrotliDecompressionError|ZstdDecompressionError) fetching ".*signature=fixture-only"/);
+      diagnostics=diagnostics.split(" fetching ")[0]+" while decoding the response body\n";
+      assert(!err.includes("fixture-only")&&!err.includes(images.url.origin));
     }
     // The test intercepts console output before Bun encodes both streams as UTF-8.
     assert.equal(err,Buffer.from(diagnostics).toString());
@@ -1079,7 +1088,7 @@ try{
   for(const codec of ["gzip","deflate"])for(const framing of ["length","chunked"])
     await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"cover-cut:"+codec+":"+framing,"",true);
   for(const codec of Object.keys(codecs)){
-    for(const variant of ["normal","upper","empty",...["gzip","zstd"].includes(codec)?["joined"]:[],
+    for(const variant of ["normal","upper","empty","broken",...["gzip","zstd"].includes(codec)?["joined"]:[],
       ...["gzip","deflate"].includes(codec)?["padded"]:[],...codec==="deflate"?["tail"]:[]]){
       await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"compressed/"+codec+"/"+variant,"",true);
     }
