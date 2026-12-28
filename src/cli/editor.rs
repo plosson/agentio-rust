@@ -878,7 +878,12 @@ fn edit_line<W: Write + IsTerminal>(
         // same chunk still cancels it, even after an affirmative Enter.
         // Plain readline questions close synchronously on the first line.
         let interrupted = inquirer && matches!(first, b'\n' | b'\r') && rest.contains(&3);
-        if (terminal || piped_question || piped.is_some()) && matches!(first, b'\n' | b'\r') {
+        if first == 3 {
+            // Bulk renewal can continue after Ctrl+C. Discard only the
+            // interrupted prompt's buffered input, never a later answer.
+            let len = chunk.len();
+            input.consume(len);
+        } else if (terminal || piped_question || piped.is_some()) && matches!(first, b'\n' | b'\r') {
             // Each readline interface owns its input chunk. A multiline
             // paste must not answer the next question or confirmation.
             let len = chunk.len();

@@ -43,6 +43,7 @@ if [ "${1:-}" = provider ]; then
         bun tests/google-bulk-renewal.ts --https
         bun tests/google-hub-renewal.ts --https
     fi
+    if [ "$2" = account-oauth ]; then bun tests/account-bulk-renewal.ts --https; fi
     if [ "$2" = atlassian-auth ]; then bun tests/atlassian-bulk-renewal.ts --https; fi
     if [ "$2" = provider-keepalive ]; then bun tests/provider-rotation.ts --https; fi
     if [ "$2" = falco-auth ]; then bun tests/falco-renewal.ts --https; fi
