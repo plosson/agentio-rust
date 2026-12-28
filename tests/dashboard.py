@@ -331,7 +331,16 @@ try:
     wait.until(lambda b: "Client <office>" in visible("#main h1").text)
     click('[data-action="edit-scope"]')
     click('input[name="scope-scope"][value="some"]')
-    click('form[data-submit="save-scope"] .primary')
+    hold_patch('form[data-submit="save-scope"] .primary')
+    click('[data-action="cancel-scope"]')
+    click('[data-action="edit-scope"]')
+    click('input[name="scope-scope"][value="some"]')
+    click('input[name="scope-ref"][value="secrets/demo"]')
+    release_refresh()
+    wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), "Saved"))
+    assert browser.execute_script("return document.querySelector('[name=scope-ref]')?.checked") is False, \
+        "A late scope save closed the new draft"
+    click('[data-action="cancel-scope"]')
     visible('[data-action="edit-scope"]')
     # Commit each operation at the daemon, then reverse response order.
     # No reload should be needed to see the same rights as the paired CLI.
@@ -386,14 +395,32 @@ try:
     toggle_setting(ro)
     assert_machine_rights()
 
+    # Let the previous switch notifications clear the rate button.
+    wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, "#toasts .toast")))
+    click('[data-action="edit-scope"]')
+    click('input[name="scope-scope"][value="all"]')
     click('[data-action="edit-rate"]')
+    assert browser.find_element(By.CSS_SELECTOR, 'input[name="scope-scope"][value="all"]').is_selected()
     field = visible("#rate-input")
     field.clear()
     field.send_keys("117")
+    click('input[name="unlimited"]')
+    click('[data-action="cancel-scope"]')
+    assert not visible("#rate-input").is_enabled()
+    click('input[name="unlimited"]')
+    assert visible("#rate-input").get_property("value") == "117"
     hold_save("save-rate")
     toggle_setting(ro)
+    field = visible("#rate-input")
+    assert field.get_property("value") == "117"
+    field.clear()
+    field.send_keys("118")
     release_refresh()
     wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), "117 requests a minute"))
+    assert browser.execute_script("return document.querySelector('#rate-input')?.value") == "118", \
+        "A late rate save discarded the new draft"
+    click('[data-action="cancel-rate"]')
+    assert "117/min" in visible("#main").text
     assert browser.find_element(By.CSS_SELECTOR, ro).is_selected(), "Late rate change reverted read-only"
     assert remote_status(client)["services"]["secrets"][0]["readOnly"]
     toggle_setting(ro)
@@ -489,6 +516,14 @@ try:
         browser.switch_to.window(first_tab)
         wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
         if editor == "form":
+            # A redraw must preserve both the selection and the scope the
+            # owner originally saw, even after the visibility refresh.
+            click('[data-action="edit-rate"]')
+            click('[data-action="cancel-rate"]')
+            selected = browser.execute_script("""
+                return [...document.querySelectorAll('input[name=scope-ref]:checked')].map(e => e.value).sort()
+            """)
+            assert selected == ["secrets/demo", "secrets/later"], selected
             click('form[data-submit="save-scope"] .primary')
         else:
             browser.execute_script("window.sendEdit()")

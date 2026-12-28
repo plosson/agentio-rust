@@ -696,8 +696,7 @@ function profileChecks(prefix, selected) {
 }
 
 /** "All profiles" or "Choose profiles…", for changing what a machine can use. */
-function profileChooser(prefix, selected) {
-  const all = selected === '*';
+function profileChooser(prefix, { all, selected }) {
   return html`
     <label class="radio-card"><input type="radio" name="${prefix}-scope" value="all" ${all ? raw('checked') : ''}>
       <span><span class="title">All profiles</span><span class="help">Including profiles added later</span></span></label>
@@ -706,8 +705,9 @@ function profileChooser(prefix, selected) {
 }
 
 function readProfileChoice(form, prefix) {
-  if (form.querySelector(`input[name="${prefix}-scope"]:checked`).value === 'all') return '*';
-  return [...form.querySelectorAll(`input[name="${prefix}-ref"]:checked`)].map((i) => i.value);
+  const all = form.querySelector(`input[name="${prefix}-scope"]:checked`).value === 'all';
+  const selected = [...form.querySelectorAll(`input[name="${prefix}-ref"]:checked`)].map((i) => i.value);
+  return { all, selected };
 }
 
 /** The three presets. "Read everything" is the default (read-only). */

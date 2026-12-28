@@ -165,6 +165,8 @@ The same browser suite delays profile and machine save responses while the owner
 
 The [machine settings checks](../tests/dashboard.py) compare Chromium’s permission switches with a paired CLI’s status after the daemon commits overlapping changes to read-only access, profile management and the request limit. The browser receives responses out of order, including a delayed read during a third edit. The suite counts nine PATCH requests for nine actions to check that the dashboard never resubmits a change when it refreshes the machine.
 
+Chromium also opens the profile and request-limit editors together. It checks that redraws preserve the access mode, individual profile choices, typed limit and “No limit” setting. Delayed saves must leave newer drafts open. After a second tab removes access, the first tab forces a redraw before saving. The daemon must reject the stale selection, and the paired CLI must still lack the removed profile.
+
 The [dashboard sign-out test](../tests/dashboard.py) delays a background refresh until after the owner signs out. Chromium checks that the sign-in screen stays visible, that the next sign-in starts with an untested profile, and that running a new check reports the stored secret count.
 
 The [Chromium dashboard test](../tests/dashboard.py) holds a profile check response while the owner tries a duplicate name and then completes a rename. When the response arrives, the renamed profile shows the result and its Test button becomes available again. [Daemon checks](../tests/dashboard-edits.ts) compare status reports with Bun while the owner removes or renames a profile during validation.

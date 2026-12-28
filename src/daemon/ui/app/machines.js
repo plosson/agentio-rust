@@ -39,7 +39,7 @@ VIEWS.machine = (route) => {
   if (!k) return systemPage({ title: 'Not found', why: 'This machine was revoked or renamed.', action: html`<a class="button" href="#machines">Back to machines</a>` });
   const now = Date.now();
   const refs = reachableRefs(k, allRefs());
-  const editing = state.ui.editScope === k.id;
+  const editing = state.ui.editScope?.id === k.id;
   const names = serviceNames(refs.map((ref) => ({ service: ref.slice(0, ref.indexOf('/')) })), displayName);
   const value = k.allowedProfiles === '*' ? 'All profiles' : names.length ? listSummary(names) : 'No profiles';
   const seen = machineSeen(k, now);
@@ -51,7 +51,7 @@ VIEWS.machine = (route) => {
         ${displayPanel('Can use', value, `${k.readOnly ? 'Read-only' : 'Read and write'} · ${seen.word.toLowerCase()}`)}
         <h2>Profiles ${editing ? '' : html`<button class="button link" data-action="edit-scope" data-id="${k.id}">Change</button>`}</h2>
         ${editing
-          ? html`<form data-submit="save-scope" data-id="${k.id}" data-scope="${JSON.stringify(k.allowedProfiles)}">${profileChooser('scope', k.allowedProfiles)}
+          ? html`<form data-submit="save-scope" data-id="${k.id}" data-change="scope-draft">${profileChooser('scope', state.ui.editScope)}
               <div class="actions"><button type="button" class="button" data-action="cancel-scope">Cancel</button><button class="button primary">Save</button></div></form>`
           : refs.length
             ? html`<ul class="list">${refs.map((ref) => {
@@ -86,19 +86,15 @@ VIEWS.machine = (route) => {
 
 /** The request limit row: its value and Change, or the form that edits it. */
 function rateSetting(k) {
-  if (state.ui.editRate !== k.id) {
+  if (state.ui.editRate?.id !== k.id) {
     return html`<div class="setting"><span class="text">Requests per minute</span>
       <span class="mono" id="rate-${k.id}">${rateLabel(k.requestsPerMinute)}</span>
       <button type="button" class="button link" data-action="edit-rate" data-id="${k.id}">Change</button></div>`;
   }
-  // After a refused save the form shows what was typed, not the stored value.
-  const draft = state.ui.rateDraft;
-  const unlimited = draft ? draft.unlimited : k.requestsPerMinute === null;
-  const text = draft ? draft.text : unlimited ? '' : String(k.requestsPerMinute ?? DEFAULT_RATE);
-  const error = state.ui.rateError;
+  const { text, unlimited, error } = state.ui.editRate;
   return html`<form class="setting rate-edit" data-submit="save-rate" data-id="${k.id}" novalidate>
     <label class="text" for="rate-input">Requests per minute</label>
-    <input class="input mono" id="rate-input" name="rate" type="number" inputmode="numeric" min="1" max="${MAX_RATE}" step="1"
+    <input class="input mono" id="rate-input" name="rate" data-input="rate-draft" type="number" inputmode="numeric" min="1" max="${MAX_RATE}" step="1"
       value="${text}" ${unlimited ? raw('disabled') : ''}
       ${error ? raw('aria-invalid="true" aria-describedby="rate-error"') : ''}>
     <label class="check"><input type="checkbox" name="unlimited" data-change="rate-unlimited" ${unlimited ? raw('checked') : ''}> No limit</label>
@@ -109,28 +105,36 @@ function rateSetting(k) {
 }
 
 ACTIONS['edit-rate'] = (el) => {
-  state.ui.editRate = el.dataset.id;
-  state.ui.rateError = '';
-  state.ui.rateDraft = null;
+  const key = keyById(el.dataset.id);
+  if (!key) return;
+  const unlimited = key.requestsPerMinute === null;
+  state.ui.editRate = { id: key.id, unlimited, text: unlimited ? '' : String(key.requestsPerMinute ?? DEFAULT_RATE) };
   render();
   const input = $('rate-input');
   if (input && !input.disabled) { input.focus(); input.select(); }
 };
-ACTIONS['cancel-rate'] = () => { state.ui.editRate = null; state.ui.rateError = ''; state.ui.rateDraft = null; render(); };
+ACTIONS['cancel-rate'] = () => { state.ui.editRate = null; render(); };
+
+// Replace the draft on every edit. Only the exact draft submitted by the
+// owner can be closed by the response, even after a cancel and reopen.
+INPUTS['rate-draft'] = (input) => {
+  state.ui.editRate = { id: input.form.dataset.id, text: input.value, unlimited: input.form.elements.unlimited.checked };
+};
 
 CHANGES['rate-unlimited'] = (input) => {
   const field = input.form.elements.rate;
   field.disabled = input.checked;
   if (!input.checked) { if (!field.value) field.value = String(DEFAULT_RATE); field.focus(); }
+  INPUTS['rate-draft'](field);
 };
 
 SUBMITS['save-rate'] = async (form) => {
+  const draft = state.ui.editRate;
   const text = form.elements.rate.value;
   const unlimited = form.elements.unlimited.checked;
   const read = readRate(text, unlimited);
   if ('error' in read) {
-    state.ui.rateError = read.error;
-    state.ui.rateDraft = { text, unlimited };
+    state.ui.editRate = { id: form.dataset.id, text, unlimited, error: read.error };
     render();
     const input = $('rate-input');
     if (input) input.focus();
@@ -138,9 +142,7 @@ SUBMITS['save-rate'] = async (form) => {
   }
   const key = await patchKey(form.dataset.id, { requestsPerMinute: read.value });
   if (!key) return;
-  state.ui.editRate = null;
-  state.ui.rateError = '';
-  state.ui.rateDraft = null;
+  if (state.ui.editRate === draft) state.ui.editRate = null;
   const limit = key.requestsPerMinute;
   toast(`${key.name}: ${limit === null ? 'no request limit' : `${limit ?? DEFAULT_RATE} requests a minute`}`);
   render();
@@ -163,7 +165,16 @@ function revokedView(revoked) {
     </div>`;
 }
 
-ACTIONS['edit-scope'] = (el) => { state.ui.editScope = el.dataset.id; render(); };
+ACTIONS['edit-scope'] = (el) => {
+  const key = keyById(el.dataset.id);
+  if (!key) return;
+  const original = key.allowedProfiles;
+  state.ui.editScope = { id: key.id, original, all: original === '*', selected: original };
+  render();
+};
+CHANGES['scope-draft'] = (form) => {
+  state.ui.editScope = { ...state.ui.editScope, ...readProfileChoice(form, 'scope') };
+};
 ACTIONS['cancel-scope'] = () => { state.ui.editScope = null; render(); };
 
 /** Replaces a key in `state.keys` with the daemon's answer. */
@@ -202,11 +213,12 @@ async function reconcileKey(previous, updated) {
 
 async function patchKey(id, body, edits) {
   const previous = keyById(id);
+  const scope = state.ui.editScope;
   const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });
   if (res.lost) return null;
   if (!res.ok) {
     if (res.body?.code === 'SCOPE_CHANGED') {
-      if (state.ui.editScope === id) state.ui.editScope = null;
+      if (scope?.id === id && state.ui.editScope === scope) state.ui.editScope = null;
       if (!(await loadAll())) return null;
       render();
     }
@@ -217,15 +229,17 @@ async function patchKey(id, body, edits) {
 }
 
 SUBMITS['save-scope'] = async (form) => {
-  const allowedProfiles = readProfileChoice(form, 'scope');
+  const draft = state.ui.editScope;
+  const { all, selected } = readProfileChoice(form, 'scope');
+  const allowedProfiles = all ? '*' : selected;
   if (Array.isArray(allowedProfiles) && allowedProfiles.length === 0) {
     toast('A machine needs at least one profile. To cut it off, revoke it.', 'error');
     return;
   }
   // A visibility refresh may have updated the model behind this open form.
-  const expectedAllowedProfiles = JSON.parse(form.dataset.scope);
+  const expectedAllowedProfiles = draft.original;
   if (await patchKey(form.dataset.id, { allowedProfiles, expectedAllowedProfiles })) {
-    state.ui.editScope = null;
+    if (state.ui.editScope === draft) state.ui.editScope = null;
     toast('Saved');
     render();
   }
