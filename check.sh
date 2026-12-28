@@ -29,6 +29,15 @@ drop_test_image release-test
 build_test_image release-test --build-context desktop-clients=tests/desktop-clients
 docker run --network none --rm "$image_prefix:release-test" sh /work/desktop-oauth.sh bundled
 drop_test_image release-test
+build_test_image desktop-signin --build-context desktop-clients=tests/desktop-clients
+(
+  set -- --rm --network none
+  for host in $(sh tests/provider-hosts.sh desktop-signin); do
+    set -- "$@" --add-host "$host:127.0.0.1"
+  done
+  docker run "$@" "$image_prefix:desktop-signin"
+)
+drop_test_image desktop-signin
 for target in standalone daemon; do
   build_test_image "$target" --build-context desktop-clients=tests/desktop-clients
   docker run --rm --network none -i --entrypoint sh "$image_prefix:$target" \

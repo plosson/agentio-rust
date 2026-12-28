@@ -90,6 +90,14 @@ CMD ["timeout", "60", "sh", "/work/release.sh"]
 FROM release-runtime AS release-test
 COPY --from=release / /dist/
 
+# Run the packaged CLI against loopback OAuth providers, without a test binary.
+FROM release-test AS desktop-signin
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
+WORKDIR /work
+COPY tests/private-ca.sh tests/provider-hosts.sh tests/provider-https.ts tests/desktop-signin.ts tests/
+CMD ["sh", "tests/private-ca.sh", "provider", "desktop-signin"]
+
 FROM build-deps AS dev
 # Keep large reference layers reusable when only Rust sources change.
 COPY --from=session /work/session/target/release/agentio-session /work/rust/target/release/agentio-session
