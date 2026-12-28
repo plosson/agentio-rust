@@ -6,7 +6,8 @@ if(!await Bun.file('/.dockerenv').exists())throw Error('Docker only');
 const home=mkdtempSync('/tmp/kite-cli-');
 const env={...process.env,HOSTNAME:"ignored-override",HOME:home,AGENTIO_HOME:home+'/config',AGENTIO_PASSPHRASE:'docker kite fixture passphrase'};
 const doc={id:"art_a",type:"markdown",version:2,title:"Sample",url:"https://example.test",description:"A note",summary:"An\nexample",summaryVersion:1,updatedAt:"today",content:"hello",workspaceId:"ws"};
-const accounts:Record<string,unknown>={absent:{},nullable:{email:null},empty:{email:""},typed:{email:["reader",42]},invalid:null};
+const accounts:Record<string,unknown>={absent:{},nullable:{email:null},empty:{email:""},typed:{email:["reader",42]},invalid:null,
+ invalidEmail:{email:["reader",{toString:null}]},nestedAccount:{email:"demo@example.org",unused:JSON.parse("[".repeat(540)+"1"+"]".repeat(540))}};
 let requests:string[]=[];
 let polls=0,mode="normal",history=0;
 const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -14,12 +15,19 @@ const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  requests.push(req.method+" "+pathname);
  if(pathname==="/api/auth/device") {
    if((await req.json()).label!=="agentio on "+hostname())return new Response(null,{status:400});
+   if(mode==="truncated-device")return new Response(JSON.stringify({deviceCode:"code",userCode:"sign-in",
+     verificationUrl:origin+"/verify",expiresInSeconds:15,intervalSeconds:1,unused:[1]}).slice(0,-2));
+   if(mode==="extra-device")return Response.json({deviceCode:"code",userCode:"sign-in",unused:"\ud800",
+     verificationUrl:origin+"/verify",expiresInSeconds:15,intervalSeconds:1});
+   if(mode==="unusable-interval")return Response.json({deviceCode:"code",userCode:"sign-in",
+     verificationUrl:origin+"/verify",expiresInSeconds:15,intervalSeconds:[{toString:null}]});
    if(mode==="invalid-interval")return Response.json({deviceCode:"code",userCode:"sign-in",
      verificationUrl:origin+"/verify",expiresInSeconds:0.75,intervalSeconds:"unknown"});
    return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":(mode==="uppercase"?origin.replace("http:", "HTTP:"):origin)+"/verify",expiresInSeconds:mode==="short"?0.25:mode==="string-interval"?2.75:15,intervalSeconds:mode==="string-interval"?"3":1});
  }
  if(pathname==="/api/auth/device/token"){
    if((await req.json()).deviceCode!=="code")return new Response(null,{status:400});
+   if(mode==="extra-token")return Response.json({state:"approved",token:"fixture-secret",unused:"\ud800"});
    if(mode==="unavailable")return Response.json({error:{message:"offline"}},{status:503});
    if(mode==="throttle"&&requests.length===2)return new Response(null,{status:429});
    if(mode==="consumed")return new Response(null,{status:401});
@@ -76,6 +84,14 @@ try{
        // Keep every line emitted by the application itself.
        if(bun)result.err=result.err.replace(/^\(node:\d+\) TimeoutNaNWarning: NaN is not a number\.\nTimeout duration was set to 1\.\n\(Use .*--trace-warnings .*\)\n/m,"");
      }
+     if(mode==="truncated-device"||mode==="unusable-interval"){
+       assert.notEqual(result.status,0);
+       assert.deepEqual(requests,["POST /api/auth/device"]);
+     }
+     if(mode==="invalidEmail"){
+       assert.notEqual(result.status,0,"unusable account label accepted");
+       assert.match(result.err+result.out,/No default value/);
+     }
      const after=readFileSync(vault);
      if(result.status!==0)assert(after.equals(before),"failed sign-in changed the vault");
      const data=JSON.parse(await decryptVault(after.toString(),env.AGENTIO_PASSPHRASE));
@@ -110,7 +126,7 @@ try{
    await checkSetup(["kite","profile","add","--url",value,"--no-browser"]);
    await checkSetup(["profile","add","kite","--no-browser"],value+"\n");
  }
- for(const state of ["uppercase","short","string-interval","invalid-interval","unavailable","throttle"]){
+ for(const state of ["uppercase","short","string-interval","invalid-interval","unavailable","throttle","truncated-device","unusable-interval","extra-device","extra-token"]){
    mode=state;
    await checkSetup([...add,"--profile",state,"--json","--read-only"]);
  }

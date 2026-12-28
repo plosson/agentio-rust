@@ -565,7 +565,7 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
         &format!("{mime}, application/json"),
     )?;
     if !res.status().is_success() {
-        let reply = api.response(&mut res)?;
+        let reply = api.response(&p, &mut res)?;
         return Err(if reply.missing_route() {
             unsupported()
         } else {

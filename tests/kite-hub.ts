@@ -10,7 +10,7 @@ const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
 const phrase="temporary Kite approval fixture";
 const profiles=[{name:"reader",readOnly:true,description:"View"},{name:"writer",description:"Edit"}];
 const calls:string[]=[];
-let name="",denied=false,workspace="";
+let name="",approval="",workspace="";
 const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const {origin,pathname}=new URL(req.url);
   calls.push(req.method+" "+pathname);
@@ -22,11 +22,11 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(pathname==="/api/auth/device/token"){
     assert(!req.headers.has("authorization"));
     assert.deepEqual(await req.json(),{deviceCode:"private-code"});
-    if(denied)return Response.json({state:"denied"},{status:403});
+    if(approval==="denied")return Response.json({state:"denied"},{status:403});
     return Response.json({state:"approved",token:"private-"+name,expiresAt:"2099-01-01T00:00:00Z"});
   }
   assert.equal(req.headers.get("authorization"),"Bearer private-"+name);
-  if(pathname==="/api/auth/me")return Response.json({email:name+"@example.org"});
+  if(pathname==="/api/auth/me")return Response.json({email:approval==="invalid"?{toString:false}:name+"@example.org"});
   if(pathname==="/api/workspaces")return Response.json({workspaces:[
     {id:"inbox",name:"Inbox"},{id:"ws_1",name:"Team"},{id:"Team",name:"Design"}
   ]});
@@ -68,7 +68,7 @@ async function exercise(daemon:string[],client:string[]){
         assert.equal(code===0,ok,args.join(" ")+" "+err);
         if(args[0]==="profile"){
           assert(err.includes("APPROVE"));
-          assert.deepEqual(calls,["POST /api/auth/device","POST /api/auth/device/token",...(ok?["GET /api/auth/me"]:[])]);
+          assert.deepEqual(calls,["POST /api/auth/device","POST /api/auth/device/token",...(approval==="denied"?[]:["GET /api/auth/me"])]);
         }
         results.push({args,code,out,err:err.replaceAll(url,"HUB"),calls:args[1]==="organize"?[...calls].sort():[...calls]});
         return out;
@@ -76,11 +76,11 @@ async function exercise(daemon:string[],client:string[]){
       for(const profile of profiles){
         name=profile.name;
         workspace="inbox";
-        for(denied of [true,false]){
-          await invoke(["profile","reauth","kite",name,"--no-browser"],!denied);
+        for(approval of ["denied","invalid","approved"]){
+          await invoke(["profile","reauth","kite",name,"--no-browser"],approval==="approved");
           const data=JSON.parse(await decryptVault(readFileSync(file,"utf8"),phrase));
           assert.deepEqual(data.config.profiles.kite,profiles);
-          assert.deepEqual(data.credentials.kite[name],denied?grants[name]:
+          assert.deepEqual(data.credentials.kite[name],approval!=="approved"?grants[name]:
             {baseUrl,email:name+"@example.org",token:"private-"+name,expiresAt:"2099-01-01T00:00:00Z"});
         }
         const flags=["--profile",name,"--json"];

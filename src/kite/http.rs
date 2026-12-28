@@ -76,14 +76,44 @@ impl Api<'_> {
     }
     pub(super) fn raw(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
         let mut res = self.send(method, path, body, "application/json")?;
-        self.response(&mut res)
+        self.response(path, &mut res)
     }
-    pub(super) fn response(&self, res: &mut ureq::http::Response<ureq::Body>) -> Result<Reply> {
+    pub(super) fn response(
+        &self,
+        path: &str,
+        res: &mut ureq::http::Response<ureq::Body>,
+    ) -> Result<Reply> {
         let status = res.status().as_u16();
         // Kite's answer() falls back to the HTTP status when reading or
         // parsing the envelope fails. Never parse an incomplete prefix.
         let bytes = services::response_bytes_or_empty(res.body_mut(), 32 * 1024 * 1024, "Kite")?;
-        let data = json_for_output(&services::fetch_text(&bytes)).unwrap_or(Value::Null);
+        let raw = services::fetch_text(&bytes);
+        // Device login and status need only a few fields. Validate skipped
+        // metadata without materializing it or interpreting its UTF-16.
+        use services::fields::Shape::{Object, Output};
+        let shape = match path {
+            "/api/auth/device" => Some(Object(&[
+                ("deviceCode", Output),
+                ("userCode", Output),
+                ("verificationUrl", Output),
+                ("expiresInSeconds", Output),
+                ("intervalSeconds", Output),
+                ("error", Output),
+            ])),
+            "/api/auth/device/token" => Some(Object(&[
+                ("state", Output),
+                ("token", Output),
+                ("expiresAt", Output),
+                ("error", Output),
+            ])),
+            "/api/auth/me" => Some(Object(&[("email", Output), ("error", Output)])),
+            _ => None,
+        };
+        let data = match shape {
+            Some(shape) => shape.read(raw.trim_start_matches([' ', '\t', '\r', '\n'])),
+            None => json_for_output(&raw),
+        }
+        .unwrap_or(Value::Null);
         Ok(Reply {
             status,
             data,

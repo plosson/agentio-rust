@@ -86,7 +86,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     eprintln!("\nRe-authenticating kite / {id}...");
     let next = signin(a, url)?;
-    eprintln!("  Done ({})", js_field(&next, "email"));
+    eprintln!("  Done ({})", interpolate_field(&next, "email")?);
     Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
@@ -99,7 +99,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let c = signin(a, &url)?;
     let parsed = url::Url::parse(text(&c, "baseUrl")).map_err(|_| invalid("Invalid Kite URL"))?;
     let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
-    let info = format!("Signed in to {host} as {}", js_field(&c, "email"));
+    let info = format!("Signed in to {host} as {}", interpolate_field(&c, "email")?);
     Ok(profiles::SetupResult::from_suggestion(
         c.get("email").cloned(),
         c,
@@ -164,6 +164,7 @@ fn signin(a: &Args, url: &str) -> Result<Value> {
             .unwrap_or_default()
             .max(0.0),
     );
+    check_interpolation(&start["intervalSeconds"])?;
     let interval = start
         .get("intervalSeconds")
         .filter(|value| !value.is_null())
