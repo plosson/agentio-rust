@@ -190,7 +190,7 @@ ChatGPT, Claude, Dropbox, Falco, GitHub, Google, Jira, Confluence, Revolut, Spot
 
 At the interactive OAuth redirect prompt, you can edit a pasted URL or code with the arrow keys before pressing Enter. A browser callback can finish sign-in while you type. Submitting a complete answer first cancels the browser wait. End a piped answer with a newline or carriage return. If the pipe closes mid-line, the prompt discards the unfinished answer and keeps waiting for the browser callback. Ctrl+C or Ctrl+D on an empty line closes manual entry and leaves the browser callback active until the sign-in timeout.
 
-In a visible setup question or OAuth redirect prompt, press `Ctrl+L` to clear the screen and redraw the current answer without moving the cursor within the text. Masked prompts use the terminal width at the start of the question to track the cursor across wrapped rows.
+In a visible setup question or OAuth redirect prompt, press `Ctrl+L` to clear the screen and redraw the current answer without moving the cursor within the text. If an answer wraps across lines, you can press Enter from any row. The next prompt appears below the complete answer. Masked prompts use the terminal width at the start of the question to track the cursor across wrapped rows.
 
 Press `Ctrl+_` to undo or `Ctrl+^` to redo an edit in a text field, password prompt or menu search. Each question keeps up to 2,048 edits. Undo restores the cursor position and keeps hidden values hidden. History clears when you move to the next question.
 

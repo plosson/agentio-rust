@@ -76,6 +76,7 @@ run_dev bun tests/registry.ts
 run_dev bun tests/sql-setup.ts
 run_dev bun tests/sql.ts
 run_dev sh tests/sql-terminal.sh
+run_dev bun tests/wrapped-prompts.ts
 run_dev sh tests/db.sh
 run_dev bun tests/usage.ts
 run_dev bun tests/usage-errors.ts

@@ -100,7 +100,7 @@ async function run(binary:string,[name,keys,expected]:readonly [string,string,st
 }
 async function drive(binary:string,full:boolean){
   const before=readFileSync(home+"/vault.enc");
-  const child=terminal(binary+" gdrive profile add --profile demo",{
+  const child=terminal("stty cols 48 rows 20; "+binary+" gdrive profile add --profile demo",{
     AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"fixture"});
   let transcript="",stage=0;
   try{
@@ -127,7 +127,7 @@ async function drive(binary:string,full:boolean){
           child.stdin.write("http://localhost/?error=access_deni\x1b");
           await child.stdin.flush();
           await Bun.sleep(750);
-          child.stdin.write("ed\r");
+          child.stdin.write("ed\x01\r");
         }else{
           // Backspace immediately after a partial character corrects the
           // paste without swallowing the key or ending the redirect prompt.
@@ -142,6 +142,12 @@ async function drive(binary:string,full:boolean){
     const status=await child.exited;
     assert.equal(stage,2,transcript.slice(-250));
     assert(status!==0&&status!==99&&transcript.includes("denied the authorization: access_denied"),transcript.slice(-250));
+    if(full){
+      const answer="http://localhost/?error=access_denied";
+      const start=transcript.lastIndexOf(answer);
+      assert(start>=0);
+      assert.match(transcript.slice(start+answer.length).split("\n")[0],/^(?:\x1b\[\d+G)?\r+$/);
+    }
     assert(before.equals(readFileSync(home+"/vault.enc")));
     return status;
   }finally{child.kill()}

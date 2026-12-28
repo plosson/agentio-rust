@@ -43,6 +43,17 @@ impl Line {
     pub(super) fn text(&self) -> &str {
         &self.value
     }
+    // Restoring the insertion point after submission would start the next
+    // prompt inside a wrapped answer. Let the terminal calculate the rows
+    // for wide characters, tabs and combining marks as it redraws the text.
+    fn redraw_visible(&self, out: &mut impl Write, submitted: bool) -> io::Result<()> {
+        write!(out, "\x1b[u\x1b[J{}", self.text())?;
+        if !submitted && self.cursor != self.value.len() {
+            write!(out, "\x1b[u{}", &self.value[..self.cursor])?;
+        }
+        Ok(())
+    }
+
     pub(super) fn clear(&mut self) {
         self.history = history::History::default();
         self.value.clear();
@@ -416,10 +427,7 @@ impl PendingPrompt {
             if append {
                 write!(output, "{}", &self.line.value[before..])?;
             } else {
-                write!(output, "\x1b[u\x1b[J{}", &*self.line.value)?;
-                if self.line.cursor != self.line.value.len() {
-                    write!(output, "\x1b[u{}", &self.line.value[..self.line.cursor])?;
-                }
+                self.line.redraw_visible(&mut output, submitted)?;
             }
             // Readline advances the terminal on Enter. If a browser
             // callback wins, closing the unused question emits no newline.
@@ -858,10 +866,18 @@ fn edit_line<W: Write + IsTerminal>(
         let escaped = !line.sequence.is_empty();
         let before = line.value.len();
         let at_end = line.cursor == before;
-        if matches!(first, b'\n' | b'\r' | 3)
-            && let Some(layout) = &mask
-        {
-            layout.move_to(&mut output, position, masked)?;
+        if matches!(first, b'\n' | b'\r' | 3) {
+            if let Some(layout) = &mask {
+                layout.move_to(&mut output, position, masked)?;
+            } else if tty && visible {
+                if !at_end {
+                    line.redraw_visible(&mut output, true)?;
+                } else if line.value.is_empty()
+                    && let Some(s) = default
+                {
+                    write!(output, "\x1b[u[{s}]")?;
+                }
+            }
         }
         match first {
             b'\n' | b'\r' => {
@@ -958,16 +974,11 @@ fn edit_line<W: Write + IsTerminal>(
                 // Appending (including paste) only writes the new character.
                 write!(output, "{}", &line.value[before..])?;
             } else {
-                // Let the terminal place the cursor for wide and combining
-                // characters instead of counting bytes or code points.
-                write!(output, "\x1b[u\x1b[J{}", &*line.value)?;
+                line.redraw_visible(&mut output, false)?;
                 if line.value.is_empty()
                     && let Some(s) = default
                 {
                     write!(output, "[{s}]\x1b[u")?;
-                }
-                if line.cursor != line.value.len() {
-                    write!(output, "\x1b[u{}", &line.value[..line.cursor])?;
                 }
             }
             continue;
