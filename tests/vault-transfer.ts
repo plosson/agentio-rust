@@ -117,6 +117,30 @@ async function exercise(binary:string[],home:string){
     results["exported "+label]=contents==="existing data"?contents:JSON.parse(await decryptVault(contents,key));
   }
   await run("null credentials",["vault","import","--merge"],{...incoming,credentials:{secrets:null}});
+  // A string list iterates by Unicode code point. Export preserves repeated
+  // rows, while a merge adds each new name once and keeps existing grants.
+  const chars={version:1,config:{profiles:{notes:"x🦀xxé"}},
+    credentials:{notes:{x:{label:"incoming"},"🦀":{label:"selected"},other:{label:"unused"}}}};
+  writeFileSync(vault,await encryptVault(JSON.stringify(chars),pw));
+  await run("string list export",exportArgs);
+  const exported=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
+  assert.deepEqual(exported.config.profiles.notes,["x","🦀","x","x","é"]);
+  assert.deepEqual(Object.keys(exported.credentials.notes),["x","🦀"]);
+  const kept={version:1,config:{profiles:{notes:["x"]}},credentials:{notes:{x:{label:"kept"}}}};
+  writeFileSync(vault,await encryptVault(JSON.stringify(kept),pw));
+  await run("string list merge",["vault","import","--merge"],chars);
+  const merged=await read();
+  assert.deepEqual(merged.config.profiles.notes,["x","🦀","é"]);
+  assert.equal(merged.credentials.notes.x.label,"kept");
+  results.stringMerge=merged;
+  for(const present of [false,true]){
+    const bad={version:1,config:{profiles:{notes:[{name:[{toString:false}]}]}},credentials:present?{notes:{}}:{}};
+    writeFileSync(vault,await encryptVault(JSON.stringify(bad),pw));
+    writeFileSync(out,"existing data");
+    await run("unprintable label "+present,exportArgs);
+    if(present)assert.equal(readFileSync(out,"utf8"),"existing data");
+    else assert.deepEqual(JSON.parse(await decryptVault(readFileSync(out,"utf8"),key)),bad);
+  }
   const local={...seed,config:{...seed.config,apiKeys:[keep],profiles:{secrets:[{name:"demo",readOnly:true}]}},
     credentials:{secrets:{demo:false,second:null,third:0}}};
   writeFileSync(vault,await encryptVault(JSON.stringify(local),pw));

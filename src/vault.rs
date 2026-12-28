@@ -142,8 +142,10 @@ impl std::fmt::Display for ProfileCount {
 
 // Object.entries visits canonical array indices first. Preserve insertion
 // order for the remaining services so checklist numbers match Bun.
-fn profile_lists(profiles: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
-    let mut entries: Vec<_> = profiles.iter().collect();
+fn profile_lists<'a, T>(
+    profiles: impl IntoIterator<Item = (&'a String, T)>,
+) -> Vec<(&'a String, T)> {
+    let mut entries: Vec<_> = profiles.into_iter().collect();
     entries.sort_by_key(|(id, _)| crate::cli::js_index(id));
     entries
 }
@@ -364,6 +366,17 @@ pub(crate) fn validate_import(value: &Value, merging: bool) -> crate::cli::Resul
     Ok(())
 }
 
+// Export and merge iterate each service with JavaScript's for...of.
+// A string in place of a list yields one entry per Unicode code point.
+// Replacement imports and scope pruning still require actual arrays.
+fn transfer_entries(list: Value) -> crate::cli::Result<Vec<Value>> {
+    match list {
+        Value::Array(entries) => Ok(entries),
+        Value::String(s) => Ok(s.chars().map(|c| Value::String(c.to_string())).collect()),
+        other => Err(crate::cli::js_not_iterable(&other)),
+    }
+}
+
 /// Merge the profile index and credential maps independently. A profile may
 /// already exist while its credentials are missing, or vice versa.
 pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result<()> {
@@ -375,9 +388,7 @@ pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result
         if !crate::cli::js_truthy(&entries) {
             continue;
         }
-        let Value::Array(entries) = entries else {
-            return Err(crate::cli::js_not_iterable(&entries));
-        };
+        let entries = transfer_entries(entries)?;
         let dst = &mut data["config"]["profiles"][&svc];
         if dst.is_null() {
             *dst = json!([]);
@@ -486,6 +497,13 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
     }
     Ok(value)
 }
+fn export_label(entry: &Value) -> crate::cli::Result<std::borrow::Cow<'_, str>> {
+    if let Some(name) = name_value(entry) {
+        crate::cli::check_interpolation(name)?;
+    }
+    Ok(profile_label(entry))
+}
+
 pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Result<()> {
     use crate::cli::*;
     let key = match a.get("key").filter(|s| !s.is_empty()) {
@@ -493,21 +511,18 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
         None => Zeroizing::new(crypto::random_key()),
     };
     // Take a consistent snapshot, releasing the writer lock before the picker.
-    let data = crate::store::Store::open(home, a)?.snapshot();
+    let mut data = crate::store::Store::open(home, a)?.snapshot();
     let mut entries = vec![];
-    let services = data["config"]["profiles"]
-        .as_object()
-        .ok_or_else(|| config("Malformed profiles"))?;
-    for (svc, profiles) in profile_lists(services) {
+    let Value::Object(mut services) = data["config"]["profiles"].take() else {
+        return Err(config("Malformed profiles"));
+    };
+    for (svc, profiles) in profile_lists(&mut services) {
         if !js_truthy(profiles) {
             continue;
         }
-        for entry in profiles
-            .as_array()
-            .ok_or_else(|| js_not_iterable(profiles))?
-        {
-            check_entry(entry)?;
-            entries.push((svc, profile_label(entry), entry))
+        for entry in transfer_entries(profiles.take())? {
+            check_entry(&entry)?;
+            entries.push((svc, entry))
         }
     }
     if entries.is_empty() {
@@ -523,10 +538,10 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
             ],
         )? == 1
     {
-        let options: Vec<_> = entries
+        let options = entries
             .iter()
-            .map(|(svc, profile, _)| format!("{svc}: {profile}"))
-            .collect();
+            .map(|(svc, entry)| Ok(format!("{svc}: {}", export_label(entry)?)))
+            .collect::<Result<Vec<_>>>()?;
         checkbox("Select profiles to export:", &options, false)?
     } else {
         (0..entries.len()).collect()
@@ -534,8 +549,7 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
     let count = selected.len();
     let mut out = json!({"version":1,"config":{"profiles":{}},"credentials":{}});
     for i in selected {
-        let (svc, ref label, entry) = entries[i];
-        let profile = label.as_ref();
+        let (svc, ref entry) = entries[i];
         out["config"]["profiles"]
             .as_object_mut()
             .unwrap()
@@ -544,8 +558,14 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
             .as_array_mut()
             .unwrap()
             .push(entry.clone());
-        if has_stored(&data, svc, profile) {
-            out["credentials"][svc][profile] = data["credentials"][svc][profile].clone();
+        // Optional property access in Bun skips key conversion if there
+        // is no credential map for this service.
+        if !data["credentials"][svc].is_null() {
+            let label = export_label(entry)?;
+            let profile = label.as_ref();
+            if has_stored(&data, svc, profile) {
+                out["credentials"][svc][profile] = data["credentials"][svc][profile].clone();
+            }
         }
     }
     let encrypted = encrypted_export(&out, &key);

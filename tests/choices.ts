@@ -136,6 +136,18 @@ try{
    assert.deepEqual(selected.config.profiles,{"2":["two"],"02":["leading"]},binary);
    assert.deepEqual(selected.credentials,{"2":{two:{value:"two"}}},binary);
  }
+ // String iteration must not split an emoji into two numbered rows.
+ const characters={version:1,config:{profiles:{notes:"x🦀é",secrets:["last"]}},
+   credentials:{notes:{x:{label:"excluded"},"🦀":{label:"selected"}},secrets:{last:{label:"last"}}}};
+ writeFileSync(file,await encryptVault(JSON.stringify(characters),phrase));
+ for(const [index,binary] of [bun,rust].entries()){
+   const out=home+"/characters"+index;
+   await choose(binary,"vault export --file "+out+" --key "+key,[
+     ["What would you like to export?","2\r"],["Select profiles to export:","24\r"]]);
+   const selected=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
+   assert.deepEqual(selected.config.profiles,{notes:["🦀"],secrets:["last"]},binary);
+   assert.deepEqual(selected.credentials,{notes:{"🦀":{label:"selected"}},secrets:{last:{label:"last"}}},binary);
+ }
  // Selecting a non-string profile must preserve the original entry and
  // include only the selected grant, even when the label also exists as text.
  const typed={version:1,config:{profiles:{notes:["42",{name:42,readOnly:true},"other"]}},
