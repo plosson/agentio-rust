@@ -4,13 +4,13 @@ import {networkInterfaces} from "node:os";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {withDashboard} from "./with-dashboard";
 
-assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const phrase="temporary remote renewal fixture";
 const falco={userEmail:"user@example.test",userId:"u1",organizationId:"org",organizationName:"Old",
   accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,refreshExpiryDate:4102444800000};
 const credentials={
-  falco:{denied:falco,renew:falco},
+  falco:{denied:falco,malformed:falco,renew:falco},
   revolut:{demo:{accessToken:"bank-access",refreshToken:"bank-refresh",privateKey:"private-fixture",environment:"sandbox"}}
 };
 const profiles=Object.fromEntries(Object.entries(credentials).map(([id,rows])=>
@@ -28,13 +28,13 @@ async function exercise(server:string[],native:boolean){
     return await withDashboard(server,async base=>{
       const url=new URL(base).origin;
       const key=Bun.spawnSync([...server,"key","create","fixture","--url",url,"--can-manage-profiles",
-        "--profiles","falco/renew,falco/denied,revolut/demo","--requests-per-minute","unlimited"],{env,stdin:"ignore",timeout:12000});
+        "--profiles","falco/renew,falco/denied,falco/malformed,revolut/demo","--requests-per-minute","unlimited"],{env,stdin:"ignore",timeout:12000});
       assert.equal(key.exitCode,0,key.stderr.toString());
       const token=key.stdout.toString().trim();
       const results=[];
       for(const [id,rows] of Object.entries(credentials))for(const name of Object.keys(rows)){
         const calls:string[]=[];
-        const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+        const provider=Bun.serve({...listener,async fetch(req){
           const path=new URL(req.url).pathname;
           calls.push(path);
           if(path==="/login"){
@@ -49,15 +49,15 @@ async function exercise(server:string[],native:boolean){
           if(path==="/user/me"){
             assert.equal(req.headers.get("authorization"),"Bearer new-access");
             return Response.json({id:"u1",email:falco.userEmail,firstName:"Demo",lastName:"User",
-              organizations:[{name:"New",id:"org",vatNumber:"BE123"}]});
+              organizations:[{name:name==="malformed"?{toString:null}:"New",id:"org",vatNumber:"BE123"}]});
           }
           return new Response(null,{status:404});
         }});
         try{
           const args=["profile","reauth",id,name,"--no-browser"];
-          const fixture=native&&id==="falco";
-          const cmd=fixture?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
-            native?[...rust,...args]:["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
+          const fixture=!https&&native&&id==="falco";
+          const cmd=id==="falco"?providerCli(native,args,"falco::comparison::fixture","falco"):
+            [...(native?rust:bun),...args];
           const client={...env,AGENTIO_TOKEN:token,AGENTIO_PASSPHRASE:"",HOME:home+"/client",AGENTIO_HOME:home+"/client",
             FALCO_CASE:JSON.stringify(args),FALCO_FIXTURE:provider.url.origin,FALCO_HUB_FIXTURE:url};
           const start=Date.now();
@@ -93,7 +93,10 @@ async function exercise(server:string[],native:boolean){
             delete grant.refreshExpiryDate;
           }else{
             assert.equal(code,id==="falco"?2:1,err);
-            assert.deepEqual(calls,id==="falco"?["/login"]:[]);
+            if(name==="malformed"){
+              assert.deepEqual(calls,["/login","/login","/user/me"]);
+              assert.match(err,/Could not use this profile: No default value/);
+            }else assert.deepEqual(calls,id==="falco"?["/login"]:[]);
             assert.deepEqual(grant,rows[name]);
             if(id==="revolut")assert.match(err,/Run on the hub: agentio profile reauth revolut demo/);
           }
@@ -117,4 +120,4 @@ for(const server of [bun,rust])for(const native of [false,true]){
   if(server===bun&&!native)continue;
   assert.deepEqual(await exercise(server,native),reference);
 }
-console.log("12 Falco and Revolut remote renewal checks passed");
+console.log("16 Falco and Revolut remote renewal checks passed");

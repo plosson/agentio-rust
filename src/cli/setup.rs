@@ -149,18 +149,18 @@ pub(crate) fn ask(spec: &Value) -> Result<String> {
 pub(crate) fn select_by_id<'a>(
     label: &str,
     entries: &'a [Value],
-    display: impl Fn(&Value) -> String,
+    display: impl Fn(&Value) -> Result<String>,
 ) -> Result<&'a Value> {
     let choices = entries
         .iter()
         .map(|v| {
-            let mut choice = serde_json::json!({"label":display(v)});
+            let mut choice = serde_json::json!({"label":display(v)?});
             if let Some(id) = v.get("id") {
                 choice["value"] = id.clone();
             }
-            choice
+            Ok(choice)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let id = ask(&serde_json::json!({"label":label,"kind":"choice","choices":choices}))?;
     entries
         .iter()

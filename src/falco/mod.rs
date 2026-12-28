@@ -386,17 +386,18 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     let token = access_token(c);
     let api = Api::client(&token, text(c, "organizationId"));
     let me = api.me()?;
-    let email = js_field(&me, "email");
-    let org = membership(&me, c, MembershipCheck::Validate)?.ok_or_else(|| {
-        Error(
+    let org = membership(&me, c, MembershipCheck::Validate)?;
+    let email = interpolate_field(&me, "email")?;
+    let Some(org) = org else {
+        return Err(Error(
             "AUTH_FAILED",
             format!(
                 "{email} is no longer a member of organization {}",
-                js_field(c, "organizationId")
+                interpolate_field(c, "organizationId")?
             ),
-        )
-    })?;
-    Ok(format!("{email} — {}", js_field(org, "name")))
+        ));
+    };
+    Ok(format!("{email} — {}", interpolate_field(org, "name")?))
 }
 pub fn prepare(a: &mut Args) -> Result<()> {
     match a.path.join(" ").as_str() {

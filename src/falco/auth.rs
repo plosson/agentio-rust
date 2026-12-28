@@ -239,15 +239,21 @@ fn signin() -> Result<(Value, String)> {
     let org = match items(&me, "organizations") {
         [] => return Err(config("This Falco account has no organizations")),
         [org] => org,
-        orgs if orgs.iter().any(Value::is_null) => return Err(missing_field("null", "org.id")),
         orgs => setup::select_by_id("Organization", orgs, |o| {
-            if js_truthy(&o["vatNumber"]) {
-                format!("{} — {}", js_field(o, "name"), js_field(o, "vatNumber"))
+            if o.is_null() {
+                return Err(missing_field("null", "org.id"));
+            }
+            Ok(if js_truthy(&o["vatNumber"]) {
+                format!(
+                    "{} — {}",
+                    interpolate_field(o, "name")?,
+                    interpolate_field(o, "vatNumber")?
+                )
             } else if o["name"].is_null() {
                 js_field(o, "id")
             } else {
                 js_field(o, "name")
-            }
+            })
         })?,
     };
     if org.is_null() {
@@ -268,9 +274,9 @@ fn signin() -> Result<(Value, String)> {
     Api::from(&c)?;
     let info = format!(
         "{} {} <{}>\nOrganization: {} ({})",
-        js_field(&me, "firstName"),
-        js_field(&me, "lastName"),
-        js_field(&me, "email"),
+        interpolate_field(&me, "firstName")?,
+        interpolate_field(&me, "lastName")?,
+        interpolate_field(&me, "email")?,
         text(org, "name"),
         text(org, "id")
     );
@@ -287,7 +293,7 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     eprintln!(
         "\nRe-authenticating falco / {id} ({})",
-        js_field(c, "userEmail")
+        interpolate_field(c, "userEmail")?
     );
     let mut next = login(c, c.get("userEmail"))?;
     let info = validate("falco", &next).map_err(|e| {

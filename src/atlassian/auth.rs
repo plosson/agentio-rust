@@ -158,21 +158,6 @@ fn initial_at(
         "UNKNOWN_ERROR",
         "sites.map is not a function. (In 'sites.map((site) => ({ value: site.id, label: `${site.name} (${site.url})` }))', 'sites.map' is undefined)".into(),
     ))?;
-    for site in sites {
-        if site.is_null() {
-            let field = if sites.len() == 1 {
-                "selectedSite.id"
-            } else {
-                "site.id"
-            };
-            return Err(js_missing_object(Some(site), field));
-        }
-        // Bun builds every prompt label before asking, but skips a single choice.
-        if sites.len() > 1 {
-            check_interpolation(&site["name"])?;
-            check_interpolation(&site["url"])?;
-        }
-    }
     let product = if svc == "jira" { "Jira" } else { "Confluence" };
     let site = match sites.as_slice() {
         [] => {
@@ -180,9 +165,17 @@ fn initial_at(
                 "No accessible {product} sites found. Make sure your app has the correct permissions.\nSuggestion: Check that your Atlassian account can open a {product} site, then try again"
             )));
         }
+        [site] if site.is_null() => return Err(js_missing_object(Some(site), "selectedSite.id")),
         [site] => site,
         _ => setup::select_by_id(&format!("{product} site"), sites, |site| {
-            format!("{} ({})", js_field(site, "name"), js_field(site, "url"))
+            if site.is_null() {
+                return Err(js_missing_object(Some(site), "site.id"));
+            }
+            Ok(format!(
+                "{} ({})",
+                interpolate_field(site, "name")?,
+                interpolate_field(site, "url")?
+            ))
         })?,
     };
     if matches!(text(site, "id"), "" | "." | "..") {

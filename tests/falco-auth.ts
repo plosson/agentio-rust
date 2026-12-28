@@ -2,8 +2,8 @@ import {refusedOrigin as refused} from "./interrupted-provider";
 import {metadataResponse} from "./nested-json";
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,rmSync} from "node:fs";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,providerCli} from "./provider-https";
+import {mkdtempSync,rmSync} from "node:fs";
 const home=mkdtempSync("/tmp/falco-"),token="xoxp-synthetic-falco";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic falco fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
 const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:{...process.env}});
@@ -74,6 +74,16 @@ const server=await falcoProvider(()=>mode,async req=>{
    return json(tokens);
  }
  if(path==="/user/me"){
+   if(mode.startsWith("invalid-")||mode==="unused-vat"){
+     const bad=["invalid",{toString:null}];
+     const org={id:"org",name:"Branch",vatNumber:"BE123"};
+     const account={email:original.userEmail,firstName:"Demo",lastName:"User",organizations:[org]};
+     if(mode==="invalid-label"||mode==="invalid-vat")
+       return json({...account,organizations:[org,{id:"other",name:mode==="invalid-label"?bad:"Other",vatNumber:mode==="invalid-vat"?bad:"BE222"}]});
+     if(mode==="invalid-org")return json({...account,organizations:[{...org,name:bad}]});
+     if(mode==="unused-vat")return json({...account,organizations:[{...org,vatNumber:bad}]});
+     return json({...account,[mode.slice(8)]:bad});
+   }
    if(pick.has(mode)){
      const branch={name:"Branch",vatNumber:mode==="choose-vat"?123456:"BE123",extra:"@extra@"};
      return metadataResponse({email:original.userEmail,firstName:"Demo",lastName:"User",id:"u1",
@@ -115,6 +125,7 @@ async function run(args:string[],rust:boolean){
  await updateVault(v=>{
    v.config.profiles.falco=[{name:"demo"}];
    const overrides={
+     "broken-email":{userEmail:{toString:null}},
      "absent-email":{userEmail:undefined},"null-email":{userEmail:null},"typed-email":{userEmail:123},
      "array-expiry":{expiryDate:["0"]},"empty-array":{expiryDate:[]},
      "expired-array":{refreshExpiryDate:[["0"]]},
@@ -133,8 +144,7 @@ async function run(args:string[],rust:boolean){
    answers.delete("? Two-factor code: ");
    answers.set(mode==="choose-vat"?"123456":"BE123",pick.get(mode)![1]);
  }
- const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
- ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
+ const cmd=providerCli(rust,args,"falco::comparison::fixture","falco");
  const start=Date.now();
  const child=Bun.spawn(tty?["script","-qec",cmd.join(" "),"/dev/null"]:cmd,{env:{...process.env,FALCO_FIXTURE:mode==="offline"?refused:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
  // The line reader and masked editor own stdin in turn. Answer each only
@@ -153,7 +163,7 @@ async function run(args:string[],rust:boolean){
    return transcript;
  }
  const [status,text,stderr]=await Promise.all([child.exited,capture(child.stdout),capture(child.stderr)]);
- const stdout=tty?text:rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ const stdout=tty?text:rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![tokens.access_token,tokens.refresh_token,original.accessToken,original.refreshToken,"fixture-secret","478291"].some(s=>stdout.includes(s)||stderr.includes(s)));
  clearVaultCache();
  const v=await loadVault(),credentials=v.credentials.falco;
@@ -198,6 +208,17 @@ async function check(args:string[],scenario:string,ok:boolean){
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
 }
+for(const s of ["firstName","lastName","email","label","vat"])await check(setup,"invalid-"+s,false);
+for(const s of ["email","org"])await check(renew,"invalid-"+s,false);
+await check(setup,"unused-vat",true);
+mode="broken-email";
+for(const rust of [false,true]){
+ const rejected=await run(renew,rust);
+ assert.equal(rejected.status,1);
+ assert.match(rejected.err,/No default value/);
+ assert.deepEqual(rejected.calls,[]);
+ assert.deepEqual(rejected.credentials.demo,{...original,userEmail:{toString:null}});
+}
 for(const args of [setup,renew]){
   for(const s of ["account-overflow","account-deep","account-split","account-wide","wide-grant","wide-two"])
     await check(args,s,true);
@@ -224,6 +245,7 @@ for(const s of ["absent-email","null-email","typed-email"])await check(renew,s,t
 await check(setup,"null-choice",false);
 await check(refresh,"deep-grant",true);
 await check(refresh,"extra-token-data",true);
+if(!https){
 for(const code of [200,401]){
   for(const args of [setup,renew]){
     for(const path of ["/login","/user/me"])await check(args,"cut:"+code+":"+path,false);
@@ -231,6 +253,7 @@ for(const code of [200,401]){
   await check(refresh,"cut:"+code+":/oauth2/token",false);
 }
 await check(refresh,"cut:200:/oauth2/token:chunked",false);
+}
 for(const s of ["missing-account","numeric-name","null-name","missing-name","no-orgs","null-org","missing-user"])await check(setup,s,s==="missing-user");
 for(const s of ["","two","badcode","repeat","invalid","bom","fail","unexpected","malformed","missing","none","choice","forbidden"])await check(setup,s,["","two"].includes(s));
 await check([...setup,"--profile","reader","--read-only"],"",true);
@@ -241,7 +264,7 @@ for(const s of ["expired-string","expired-null","fresh-string","malformed-date"]
 for(const s of ["array-expiry","empty-array","expired-array"])await check(refresh,s,s!=="expired-array");
 for(const args of [setup,refresh]){
   for(const s of [...Object.keys(lifetimes),"response-bom"])await check(args,s,true);
-  for(const s of ["error-bom","invalid-json","null","no-body","offline"])await check(args,s,false);
+  for(const s of ["error-bom","invalid-json","null","no-body",...(https?[]:["offline"])])await check(args,s,false);
 }
 for(const status of [301,302,303,307,308]){
   for(const args of [renew,refresh]){
