@@ -672,6 +672,8 @@ The first script builds Docker development and Chromium test images, runs Rust t
 
 Run `./tests/elastic-server.sh` to compare both CLIs against Elasticsearch 8.17.3 on an internal Docker network. It uses disposable vaults and a temporary API key restricted to one index. No ports are published.
 
+Run `./tests/mcp-server.sh` to compare both clients and daemons against the Python MCP SDK. The server and clients share a loopback-only Docker network. The test exercises tool discovery, typed arguments, refresh, errors and read-only access with both event streams and JSON responses.
+
 Run `./tests/metube-server.sh` to compare all six MeTube commands with Bun against a disposable MeTube server. The test generates a silent video inside Docker, compares downloaded bytes and verifies server cleanup. It publishes no ports and uses an internal network.
 
 Run `./tests/discourse-live.sh` for an optional comparison against public data from the Rust users forum. A Docker container downloads six anonymous JSON responses into a temporary volume. A second container with external networking disabled runs both CLIs against those responses. It checks category output, topic pagination, filtering by slug and display name, a numeric filter error, two topic threads and profile status. The setup step uses a disposable key only on loopback. The script removes the volume on exit. This checks public response handling and leaves authenticated forum access unverified.
