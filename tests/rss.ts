@@ -135,6 +135,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/attributeLabels":return xml(publisher.replace("<item>",'<item media:caption="> '+labels+'">'));
     case "/commentLabels":return xml(publisher.replace("<item>","<!-- "+labels+" --><?note "+labels+"?><item>"));
     case "/publisherDeclaration":return xml('<?xml\n version="1.0"?>'+publisher);
+    case "/leadingBlank":return xml("\r\n \t\n"+rss());
+    case "/leadingComment":return xml('<!-- cache 🗞 -->\n<?xml version="1.0"?>'+atom);
+    case "/leadingInstruction":return xml('<?xml-stylesheet href="reader.xsl"?>\n<?xml\n version="1.0"?>'+publisher);
+    case "/leadingError":return xml(calls.length===1?publisher:
+      '<!-- cache 🗞 --><?xml version="1.0"?>'+publisher.replace("Summary","Broken &unknown;"));
     case "/declaredError":return xml(calls.length===1?publisher:'<?xml\n version="1.0"?>'+publisher.replace("Summary","Broken &unknown;"));
     case "/truncatedPublisher":return xml(calls.length===1?publisher:publisher.split("<description>")[0]);
     case "/publisherError":return xml(calls.length===1?publisher:publisher.replace("Summary","Broken &unknown;"));
@@ -203,6 +208,13 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   count++;
   return actual.calls;
 }
+for(const [path,id] of [["leadingBlank","one"],["leadingComment","article"],["leadingInstruction","Post"]]){
+  for(const op of ["info","articles","get"]){
+    const calls=await compare(path,op,op==="get"?[id]:[]);
+    assert.deepEqual(calls.map(([url])=>url),Array(op==="articles"?4:2).fill("/"+path));
+  }
+}
+await compare("leadingError","info",[],false);
 for(const [op,flags] of [["info",[]],["articles",["--limit","1"]],["get",[server.url.origin+"/releases/tag/v1"]]] as const){
   const calls=await compare("releases",op,[...flags]);
   assert.equal(calls.at(-1)?.[0],"/releases.atom");

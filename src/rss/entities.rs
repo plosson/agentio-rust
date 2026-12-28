@@ -31,6 +31,7 @@ pub(super) fn normalize(source: &str) -> Result<Normalized<'_>> {
     let mut in_tag = false;
     let mut quote = None;
     let mut depth = 0usize;
+    let mut before_root = true;
     while let Some(next) = source[cursor..].find([':', '&', '<', '>', '"', '\'', '\r', '\n', '\t'])
     {
         let start = cursor + next;
@@ -128,6 +129,7 @@ pub(super) fn normalize(source: &str) -> Result<Normalized<'_>> {
                 "?>"
             } else {
                 in_tag = true;
+                before_root = false;
                 if token.starts_with("</") {
                     depth = depth.saturating_sub(1);
                 } else {
@@ -137,18 +139,19 @@ pub(super) fn normalize(source: &str) -> Result<Normalized<'_>> {
             };
             let Some(offset) = token.find(end) else { break };
             cursor = start + offset + end.len();
-            // xml2js consumes the declaration as a processing instruction.
-            // Mask it before either parse, including multiline declarations,
-            // preserving source coordinates for later XML errors.
-            if start == 0
+            // xml2js accepts a declaration after whitespace, comments or a
+            // stylesheet. Mask only the declaration so earlier markup and
+            // source positions survive both the direct and wrapped parses.
+            if before_root
                 && token
                     .strip_prefix("<?xml")
                     .is_some_and(|s| s.starts_with(char::is_whitespace))
             {
+                output.push_str(&source[copied..start]);
                 output.extend(
-                    source[..cursor]
-                        .chars()
-                        .map(|c| if c == '\n' { c } else { ' ' }),
+                    source[start..cursor]
+                        .encode_utf16()
+                        .map(|unit| if unit == 10 { '\n' } else { ' ' }),
                 );
                 copied = cursor;
                 continue;
@@ -208,6 +211,19 @@ fn literal_line_endings() {
     let normalized = normalize(input).unwrap();
     let doc = roxmltree::Document::parse(&normalized.xml).unwrap();
     assert_eq!(doc.root_element().attribute("a"), Some("a > b\tc\r\nd"));
+}
+
+#[test]
+fn declaration_after_publisher_metadata() {
+    let prefix = "\n<!-- 🗞 --><?xml-stylesheet href='feed.xsl'?>";
+    let declaration = "<?xml\n version='1.0'?>";
+    let body = "<feed><title><![CDATA[<?xml version='1.0'?>]]></title></feed>";
+    let source = format!("{prefix}{declaration}{body}");
+    let normalized = normalize(&source).unwrap();
+    assert!(normalized.xml.starts_with(prefix));
+    assert!(normalized.xml.ends_with(body));
+    assert_eq!(normalized.xml.lines().count(), source.lines().count());
+    assert_eq!(normalized.xml.find("<feed>"), source.find("<feed>"));
 }
 
 #[test]
