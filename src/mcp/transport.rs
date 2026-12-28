@@ -53,7 +53,7 @@ impl<'a> Transport<'a> {
     }
     fn discover(&mut self) -> Result<(u16, JsonDocument)> {
         self.id += 1;
-        self.send("server/discover", json!({}), self.id)
+        self.send("server/discover", &json!({}).into(), self.id)
     }
     fn initialize(&mut self) -> Result<()> {
         self.modern = false;
@@ -64,13 +64,13 @@ impl<'a> Transport<'a> {
             "capabilities":{},
             "clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")}
         });
-        let (_, rpc) = self.send("initialize", params, self.id)?;
+        let (_, rpc) = self.send("initialize", &params.into(), self.id)?;
         self.info = require_result(decode(rpc)?, "result.protocolVersion")?.value;
         self.version = self.info["protocolVersion"]
             .as_str()
             .unwrap_or(LEGACY)
             .into();
-        self.send("notifications/initialized", Value::Null, 0)?;
+        self.send("notifications/initialized", &Value::Null.into(), 0)?;
         Ok(())
     }
     // Mirror the reference object spreads. Profile headers override the
@@ -120,36 +120,43 @@ impl<'a> Transport<'a> {
         }
         h
     }
-    fn send(&mut self, method: &str, mut params: Value, id: u32) -> Result<(u16, JsonDocument)> {
+    fn send(
+        &mut self,
+        method: &str,
+        params: &JsonDocument,
+        id: u32,
+    ) -> Result<(u16, JsonDocument)> {
         let mut req = self.agent.post(self.url.as_str());
-        for (k, v) in self.headers(Some(method), &params) {
+        for (k, v) in self.headers(Some(method), &params.value) {
             req = req.header(k, v);
         }
+        let notify = method == "notifications/initialized";
+        let mut body = if notify {
+            json!({"jsonrpc":"2.0","method":method})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params.value})
+        };
         if self.modern {
-            params["_meta"] = json!({
+            body["params"]["_meta"] = params.literal(&json!({
                 "io.modelcontextprotocol/protocolVersion":self.version,
                 "io.modelcontextprotocol/clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")},
                 "io.modelcontextprotocol/clientCapabilities":{}
-            });
+            }));
         }
-        let notify = method == "notifications/initialized";
-        let body = if notify {
-            json!({"jsonrpc":"2.0","method":method})
-        } else {
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        };
         let network = |reason: String| {
             Error(
                 "NETWORK_ERROR",
                 format!("Could not reach the MCP server: {reason}"),
             )
         };
-        let mut response = req.send(js_json(&body, false).as_bytes()).map_err(|e| {
-            network(
-                crate::services::fetch_reason(self.url.as_str(), e)
-                    .unwrap_or_else(|| "Connection failed".into()),
-            )
-        })?;
+        let mut response = req
+            .send(params.render_part(&body, false).as_bytes())
+            .map_err(|e| {
+                network(
+                    crate::services::fetch_reason(self.url.as_str(), e)
+                        .unwrap_or_else(|| "Connection failed".into()),
+                )
+            })?;
         let status = response.status().as_u16();
         // fetch(..., {redirect:"error"}) fails before protocol negotiation.
         // Never send discovery again as legacy initialization on a redirect.
@@ -243,13 +250,13 @@ impl<'a> Transport<'a> {
         }
         Ok((status, rpc))
     }
-    pub fn request(&mut self, method: &str, params: Value) -> Result<Option<JsonDocument>> {
+    pub fn request(&mut self, method: &str, params: JsonDocument) -> Result<Option<JsonDocument>> {
         self.id += 1;
         let id = self.id;
-        let (mut status, mut rpc) = self.send(method, params.clone(), id)?;
+        let (mut status, mut rpc) = self.send(method, &params, id)?;
         if status == 404 && self.session.is_some() {
             self.initialize()?;
-            (status, rpc) = self.send(method, params, id)?;
+            (status, rpc) = self.send(method, &params, id)?;
         }
         if !(200..300).contains(&status) && !js_truthy(&rpc.value["error"]) {
             return Err(Error(
@@ -491,7 +498,7 @@ fn fixture() {
         } else {
             t.request(
                 "tools/call",
-                json!({"name":"example","arguments":{"q":"value"}}),
+                json!({"name":"example","arguments":{"q":"value"}}).into(),
             )?
             .map(|doc| doc.value)
             .unwrap_or_default()

@@ -43,7 +43,7 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
     let mut ttl = None;
     for _ in 0..100 {
         let mut page = transport::require_result(
-            client.request("tools/list", params.clone())?,
+            client.request("tools/list", params.clone().into())?,
             "result.tools",
         )?
         .value;
@@ -680,9 +680,9 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         e => e,
     };
     let mut client = Transport::connect(url, cred, &def["era"]).map_err(suggest)?;
-    let doc = client
-        .request("tools/call", json!({"name":tool["name"],"arguments":args}))
-        .map_err(suggest)?;
+    let name = args.literal(&tool["name"]);
+    let params = args.map(|arguments| json!({"name":name,"arguments":arguments}));
+    let doc = client.request("tools/call", params).map_err(suggest)?;
     let doc = transport::require_result(doc, "result.isError")?;
     let result = &doc.value;
     if js_truthy(&result["isError"]) {

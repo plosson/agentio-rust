@@ -194,6 +194,31 @@ try {
  await check(["demo","find-record","--record-id"]);
  await check(["demo","find-record","--json"]);
  const base=["demo","find-record","--record-id","3","--team","dev"];
+ // Piped output from another command can contain any JSON string. Compare
+ // raw request bodies too, including the second call after session renewal.
+ const units=JSON.stringify({["k\ud800"]:"v\udc00",pair:"🎧",literal:"\\ud800",team:"\udfff"});
+ const nul=JSON.stringify({["k\0d800"]:"\0!x",other:"\0d800"});
+ const unitsFile=home+"/units.json";
+ writeFileSync(unitsFile,units);
+ for(const cmd of [base,["demo","call","findRecord"]]){
+   for(const source of [units,"@"+unitsFile]){
+     await check([...cmd,"--input-json",source,"--json"],"",nul);
+   }
+   await check([...cmd,"--input-json",nul,"--raw"],"sse",units);
+   await check([...cmd,"--json"],"",units);
+   await check([...cmd,"--json"],"",'["\\ud800","\\u0000d800"]');
+   await check([...cmd,"--json"],"",'{"value":"\\ud800","next":bad}');
+ }
+ for(const source of [units,"@"+unitsFile]){
+   await check([...base,"--data",source,"--json"],"",nul);
+   await check([...base,"--data",source,"--input-json",nul,"--json"],"sse",units);
+   await check(["archive","write-item","--input-json",source,"--json"],"expired",nul);
+   const attempts=events.filter(e=>e.body.method==="tools/call");
+   assert.equal(attempts.length,2);
+   assert.equal(attempts[1].raw,attempts[0].raw);
+   assert.deepEqual(attempts[1].body.params.arguments,{...JSON.parse(nul),...JSON.parse(units)});
+ }
+ await check([...base,"--tags",'["\\ud800","\\u0000d800"]',"--json"],"",units);
  // A server can truncate an emoji between UTF-16 units. Compare the
  // terminal display as well as lossless JSON, including nested resources.
  for(const transport of ["http","sse"]){
@@ -283,6 +308,7 @@ try {
  for(const flags of [
    ["--arr1","1","2","--arr-1","3"],["--arr-1","3","--arr1","1","2","--arr-1","4"],
    ["--numbers","1","2","--numbers","[3,4]"],["--numbers","--enabled"],
+   ["--records",nul,units],["--records",units,nul],["--records","@"+unitsFile,"--meta",nul],
    ["--matrix","1","[2,3]","4"],["--records","{}","[]"],["--word","yes","--word","no"],
    ["--input-json","@missing.json"],["--meta","@"],["--meta","@./missing.json"],
    ["--matrix","1","2"],["--matrix","[1,2]","[3,4]"],["--matrix","[[1,2],[3,4]]"],["--matrix","1","bad"],

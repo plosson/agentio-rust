@@ -34,19 +34,23 @@ fn ty(v: &Value) -> &str {
             "json"
         })
 }
-fn json_arg(v: &str, flag: &str) -> Result<Value> {
+fn json_arg(doc: &mut JsonDocument, v: &str, flag: &str) -> Result<Value> {
     let s = if let Some(path) = v.strip_prefix('@') {
         paths::input_file(path)?
     } else {
         v.into()
     };
-    json_for_output(&s).map_err(|_| invalid(format!("Invalid JSON for --{flag}")))
+    // Every source reserves literal NULs before merging. A later option
+    // can introduce an isolated unit even if earlier sources had none.
+    JsonDocument::project(&s, json_for_output)
+        .map(|part| doc.take_projected(part))
+        .map_err(|_| invalid(format!("Invalid JSON for --{flag}")))
 }
-fn convert(values: &[String], schema: &Value, flag: &str) -> Result<Value> {
+fn convert(doc: &mut JsonDocument, values: &[String], schema: &Value, flag: &str) -> Result<Value> {
     let v = values.last().expect("supplied CLI option");
     if ty(schema) == "array" {
         if values.len() == 1 && v.trim_start_matches(js_space).starts_with('[') {
-            return json_arg(v, flag);
+            return json_arg(doc, v, flag);
         }
         let item = &schema["items"];
         if item.is_null() {
@@ -54,7 +58,7 @@ fn convert(values: &[String], schema: &Value, flag: &str) -> Result<Value> {
         }
         return values
             .iter()
-            .map(|s| convert(std::slice::from_ref(s), item, flag))
+            .map(|s| convert(doc, std::slice::from_ref(s), item, flag))
             .collect::<Result<Vec<_>>>()
             .map(Value::Array);
     }
@@ -83,7 +87,7 @@ fn convert(values: &[String], schema: &Value, flag: &str) -> Result<Value> {
                 _ => Err(err("true or false")),
             };
         }
-        "object" | "json" => return json_arg(v, flag),
+        "object" | "json" => return json_arg(doc, v, flag),
         _ => v.into(),
     };
     if let Some(choices) = schema["enum"].as_array()
@@ -199,7 +203,7 @@ pub fn parse(
     metadata: Value,
     raw: &[&str],
     hub: Option<&crate::remote::Hub>,
-) -> Result<(Args, Value)> {
+) -> Result<(Args, JsonDocument)> {
     let path = text(&metadata, "command");
     let cat = json!({"docs":{"commands":[metadata]},"syntax":{(path):metadata["argumentDetails"]}});
     // Commander stores values under the camel-cased option key. Bind before
@@ -214,20 +218,23 @@ pub fn parse(
     };
     crate::update::maybe(&a.path);
     crate::remote::check_command(&a.path, Ok(hub))?;
-    let mut args = json!({});
+    let mut args = JsonDocument::from(json!({}));
     if !matches!(raw[1], "tools" | "refresh")
         && let Some(s) = read_stdin()?
     {
-        match json_for_output(&s).map_err(|e| {
+        let input = JsonDocument::project(&s, json_for_output).map_err(|e| {
+            // Escaping units can change column offsets in a syntax error.
+            let e = JsonDocument::parse(&s, true).err().unwrap_or(e);
             invalid(format!(
                 "Invalid JSON on stdin: JSON Parse error: {}",
                 json_error(&s, &e)
             ))
-        })? {
-            v @ Value::Object(_) => args = v,
+        })?;
+        match args.take_projected(input) {
+            v @ Value::Object(_) => args.value = v,
             Value::Array(values) => {
                 for (i, v) in values.into_iter().enumerate() {
-                    args[i.to_string()] = v
+                    args.value[i.to_string()] = v
                 }
             }
             _ => (),
@@ -235,12 +242,12 @@ pub fn parse(
     }
     Ok((a, args))
 }
-pub fn arguments(a: &Args, bindings: &[Binding], mut args: Value) -> Result<Value> {
+pub fn arguments(a: &Args, bindings: &[Binding], mut args: JsonDocument) -> Result<JsonDocument> {
     if let Some(value) = a.get("input-json") {
-        let Value::Object(v) = json_arg(value, "input-json")? else {
+        let Value::Object(v) = json_arg(&mut args, value, "input-json")? else {
             return Err(invalid("--input-json must be a JSON object"));
         };
-        args.as_object_mut().unwrap().extend(v);
+        args.value.as_object_mut().unwrap().extend(v);
     }
     let mut missing = vec![];
     for Binding {
@@ -250,10 +257,11 @@ pub fn arguments(a: &Args, bindings: &[Binding], mut args: Value) -> Result<Valu
         required,
     } in bindings
     {
+        let key = args.input_key((*name).to_owned());
         if let Some(values) = a.flags.get(&option_key(flag)) {
-            args[*name] = convert(values, property, flag)?;
+            args.value[&key] = convert(&mut args, values, property, flag)?;
         }
-        if *required && args.get(*name).is_none() {
+        if *required && args.value.get(&key).is_none() {
             missing.push(format!("--{flag}"))
         }
     }

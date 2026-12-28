@@ -65,11 +65,15 @@ impl Document {
     /// Stdin can contain NULs even before any response requires escaping.
     /// Reserve them now so a later page cannot change an earlier input.
     pub fn input_string(&mut self, value: String) -> Value {
+        Value::String(self.input_key(value))
+    }
+
+    pub fn input_key(&mut self, value: String) -> String {
         if value.contains('\0') {
             self.encoded = true;
-            Value::String(value.replace('\0', "\0!"))
+            value.replace('\0', "\0!")
         } else {
-            Value::String(value)
+            value
         }
     }
 
