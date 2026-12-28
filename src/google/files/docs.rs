@@ -407,24 +407,7 @@ fn markdown_display(payload: SdkPayload) -> String {
     match payload {
         SdkPayload::Data(Value::String(text)) => text,
         SdkPayload::Data(value) => response::console(&value),
-        SdkPayload::Blob(bytes, ty) => {
-            let size = match bytes {
-                0 => "0 KB".into(),
-                1..=511 => format!("{bytes} bytes"),
-                _ => {
-                    // Bun switches units every nine bits, then displays decimal sizes.
-                    let (unit, scale) = match bytes.ilog2() / 9 {
-                        1 => ("KB", 1_000.0),
-                        2 => ("MB", 1_000_000.0),
-                        _ => ("GB", 1_000_000_000.0),
-                    };
-                    let size = bytes as f64 / scale;
-                    let digits = if size.fract() < 0.1 { 1 } else { 2 };
-                    format!("{size:.digits$} {unit}")
-                }
-            };
-            format!("Blob ({size}) {{\n  type: {}\n}}", Value::String(ty))
-        }
+        SdkPayload::Blob => "Blob {}".into(),
     }
 }
 

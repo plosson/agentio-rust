@@ -4,6 +4,7 @@ import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync,writeFileSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
 import {Command} from "commander";
+import {logThroughStdout} from "../../src/utils/output";
 assert(existsSync("/.dockerenv"));
 
 let mode="", stdin="", readOnly=false, diagnostics="";
@@ -432,9 +433,9 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const seed=()=>{if(output && (scenario==="redirect"||scenario.startsWith("compressed/")||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
-  const log=console.log,error=console.error,write=process.stdout.write;
+  const log=console.log,info=console.info,error=console.error,write=process.stdout.write;
   let expected=""; diagnostics="";
-  console.log=(...values)=>{expected+=values.map(v=>typeof v==="string"?v:Bun.inspect(v)).join(" ")+"\n"};
+  logThroughStdout({write(text){expected+=text}});
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
@@ -444,7 +445,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
     if(!e.code && !corrupt && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
-  finally{console.log=log;console.error=error;process.stdout.write=write}
+  finally{console.log=log;console.info=info;console.error=error;process.stdout.write=write}
   const reference=calls.splice(0);
   const referencePorts=pagePorts.splice(0);
   const downloaded=output&&existsSync(output)?readFileSync(output):undefined;
@@ -1015,6 +1016,18 @@ try{
   for(const id of [null,12,false,["device"]]){
     await payload(["player","pause","--device","cafe"],{devices:[{name:"Café",id},{name:"Cafe",id:"next"}]});
     await payload(["playlist","get","cafe"],{items:[{name:"Café",uri:id},{name:"Cafe"}]});
+  }
+  // The export header and earlier tracks survive a later conversion failure.
+  // CSV interpolates URIs, M3U logs them separately and JSON preserves the fields.
+  for(const format of ["csv","m3u","json"]){
+    for(const invalid of [unprintable,["nested",unprintable]]){
+      for(const field of [
+        {artists:[{name:invalid}]},{duration_ms:invalid},{uri:invalid},
+        {name:invalid},{album:{name:invalid}},{name:null,uri:invalid},
+        {artists:[{name:invalid}],name:42},{name:42,duration_ms:invalid},
+      ])await payload(["playlist","export","spotify:playlist:pagefixture","--format",format],
+        {items:[{track},{track:{...track,...field}},{track}]});
+    }
   }
   for(const format of ["csv","m3u"]){
     for(const changes of [

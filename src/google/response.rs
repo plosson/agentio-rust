@@ -51,7 +51,7 @@ pub(super) fn rows<'a>(
         .ok_or_else(|| invalid_method(&format!("({expression} || []).map"), callback))
 }
 
-pub(super) use crate::cli::inspect::bun_console as console;
+pub(super) use crate::cli::inspect::console;
 
 // Both previews slice the original value before interpolating it. String
 // offsets count UTF-16 code units, while arrays count elements.

@@ -469,6 +469,13 @@ fn csv_name<'a>(value: &'a Value, expression: &str) -> Result<&'a str> {
     )))
 }
 
+fn artist_names(row: &Value, separator: &str) -> Result<String> {
+    for artist in items(row, "artists") {
+        check_interpolation(&artist["name"])?;
+    }
+    Ok(output::names(row, "artists", separator))
+}
+
 fn export(doc: &JsonDocument, pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
     match fmt {
         "json" => {
@@ -487,14 +494,11 @@ fn export(doc: &JsonDocument, pl: &Value, rows: &[Value], fmt: &str) -> Result<(
         }
     }
     for t in rows.iter().map(|r| &r["track"]).filter(|t| t.is_object()) {
-        let artists = output::names(t, "artists", if fmt == "csv" { "; " } else { ", " });
-        let name = js_field(t, "name");
-        let uri = js_field(t, "uri");
+        // CSV joins artists before interpolating the row. M3U converts the
+        // duration first and prints the URI as a separate console argument.
         if fmt == "csv" {
-            let ms = match t["durationMs"].as_f64() {
-                Some(n) => decimal_string(n),
-                None => js_field(t, "durationMs"),
-            };
+            let artists = artist_names(t, "; ")?;
+            let uri = interpolate_field(t, "uri")?;
             let name = csv_name(decode::required(t.get("name"), "t.name.replace")?, "t.name")?;
             let album = &t["album"]["name"];
             let album = if js_truthy(album) {
@@ -502,6 +506,7 @@ fn export(doc: &JsonDocument, pl: &Value, rows: &[Value], fmt: &str) -> Result<(
             } else {
                 ""
             };
+            let ms = interpolate_field(t, "durationMs")?;
             println!(
                 "{}",
                 doc.display(&format!(
@@ -512,12 +517,14 @@ fn export(doc: &JsonDocument, pl: &Value, rows: &[Value], fmt: &str) -> Result<(
                 ))
             )
         } else {
+            check_interpolation(&t["durationMs"])?;
+            let seconds = m3u_seconds(&t["durationMs"]);
+            let artists = artist_names(t, ", ")?;
+            let name = interpolate_field(t, "name")?;
+            let uri = output::uri_line(t);
             println!(
                 "{}",
-                doc.display(&format!(
-                    "#EXTINF:{},{artists} - {name}\n{uri}",
-                    m3u_seconds(&t["durationMs"])
-                ))
+                doc.display(&format!("#EXTINF:{seconds},{artists} - {name}\n{uri}"))
             )
         }
     }
@@ -848,10 +855,7 @@ fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
         let name = js_field(x, "name");
         let (matches, label) = if matches!(k, "track" | "album") {
             check_interpolation(&x["name"])?;
-            for artist in items(x, "artists") {
-                check_interpolation(&artist["name"])?;
-            }
-            let mut blob = format!("{name} {}", output::names(x, "artists", " "));
+            let mut blob = format!("{name} {}", artist_names(x, " ")?);
             if k == "track" {
                 blob.push(' ');
                 check_interpolation(&x["album"]["name"])?;

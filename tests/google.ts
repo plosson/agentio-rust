@@ -5,6 +5,7 @@ import {strict as assert} from "node:assert";
 import {relative} from "node:path";
 import {mkdirSync,symlinkSync,rmSync,mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
 import {Command} from "commander";
+import {logThroughStdout} from "../../src/utils/output";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
 const token="synthetic-google-token";
@@ -107,20 +108,13 @@ export async function compareGoogle(
     expected+=s;
     return true;
   }) as typeof write;
-  const log=console.log, error=console.error;
+  const log=console.log, info=console.info, error=console.error;
   const exit=process.exit;
   const stopped=Symbol();
   let expectedCode=0;
   if(["gmail","gdrive"].includes(argv[0]))process.exit=((code:number)=>{expectedCode=code;throw stopped;}) as typeof exit;
   console.error=(s="")=>{expectedErr+=s+"\n"};
-  console.log=(...values:any[])=>{
-    const s=values.length?values[0]:"";
-    const inspect=(argv[0]==="gdocs" && argv[1]==="get") ||
-      (argv[0]==="gtasks" && ["get","update"].includes(argv[1]));
-    const rendered=inspect && typeof s!=="string"
-      ? Bun.inspect(s,{depth:2}) : s;
-    expected+=rendered+"\n";
-  };
+  logThroughStdout({write(text){expected+=text}});
   try {await program.parseAsync(argv,{from:"user"});}
   catch(e) {
     if(e!==stopped){
@@ -133,7 +127,7 @@ export async function compareGoogle(
       expected+=code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
     }
   }
-  finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
+  finally {process.exit=exit;process.stdout.write=write;console.log=log;console.info=info;console.error=error;}
   if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
   // Bun writes a replacement character for a lone surrogate when a
   // UTF-16 preview ends midway through a supplementary character.

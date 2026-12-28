@@ -174,7 +174,7 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     }
     if a.has("ids-only") {
         for m in rows {
-            println!("{}", js_field(&m, "id"));
+            println!("{}", inspect::field(&m, "id"));
         }
         return Ok(());
     }

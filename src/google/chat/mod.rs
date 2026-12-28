@@ -503,7 +503,7 @@ fn print_message(m: &Value, index: Option<usize>) -> Result<()> {
     if index.is_none() && (js_truthy(msg) || !markers.is_empty()) {
         println!("---");
         if js_truthy(msg) {
-            println!("{}", js_label(msg));
+            println!("{}", response::console(msg));
         }
     }
     for marker in markers {

@@ -44,6 +44,11 @@ const server=Bun.serve({...listener,async fetch(req){
     return Response.json({devices:mode==="lost"&&attempt>0?devices.slice(2):devices});
   }
   if(u.pathname==="/playlists/mix")return Response.json({id:"mix",name:"Road trip",uri:"spotify:playlist:mix"});
+  if(u.pathname==="/playlists/mix/items"&&mode.startsWith("export:")){
+    const track={name:"First",uri:song,artists:[{name:"Artist"}],duration_ms:3500};
+    const field=mode.slice(7);
+    return Response.json({items:[{track},{track:{...track,[field]:{toString:null}}},{track:{...track,name:"Last"}}]});
+  }
   if(u.pathname==="/playlists/mix/items")return Response.json({snapshot_id:"changed"});
   attempt++;
   if(mode==="lost"&&attempt===2)return Response.json({error:{reason:"NO_ACTIVE_DEVICE"}},{status:404});
@@ -132,6 +137,16 @@ try{
       count++;
       return;
     }
+    if(mode.startsWith("export:")){
+      assert.deepEqual(playback.map(c=>c.path),["/playlists/mix","/playlists/mix/items?limit=100&offset=0"]);
+      const succeeds=command.includes("json")||(command.includes("m3u")&&mode==="export:uri");
+      assert.equal(expected.status===0,succeeds);
+      assert(expected.out.includes("First"));
+      assert.equal(expected.out.includes("Last"),succeeds);
+      if(!succeeds)assert.match(expected.err,/No default value/);
+      count++;
+      return;
+    }
     if(command[0]==="playlist"){
       assert.equal(expected.status,0);
       assert.equal(playback[0].path,"/playlists/mix");
@@ -173,6 +188,11 @@ try{
     count++;
   }
   const mix = "spotify:playlist:mix";
+  for(const format of ["csv","m3u","json"]){
+    for(const field of ["duration_ms","uri"]){
+      await check(["playlist","export",mix,"--format",format,"--profile","demo"],0,"export:"+field);
+    }
+  }
   for(const normalize of [42,null,false,[],{},"test"]){
     await check(["pause","--device","cafe","--profile","demo"],0,"bad-name:"+JSON.stringify(normalize));
   }

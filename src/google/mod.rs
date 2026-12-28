@@ -527,14 +527,14 @@ fn read_sdk_fields(
             Err(fields.decode_error())
         }
         SdkPayload::Data(v) => Ok(v),
-        SdkPayload::Blob(..) if matches!(fields, SdkFields::JsonSource) => Ok(json!("{}")),
-        SdkPayload::Blob(..) => Ok(json!({})),
+        SdkPayload::Blob if matches!(fields, SdkFields::JsonSource) => Ok(json!("{}")),
+        SdkPayload::Blob => Ok(json!({})),
     }
 }
 
 enum SdkPayload {
     Data(Value),
-    Blob(usize, String),
+    Blob,
 }
 
 fn sdk_payload(reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<SdkPayload> {
@@ -590,7 +590,7 @@ fn sdk_payload_with_fields(
         && !is_json
         && !ty.starts_with("text/")
     {
-        return Ok(SdkPayload::Blob(bytes.len(), ty));
+        return Ok(SdkPayload::Blob);
     }
     let text = api_text(&bytes);
     if is_json {

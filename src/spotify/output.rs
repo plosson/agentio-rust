@@ -224,6 +224,10 @@ pub(super) fn account(v: &Value, mut emit: impl FnMut(String)) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn uri_line(row: &Value) -> String {
+    inspect::field(row, "uri")
+}
+
 // Emit each row immediately so a later formatting error retains prior output.
 fn lines(
     kind: &str,
@@ -240,11 +244,7 @@ fn lines(
         }
     };
     // Only some commands filter empty URIs. Lists preserve one line per result.
-    let present = |id: &Value| js_truthy(id).then(|| inspect::bun_console(id));
-    let uri_line = |row: &Value| {
-        row.get("uri")
-            .map_or_else(|| "undefined".to_owned(), inspect::bun_console)
-    };
+    let present = |id: &Value| js_truthy(id).then(|| inspect::console(id));
     match kind {
         "status" => {
             if v["playing"] == false {

@@ -1,6 +1,10 @@
 //! Console values printed through Node-compatible util.inspect.
 use super::{Value, js_index, js_label};
 
+pub(crate) fn field(row: &Value, key: &str) -> String {
+    row.get(key).map_or_else(|| "undefined".to_owned(), console)
+}
+
 pub(crate) fn console(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -13,12 +17,10 @@ fn inspect(value: &Value, depth: usize) -> String {
         Value::String(s) => quoted(s),
         Value::Array(a) if a.is_empty() => "[]".into(),
         Value::Array(_) if depth > 2 => "[Array]".into(),
-        Value::Array(a) => group(
-            a.iter().map(|item| inspect(item, depth + 1)).collect(),
-            depth,
-            "[",
-            "]",
-        ),
+        Value::Array(a) => {
+            let entries = a.iter().map(|item| inspect(item, depth + 1)).collect();
+            array(entries, depth, a.iter().all(Value::is_number))
+        }
         Value::Object(o) if o.is_empty() => "{}".into(),
         Value::Object(_) if depth > 2 => "[Object]".into(),
         Value::Object(o) => {
@@ -41,6 +43,51 @@ fn inspect(value: &Value, depth: usize) -> String {
         }
         _ => js_label(value),
     }
+}
+
+// util.format lays out longer arrays of short values in columns. Numeric
+// columns are right aligned. Nested objects can already span multiple lines.
+fn array(entries: Vec<String>, depth: usize, numeric: bool) -> String {
+    if entries.len() <= 6 || entries.iter().any(|s| s.contains('\n')) {
+        return group(entries, depth, "[", "]");
+    }
+    let widths: Vec<_> = entries.iter().map(|s| s.encode_utf16().count()).collect();
+    let widest = widths.iter().copied().max().unwrap_or_default();
+    let average = widths.iter().sum::<usize>() as f64 / entries.len() as f64;
+    let weight = ((widest as f64 + average) / 2. - 1.).max(1.);
+    let columns = ((2.5 * entries.len() as f64 / weight).sqrt().round() as usize)
+        .min(12)
+        .min((80 - 2 * depth) / (widest + 2));
+    if columns < 2 || widest as f64 > average * 2. + 2. {
+        return group(entries, depth, "[", "]");
+    }
+    let mut sizes = vec![0; columns];
+    for (i, &width) in widths.iter().enumerate() {
+        sizes[i % columns] = sizes[i % columns].max(width);
+    }
+    let indent = "  ".repeat(depth);
+    let mut out = String::from("[");
+    for (i, value) in entries.iter().enumerate() {
+        let col = i % columns;
+        if col == 0 {
+            out.push_str(&format!("\n{indent}  "));
+        }
+        let padding = " ".repeat(sizes[col] - widths[i]);
+        if numeric {
+            out.push_str(&padding);
+        }
+        out.push_str(value);
+        if i + 1 < entries.len() {
+            out.push(',');
+            if col + 1 < columns {
+                out.push(' ');
+                if !numeric {
+                    out.push_str(&padding);
+                }
+            }
+        }
+    }
+    format!("{out}\n{indent}]")
 }
 
 pub(crate) fn group(entries: Vec<String>, depth: usize, open: &str, close: &str) -> String {
@@ -76,63 +123,4 @@ pub(crate) fn quoted(value: &str) -> String {
     }
     out.push(quote);
     out
-}
-
-// Bun prints a standalone console argument differently from a value
-// interpolated into a template string.
-pub(crate) fn bun_console(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        _ => inspect_json(value, 0),
-    }
-}
-
-fn inspect_json(value: &Value, depth: usize) -> String {
-    let indent = "  ".repeat(depth);
-    match value {
-        Value::Object(_) if depth > 2 => "[Object ...]".into(),
-        Value::Object(map) if map.is_empty() => "{}".into(),
-        Value::Object(map) => {
-            let mut out = String::from("{\n");
-            let mut fields = map.iter().collect::<Vec<_>>();
-            fields.sort_by_key(|(key, _)| js_index(key));
-            for (key, item) in fields {
-                let plain = !key.is_empty()
-                    && key.chars().enumerate().all(|(i, c)| {
-                        c.is_ascii_alphabetic()
-                            || matches!(c, '_' | '$')
-                            || (i > 0 && c.is_ascii_digit())
-                    });
-                let name = if plain {
-                    key.clone()
-                } else {
-                    Value::String(key.clone()).to_string()
-                };
-                out.push_str(&format!(
-                    "{indent}  {name}: {},\n",
-                    inspect_json(item, depth + 1)
-                ));
-            }
-            format!("{out}{indent}}}")
-        }
-        Value::Array(_) if depth > 2 => "[Array ...]".into(),
-        Value::Array(items) if items.is_empty() => "[]".into(),
-        Value::Array(items) => {
-            // Bun chooses the outer layout by length and the first element.
-            // Nested values retain their own indentation.
-            let multiline = items.len() > 10 || items[0].is_array() || items[0].is_object();
-            let parts = items
-                .iter()
-                .map(|v| inspect_json(v, depth + 1))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if multiline {
-                format!("[\n{indent}  {parts}\n{indent}]")
-            } else {
-                format!("[ {parts} ]")
-            }
-        }
-        Value::String(_) => value.to_string(),
-        _ => js_label(value),
-    }
 }

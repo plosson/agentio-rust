@@ -124,6 +124,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/messages")){
     if(u.searchParams.get("q")==="noid")return Response.json({messages:[{id:"noid",threadId:"first"}]});
     const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
+    if(q==="structured-ids")return Response.json({messages:[
+      {id:["first","second"],threadId:"first"},{id:{value:"abc"},threadId:"second"}
+    ]});
     if(q==="metadata")return withMetadata(page?{messages:[{id:"empty",threadId:"second"}]}:{
       resultSizeEstimate:2,nextPageToken:"continue",messages:[{id:"metadata",threadId:"first",extra:"@extra@"}]});
     if(q && Object.hasOwn(payloads,q))return Response.json({messages:[{id:q,threadId:"first"},{id:"two",threadId:"next"}]});
@@ -308,6 +311,7 @@ try{
   await check(["get","largeMessage"]);
   for(const format of ["text","html","raw"])await check(["get","metadata","--format",format]);
   await check(["list","--query","metadata"]);
+  await check(["search","--query","structured-ids","--limit","101","--ids-only"]);
   await check(["search","--query","metadata","--limit","101","--ids-only"]);
   for(const id of ["large","overflowBody","overflowMessage","nestedPart"]){
     const dir=mkdtempSync("/tmp/gmail-batch-");

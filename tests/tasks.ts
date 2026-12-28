@@ -27,6 +27,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.includes("/grouped/tasks/"))return Response.json({...task,notes:[
     {summary:"One",steps:[1,{detail:"note"}]}, {summary:"Two",steps:[["a"],{}]}
   ]});
+  if(path.includes("/textnotes/tasks/"))return Response.json({...task,notes:["a","b","c","d","e","f","g","h"]});
+  if(path.includes("/scores/tasks/"))return Response.json({...task,notes:Array.from({length:16},(_,i)=>100+i)});
   if(path.includes("/manynotes/tasks/"))return Response.json({...task,notes:Array.from({length:11},(_,i)=>i)});
   if(path.includes("/structured/tasks/"))return Response.json({...task,notes:{summary:"Text",steps:["First","Next"],"note key":true}});
   if(path.includes("/steps/tasks/"))return Response.json({...task,notes:["one","two",null,42]});
@@ -103,6 +105,7 @@ try{
     ["get","unicode","abc"],["update","unicode","abc","--notes","Changed"],["add","unicode","--title","New"],
     ["move","unicode","abc","--parent","parent"],["done","unicode","abc"],["undo","unicode","abc"],
     ["get","structured","abc"],["update","structured","abc","--title","Steps"],["get","steps","abc"],
+    ["get","textnotes","abc"],["get","scores","abc"],
     ["get","grouped","abc"],["get","manynotes","abc"],["list","bulky","--limit","100"],
     ["list","metadata"],["list","badmeta"],["lists","--limit","17"],["lists","create","Metadata"],
     ["get","metadata","abc"],["add","metadata","--title","New"],["update","metadata","abc","--notes","","--due",""],
