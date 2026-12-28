@@ -1,10 +1,10 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {networkInterfaces} from "node:os";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {withDashboard} from "./with-dashboard";
 
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener} from "./provider-https";
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const home=mkdtempSync("/tmp/github-bulk-"),phrase="temporary GitHub renewal fixture";
 const vault=home+"/vault.enc";
@@ -17,7 +17,7 @@ const original=Object.fromEntries(profiles.github.filter(p=>p.name!=="missing").
 const seed=await encryptVault(JSON.stringify({version:1,config:{profiles},credentials:{github:original}}),phrase);
 const calls:string[]=[];
 const redirects=new Map<string,string>();
-const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const provider=Bun.serve({...listener,async fetch(req){
   if(new URL(req.url).pathname==="/login/oauth/access_token"){
     const grant=await req.json();
     const name=grant.code.slice("answer-".length);
@@ -37,15 +37,16 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json({login:token,email:token+"@example.invalid"});
 }});
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:"",AGENTIO_PASSPHRASE:phrase,
-  STATUS_PORT:String(provider.port),GH_FIXTURE:provider.url.origin,AGENTIO_GITHUB_CLIENT_ID:"demo-id",
+  ...(https?{}:{STATUS_PORT:String(provider.port),GH_FIXTURE:provider.url.origin}),
+  AGENTIO_GITHUB_CLIENT_ID:"demo-id",
   AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
-const bun=["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts"];
-const rust=[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"];
+const bun=["bun","--preload",https?"./tests/github-registration.ts":"./tests/github-signin-preload.ts","../src/index.ts"];
+const rust=https?["./target/release/agentio"]:[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"];
 async function run(native:boolean,args:string[],keys?:string){
   calls.length=0;
   redirects.clear();
   writeFileSync(vault,seed,{mode:0o600});
-  const cmd=native?rust:[...bun,...args];
+  const cmd=native&&!https?rust:[...(native?rust:bun),...args];
   const terminal=["script","-qec",[
     "before=$(stty -g)",cmd.join(" "),"code=$?",
     '[ "$(stty -g)" = "$before" ] || exit 99','exit "$code"',
@@ -73,7 +74,7 @@ async function run(native:boolean,args:string[],keys?:string){
       const redirect=auth.searchParams.get("redirect_uri")!;
       redirects.set(name,redirect);
       const url=new URL(redirect);
-      url.hostname="127.0.0.1";
+      url.hostname=name==="expired"?"[::1]":"127.0.0.1";
       url.searchParams.set("state",auth.searchParams.get("state")!);
       if(name==="declined"||name==="healthy")url.searchParams.set("error","access_denied");
       else url.searchParams.set("code","answer-"+name);
@@ -91,7 +92,7 @@ async function run(native:boolean,args:string[],keys?:string){
   };
   const [status,stdout]=await Promise.all([child.exited,new Response(keys?child.stderr:child.stdout).text(),prompts()])
     .finally(()=>{if(child.exitCode===null)child.kill()});
-  const out=keys?stdout:native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  const out=keys?stdout:native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
   const cancelled=keys==="\x03"||keys==="a\r";
   assert.equal(status,cancelled?1:0,err);
   if(keys){
@@ -123,13 +124,21 @@ async function run(native:boolean,args:string[],keys?:string){
 async function dashboard(native:boolean,snapshot=seed){
   writeFileSync(vault,snapshot,{mode:0o600});
   calls.length=0;
-  const daemon=native?[rust[0],"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:bun;
+  const daemon=!native?bun:https?rust:[rust[0],"--exact","status::comparison::probe_cli","--ignored","--nocapture"];
   return withDashboard(daemon,async(base,cookie)=>{
     const reports=[];
     for(const route of ["status","profiles/github/healthy/status"]){
       const response=await fetch(base+route,{headers:{cookie},signal:AbortSignal.timeout(10000)});
       assert.equal(response.status,200);
-      reports.push(await response.json());
+      const report=await response.json();
+      if(route==="status"){
+        // The packaged test uses the unmodified upstream release.
+        const version=native?Bun.TOML.parse(readFileSync("Cargo.toml","utf8")).package.version:
+          JSON.parse(readFileSync("../package.json","utf8")).version;
+        assert.equal(report.version,version);
+        delete report.version;
+      }
+      reports.push(report);
     }
     assert.equal(readFileSync(vault,"utf8"),snapshot);
     return {reports,calls:calls.slice()};

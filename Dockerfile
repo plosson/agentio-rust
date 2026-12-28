@@ -103,6 +103,19 @@ CMD ["sh", "tests/upgrade.sh"]
 # rebuilds any dependencies whose versions or enabled features changed.
 FROM scratch AS previous-source
 FROM scratch AS packages
+# Compare the exported executable with the pinned Bun CLI at the normal
+# GitHub URLs. The test runner maps both hosts to a disposable TLS server.
+FROM reference AS packaged-signin
+RUN apt-get update && apt-get install -y --no-install-recommends openssl bsdutils && rm -rf /var/lib/apt/lists/*
+WORKDIR /work/rust
+COPY Cargo.toml .
+COPY tests tests
+ARG TARGETARCH
+RUN --mount=type=bind,from=packages,target=/packages \
+    case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac && \
+    mkdir -p target/release && cp "/packages/agentio-linux-$arch" target/release/agentio
+CMD ["sh", "tests/private-ca.sh", "provider", "github-signin"]
+
 FROM build-deps AS previous-updater
 WORKDIR /tmp/previous
 COPY --from=previous-source / ./

@@ -1,8 +1,7 @@
-import {mock} from "bun:test";
+import "./github-registration";
 import assert from "node:assert/strict";
 const base=process.env.GH_FIXTURE!;
 assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(base));
-mock.module("../../src/config/credentials",()=>({GITHUB_OAUTH_CONFIG:{clientId:"demo-id",clientSecret:"demo-secret"}}));
 const original=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));

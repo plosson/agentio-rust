@@ -1,19 +1,24 @@
 import {metadataResponse} from "./nested-json";
 import {interruptedProvider,refusedOrigin as refused} from "./interrupted-provider";
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener} from "./provider-https";
 const home=mkdtempSync("/tmp/github-signin-"),phrase="temporary GitHub fixture passphrase";
 const code="fixture+code/123",access="synthetic-access";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_GITHUB_CLIENT_ID:"demo-id",AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",
   AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 let scenario="",calls:string[]=[],redirect="";
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const route=new URL(req.url).pathname;
   const path=route.replace(/^\/moved\//,"/");
   calls.push(route);
+  if(https){
+    const token=path==="/login/oauth/access_token";
+    assert.equal(new URL(req.url).host,token?"github.com":"api.github.com");
+    assert.equal(req.method,token?"POST":"GET");
+  }
   if(scenario==="moved"&&path===route){
     return new Response(null,{status:path==="/user"?302:307,headers:{location:"/moved"+path}});
   }
@@ -81,10 +86,12 @@ try{
     const args=renew?["profile","reauth","github","demo","--no-browser"]:
       ["github","profile","add","--read-only"];
     if(named)args.push("--profile","work");
-    const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
-      ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
-    const pasted=["pasted","paste-first","browser-first","partial","closed-input"].includes(scenario);
-    const child=Bun.spawn(cmd,{env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
+    const preload=https?"github-registration":"github-signin-preload";
+    const cmd=!native?["bun","--preload","./tests/"+preload+".ts","../src/index.ts",...args]:
+      https?["./target/release/agentio",...args]:
+      [process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"];
+    const pasted=["pasted","paste-first","browser-first","ipv6","partial","closed-input"].includes(scenario);
+    const child=Bun.spawn(cmd,{env:https?env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
       stdout:"pipe",stderr:"pipe",stdin:pasted?"pipe":Buffer.from(code+"\n"),timeout:10000});
     async function readPrompts(){
       let log="",answered=false;
@@ -117,7 +124,7 @@ try{
               await child.stdin.flush();
               await Bun.sleep(30);
             }
-            reply.hostname="127.0.0.1";
+            reply.hostname=scenario==="ipv6"?"[::1]":"127.0.0.1";
             const result=await fetch(reply);
             assert.equal(result.status,200);
             assert.match(await result.text(),/Authorization Successful/);
@@ -131,7 +138,7 @@ try{
       return log+decoder.decode();
     }
     const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),readPrompts()]);
-    const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+    const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
     const link=stderr.match(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/)?.[0];
     assert(link,stderr);
     const url=new URL(link);
@@ -155,13 +162,15 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved","denied-after-move","extra-denial-data","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","ipv6","partial","closed-input","absent","moved","denied-after-move","extra-denial-data","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+    // Socket failures need a raw HTTP server and the injected test transport.
+    if(https&&(scenario.startsWith("cut:")||["refused","reset"].includes(scenario)))continue;
     const expected=await run(false,renew);
     if(scenario.startsWith("cut:")){
       assert.match(expected.err,/ECONNRESET/);
       assert.equal(expected.calls.length,scenario.includes(":user")?2:1);
     }
-    assert.equal(expected.status===0,["extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved"].includes(scenario));
+    assert.equal(expected.status===0,["extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","ipv6","partial","closed-input","absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
   }

@@ -119,6 +119,8 @@ The published CLI also saves a Memory profile against a loopback server. After t
 
 To check upgrades where clients and hubs change versions at different times, the published CLI issues a read-only key for one Secrets profile. The new CLI renames the profile and changes its value. Both client versions then use the original key against both hub versions. Each combination must read the updated value, reject writes and keep the other profile hidden.
 
+The same script compares the packaged CLI with the pinned Bun CLI during GitHub setup and reauthentication. In a separate offline container, both GitHub hostnames resolve to a local HTTPS server with a temporary certificate. Both clients use a disposable app registration. The checks cover IPv4 and IPv6 callbacks, pasted redirects, cancellation and partial failures during bulk renewal. Each dashboard then reads the encrypted vault saved by the other client.
+
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
 ### Desktop OAuth registrations

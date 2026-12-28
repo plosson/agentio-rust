@@ -23,3 +23,7 @@ docker build --platform "$platform" --build-arg VERSION="$version" \
     --build-context previous-source="$stage/previous" --build-context packages="$packages" \
     --target packaged-upgrade -t "$tag" .
 docker run --network none --platform "$platform" --rm "$tag"
+
+build_test_image packaged-signin --platform "$platform" --build-context packages="$packages"
+docker run --network none --platform "$platform" --rm --add-host github.com:127.0.0.1 \
+    --add-host api.github.com:127.0.0.1 "$image_prefix:packaged-signin"
