@@ -332,12 +332,7 @@ fn download(
         segment(receipt)?
     );
     let mut r = api.request("GET", &path, &Value::Null, true)?;
-    let header = |k: &str| {
-        r.headers()
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-    };
+    let header = |k: &str| crate::services::response_header(r.headers(), k).unwrap_or_default();
     let ext = match header("content-type")
         .split(';')
         .next()
@@ -356,7 +351,7 @@ fn download(
         "image/tiff" => "tiff",
         _ => "bin",
     };
-    let mut name = filename(header("content-disposition"))
+    let mut name = filename(&header("content-disposition"))
         .unwrap_or_else(|| format!("{}.{ext}", filename_id(receipt)));
     if bulk {
         name = format!("{}-{name}", filename_id(expense))

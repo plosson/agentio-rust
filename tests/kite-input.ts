@@ -254,6 +254,8 @@ try{
  readOnly=false;
  for(const command of ["canvas get art_a","canvas outline art_a --depth 2"])await check(command,"","success");
  for(const name of [
+   'attachment; filename="Café.png"',
+   'attachment; filename="Été.png"; filename*=UTF-8\'\'Plan%20%E2%98%80.png',
    "attachment; filename=\"fallback.png\"; filename*=UTF-8''Caf%C3%A9%20plan.png",
    "attachment; filename*=UTF-8''..%2Fsecret%3F%2A.png",
    "attachment; filename*=UTF-8''%ZZ; filename=\"Plan; A.png\"",

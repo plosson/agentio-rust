@@ -85,7 +85,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="duplicate-retry"&&body.id==="img"&&polls++===0)return json({code:"NOT_FOUND",error:"Retry"},{status:404});
   if((mode==="partial"||mode==="duplicate-error")&&body.id==="img")return json({code:"NOT_FOUND",error:"File expired",suggestion:"try later"},{status:404});
   const headers=new Headers();
-  const names={quoted:'attachment; filename="paper.pdf" ignored',malformed:"attachment; filename*=UTF-8''%ZZ; filename*=UTF-8''lost; filename=found.pdf",
+  const names={latin:'attachment; filename="Résumé.pdf"',quoted:'attachment; filename="paper.pdf" ignored',malformed:"attachment; filename*=UTF-8''%ZZ; filename*=UTF-8''lost; filename=found.pdf",
     split:"attachment; filename*=UTF-8''"+encodeURIComponent("a".repeat(199)+"😀end"),
     long:"attachment; filename*=UTF-8''"+encodeURIComponent("文".repeat(90)),encoded:"attachment; filename=default.pdf; filename*=utf-8''%2Fetc%2Fcaf%C3%A9.pdf",bad:"attachment; filename*=UTF-8''bad%AF; filename=plain.pdf",broken:"attachment; filename*=UTF-8''bad%XY; filename=other.pdf",escape:'attachment; filename="../../..\\secret.txt"'};
   if(mode!=="bare"){
@@ -139,6 +139,7 @@ async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",
  const expected=await run(cmd,false,hub,input),actual=await run(cmd,true,hub,input);
  try{
   assert.deepEqual(actual,expected);
+  if(scenario==="latin")assert.deepEqual(Object.keys(actual.files),["Résumé.pdf"]);
   assert.equal(expected.status===0,ok,expected.err);
   assert(actual.calls.every(c=>c[3]));
  }catch(e){failures++;console.error(cmd.join(" "),mode,hub,(e as Error).message.slice(0,800))}
@@ -231,7 +232,7 @@ for(const hub of [false,true]){
  await check(read,"timestamps",true,hub);
  for(const scenario of ["duplicate","duplicate-error","duplicate-retry"])
   await check(batch,scenario,scenario!=="duplicate-error",hub);
- for(const scenario of ["quoted","malformed","long","empty-type"])await check(download,scenario,scenario!=="long",hub);
+ for(const scenario of ["quoted","latin","malformed","long","empty-type"])await check(download,scenario,scenario!=="long",hub);
  for(const dest of ["/blocked/","/blocked/nested/report.pdf"])
   await check([...download.slice(0,-1),out+dest],"blocked",false,hub);
  await check([...batch.slice(0,-1),out+"/blocked"],"blocked",false,hub);

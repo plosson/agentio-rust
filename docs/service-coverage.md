@@ -1,5 +1,7 @@
 # Built-in service command coverage
 
+The download fixtures compare Latin-1 filenames from `Content-Disposition` in Docker. [Kite](../tests/kite-input.ts) saves `Café.png` and prefers an encoded UTF-8 name when both forms appear. [WhatsApp](../tests/whatsapp-cli.ts) saves `Résumé.pdf` locally and through a simulated hub. [Revolut](../tests/revolut-cli.ts) saves two receipts with the same suggested name as `Reçu.pdf` and `Reçu-2.pdf`.
+
 Spotify, Slack, Jira, Higgsfield, Kite and Recommand combine repeated `Retry-After` headers in wire order, matching Bun's Fetch API. A loopback server sends separate values of `0` and `2`. The [Spotify test](../tests/spotify-commands.ts) measures the one-second fallback before the second request. [Kite](../tests/kite-input.ts) checks the combined hint in JSON and [Recommand](../tests/recommand.ts) checks the diagnostic and verifies that the simulated invoice is submitted only once.
 
 The expanded [help comparison](../tests/help.ts) matched all 720 registered pages across 2,124 Docker invocations. It checks the root, command groups, hidden commands and actions against Bun, including aliases, both help flags and the `help <command>` form where Commander provides it. It also checks that the catalog lists exactly the same pages.

@@ -583,12 +583,7 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
             ),
         )
     })?;
-    let header = |k: &str| {
-        res.headers()
-            .get(k)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("")
-    };
+    let header = |k: &str| crate::services::response_header(res.headers(), k).unwrap_or_default();
     if !header("content-type")
         .split(';')
         .next()
@@ -598,13 +593,14 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
     {
         return Err(unsupported());
     }
-    let version = header_number(header("x-artifact-version"));
-    let mut coords = header("x-canvas-origin").split(',').map(header_number);
+    let version = header_number(&header("x-artifact-version"));
+    let coordinates = header("x-canvas-origin");
+    let mut coords = coordinates.split(',').map(header_number);
     let origin =
         json!({"x":coords.next().unwrap_or(json!(0)),"y":coords.next().unwrap_or(json!(0))});
     let bytes = if directory {
         file.push(image_name(
-            header("content-disposition"),
+            &header("content-disposition"),
             format!("{id}.{format}"),
         ));
         // The server chose this name. Replace a directory entry without

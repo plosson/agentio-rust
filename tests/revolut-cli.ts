@@ -98,6 +98,7 @@ const server=Bun.serve({...listener,async fetch(req){
    if(mode==="multiline")return new Response("Line 1\nLine 2",{status:403});
    if(mode==="partial"&&path.includes("/pdf/"))return new Response("no access",{status:403});
    if(mode==="receipt-auth")return new Response("expired",{status:401});
+   if(mode==="latin")return new Response("receipt",{headers:{"Content-Disposition":'attachment; filename="Reçu.pdf"'}});
    return new Response(new Uint8Array([0,5,255,path.includes("/pdf/")?1:2]),{headers:{
      "Content-Type":path.includes("/pdf/")?"application/pdf":"image/jpeg",
      ...["fallback","space-id"].includes(mode)?{}:mode==="spaced"?{"Content-Disposition":'attachment; filename="  Bill.pdf  "'}:mode==="broken-name"?{"Content-Disposition":"attachment; filename*=UTF-8''%xx; filename=backup.png"}:{"Content-Disposition":"attachment; filename=backup; filename*=UTF-8''%2Ftmp%2FBill%201.pdf"}
@@ -171,6 +172,7 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
  try{
    assert.deepEqual(actual,expected);
+   if(scenario==="latin")assert.deepEqual(actual.saved.map(([name])=>name),["Reçu-2.pdf","Reçu.pdf"]);
    if(scenario.startsWith("cut:")){
      assert.equal(actual.calls.length,args[0]==="receipt"?2:1);
      assert.match(expected.err,/ECONNRESET/);
@@ -233,7 +235,7 @@ for(const args of [["transactions"],["counterparties","list"],["expenses"],["lin
 await compare(["transactions","--count","50"],"moved");
 await compare(["drafts","delete","draft","--force"],"moved");
 await compare(["links","cancel","link","--force"],"moved");
-for(const scenario of ["moved","signed","spaced","broken-name"])await compare(["receipt","exp","--output",dir],scenario);
+for(const scenario of ["moved","signed","spaced","broken-name","latin"])await compare(["receipt","exp","--output",dir],scenario);
 await compare(["expenses","--format","csv","--receipts",dir],"multiline");
 await compare(["receipt","exp","--output",dir+"/unused/.."],"space-id");
 if(downgrade){

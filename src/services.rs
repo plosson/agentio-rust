@@ -62,16 +62,24 @@ fn pagination_progress_tracks_data_and_requested_size() {
     assert!(!pages.advances(&request, "cursor", &a));
 }
 
+/// Fetch exposes response header bytes as a ByteString. In particular, a
+/// Latin-1 filename must not discard the entire Content-Disposition field
+/// (which can also contain a separate, percent-encoded UTF-8 filename).
+pub(crate) fn response_header(headers: &ureq::http::HeaderMap, key: &str) -> Option<String> {
+    let mut value = String::new();
+    for (index, field) in headers.get_all(key).iter().enumerate() {
+        if index != 0 {
+            value.push_str(", ");
+        }
+        value.extend(field.as_bytes().iter().copied().map(char::from));
+    }
+    headers.contains_key(key).then_some(value)
+}
+
 /// Fetch combines repeated fields before each service parses or displays the
 /// hint. Taking the first value alone could turn a conflicting hint into 0.
 pub(crate) fn retry_after(headers: &ureq::http::HeaderMap) -> Option<String> {
-    let mut fields = headers.get_all("retry-after").iter();
-    let mut value = fields.next()?.to_str().ok()?.to_owned();
-    for field in fields {
-        value.push_str(", ");
-        value.push_str(field.to_str().ok()?);
-    }
-    Some(value)
+    response_header(headers, "retry-after").filter(|value| value.is_ascii())
 }
 
 #[test]

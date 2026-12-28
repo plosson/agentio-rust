@@ -170,13 +170,12 @@ fn save_media(
     bulk: bool,
 ) -> Result<MediaOutcome> {
     let mut r = c.request("POST", &format!("{p}/media"), json!({"chat":chat,"id":id}))?;
-    let header = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok());
+    let header = |k: &str| crate::services::response_header(r.headers(), k);
     let name = header("content-disposition")
+        .as_deref()
         .and_then(suggested)
         .unwrap_or_default();
-    let mime = header("content-type")
-        .unwrap_or("application/octet-stream")
-        .to_owned();
+    let mime = header("content-type").unwrap_or_else(|| "application/octet-stream".into());
     let mut dest = absolute(out.unwrap_or("."))?;
     if bulk || dest.is_dir() || out.is_some_and(|s| s.ends_with('/')) {
         let base = name
