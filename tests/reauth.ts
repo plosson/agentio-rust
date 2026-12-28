@@ -41,6 +41,7 @@ assert.deepEqual(run(bulk),reference);
 await updateVault(v=>{v.config.profiles.notes.push({name:'second'})});
 assert.deepEqual(run(['reauth']),run(['reauth'],true));
 for(const binary of ['bun ../src/index.ts',rust]){
+  await updateVault(v=>{v.config.profiles.notes=[{name:'missing'},{name:'second'},{name:'third'}]});
   const term=Bun.spawn(['script','-qec',binary+' reauth','/dev/null'],{
     env:{...process.env,TERM:'xterm'},stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:12000});
   let transcript='',sent=false;
@@ -54,6 +55,9 @@ for(const binary of ['bun ../src/index.ts',rust]){
         await Bun.sleep(125);
         term.stdin.write(' ');
         term.stdin.flush();
+        // A second writer removes a selected profile before confirmation.
+        // Notes has no renewal hook, so both selected rows give setup help.
+        await updateVault(v=>{v.config.profiles.notes.splice(1,1)});
         await Bun.sleep(100);
         term.stdin.write('\r');
         term.stdin.flush();
@@ -63,7 +67,11 @@ for(const binary of ['bun ../src/index.ts',rust]){
     assert(sent);
     assert.match(transcript,/notes \/ missing \(no credentials\)/);
     assert.match(transcript,/Skipping notes \/ second/);
+    assert.match(transcript,/Skipping notes \/ third/);
+    assert.doesNotMatch(transcript,/Failed to reauth/);
     assert.doesNotMatch(transcript,/Skipping notes \/ missing/);
+    clearVaultCache();
+    assert.deepEqual((await loadVault()).config.profiles.notes,[{name:'missing'},{name:'third'}]);
   }finally{term.kill()}
 }
 console.log('Interactive renewal selection and nonterminal defaults matched Bun');

@@ -803,6 +803,12 @@ pub(crate) fn renew_selected(
     let label = selected.map(js_label).unwrap_or_else(|| "undefined".into());
     let id = label.as_str();
     let svc = a.arg(0)?;
+    // A selected row without a renewal hook only prints setup help, even
+    // if another writer removed it while the bulk prompt was open.
+    let ids = local_mcp(&store.data, cat);
+    let Some(hook) = RenewalHook::select(cat, svc, id, &ids) else {
+        return Ok(());
+    };
     let present = |data: &Value| {
         crate::google::items(&data["config"]["profiles"], svc)
             .iter()
@@ -811,10 +817,6 @@ pub(crate) fn renew_selected(
     if !present(&store.data) {
         return Err(gone(svc, id));
     }
-    let ids = local_mcp(&store.data, cat);
-    let Some(hook) = RenewalHook::select(cat, svc, id, &ids) else {
-        return Ok(());
-    };
     crate::usage::local(&store, svc, id, a);
     let snapshot = store.detach();
     let existing = &snapshot.data["credentials"][svc][id];
