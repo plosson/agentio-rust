@@ -231,13 +231,18 @@ impl Report {
                 let (old, def, outcome) = worker
                     .join()
                     .map_err(|_| config("Validation worker stopped"))?;
-                if *credentials != old || data["config"]["mcp"][svc] != def {
+                // A rename or deletion can remove the grant while a provider
+                // answers. Keep its result in the original report, but never
+                // refresh a missing grant or associate it with a replacement.
+                let removed = credentials.is_null();
+                if (!removed && *credentials != old) || data["config"]["mcp"][svc] != def {
                     return Err(Error(
                         "API_ERROR",
                         "Profile changed during validation".into(),
                     ));
                 }
                 if let Ok(result) = &outcome
+                    && !removed
                     && !forced
                     && status::retry(result)
                     && refresh::Job::supported(svc, data, cat)
