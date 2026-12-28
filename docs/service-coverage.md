@@ -79,6 +79,8 @@ The Linux ARM64 v3.61.2 executable matched Bun on all 405 commands in this mode.
 
 The fixture denies every credential and session request. These checks verify routing and permission errors. They exercise no authenticated provider operations.
 
+The `--local-named` pass uses two copies of the same encrypted vault and separate usage databases for Bun and Rust. Only `demo` has a credentials entry. All 396 commands that read credentials must report the missing entry for `Équipe #2 + QA`. Each database must contain exactly one `not_found` event per command with that profile and the canonical command name. The six WhatsApp commands must send their requests to the selected profile on a simulated local daemon. The three RSS commands must succeed against a loopback feed. Neither group should record a credential read.
+
 ## Packaged CLI over HTTPS
 
 Across the recorded Docker runs, the standalone Rust CLI completed at least one successful path for **405 of 405 built-in service commands**. The historical audit above covered 155 through the executable. The [private CA suite](../tests/private-ca.sh) covered the other 250 through the packaged Linux ARM64 executable. Those 250 comprise Spotify (42), nine Google services (98), Slack (24), Dropbox (11) and the 75 commands in the table below. This total combines revisions. It does not represent a single run on either published release binary or prove live account compatibility.
