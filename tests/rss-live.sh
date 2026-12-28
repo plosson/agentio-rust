@@ -13,7 +13,7 @@ cleanup_rss() {
 trap cleanup_rss EXIT
 trap 'exit 1' HUP INT TERM
 case "$#:${1:-}" in
-  0:) target=dev; build_test_image "$target" ;;
+  0:) target=cli-comparison; build_test_image "$target" ;;
   3:--release)
     case "$2" in linux/arm64|linux/amd64) ;; *) exit 2 ;; esac
     test -n "$3"

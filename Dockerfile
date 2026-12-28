@@ -35,6 +35,12 @@ COPY src src
 FROM build-base AS build
 RUN cargo build --release --locked
 
+# Public feed and forum comparisons need both CLIs but no worker or compiler.
+FROM comparison AS cli-comparison
+WORKDIR /work/rust
+COPY --from=build /work/rust/target/release/agentio target/release/agentio
+COPY tests/discourse-setup.ts tests/discourse-setup.ts
+
 # Separate binary to keep the worker’s SQLCipher features out of the SQLite CLI.
 FROM rust:1-slim-bookworm AS session
 WORKDIR /work/session
