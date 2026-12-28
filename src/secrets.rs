@@ -15,9 +15,6 @@ pub fn count(c: &Value) -> String {
     });
     format!("{n} secret{}", if n == 1 { "" } else { "s" })
 }
-pub fn validate(_: &str, c: &Value) -> Result<String> {
-    Ok(count(c))
-}
 
 fn valid(key: &str) -> bool {
     !key.is_empty()

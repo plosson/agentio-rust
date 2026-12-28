@@ -59,12 +59,15 @@ type Validate = fn(&str, &Value) -> Result<String>;
 /// Text summaries omit empty strings. Optional values preserve a plugin's
 /// exact JSON label, including explicit null and the empty string.
 pub(crate) enum Validator {
+    /// A count or label derived from stored data without I/O or refresh.
+    StoredSummary(fn(&Value) -> String),
     Summary(Validate),
     Optional(fn(&str, &Value) -> Result<Option<Value>>),
 }
 impl Validator {
     pub fn check(&self, id: &str, c: &Value) -> Result<Option<Value>> {
         match self {
+            Self::StoredSummary(summary) => Ok(Some(Value::String(summary(c)))),
             Self::Summary(check) => check(id, c).map(|s| (!s.is_empty()).then(|| Value::String(s))),
             Self::Optional(check) => check(id, c),
         }
@@ -476,7 +479,7 @@ pub static REGISTRY: &[Service] = &[
         prepare: Some(secrets::prepare),
         listing: None,
         handler: CommandHandler::Profile(secrets::run),
-        validate: Validator::Summary(secrets::validate),
+        validate: Validator::StoredSummary(secrets::count),
         refresh: None,
         reauthenticate: None,
         private_fields: &[],

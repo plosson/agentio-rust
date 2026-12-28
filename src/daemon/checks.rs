@@ -79,18 +79,29 @@ impl Report {
             rows,
             step: Step::Start,
         };
-        result.skip_missing(data);
+        result.resolve_stored(data);
         Ok(result)
     }
 
     // Only inspect credentials up to the next active check. Later grants
     // may be added or removed while that provider is responding.
-    fn skip_missing(&mut self, data: &Value) {
+    fn resolve_stored(&mut self, data: &Value) {
         while let Some((svc, id, index)) = self.rows.front() {
-            if vault::has_stored(data, svc, id) {
+            let credentials = &data["credentials"][svc][id];
+            let row = &mut self.report["services"][svc][*index];
+            if !vault::credential_present(credentials) {
+                row["status"] = "no-creds".into();
+            } else if let Some(plugin) = crate::plugins::lookup(svc)
+                && plugin.refresh.is_none()
+                && matches!(plugin.validate, crate::plugins::Validator::StoredSummary(_))
+            {
+                // Keep secret values in the vault instead of cloning the map
+                // into a worker just to count its string entries.
+                let result = status::validation_info(plugin.validate.check(svc, credentials));
+                status::apply(row, &result);
+            } else {
                 break;
             }
-            self.report["services"][svc][*index]["status"] = "no-creds".into();
             self.rows.pop_front();
         }
     }
@@ -118,7 +129,7 @@ impl Report {
             .as_mut()
             .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
         if matches!(self.step, Step::Start) {
-            self.skip_missing(data);
+            self.resolve_stored(data);
         }
         let Some((svc, id, index)) = self.rows.front() else {
             return Ok(());
@@ -257,6 +268,21 @@ impl Report {
         self.rows.pop_front();
         Ok(())
     }
+}
+
+#[test]
+fn stored_counts_finish_without_queueing_a_worker() {
+    let data = json!({
+        "config":{"profiles":{"secrets":["empty","missing","demo"]}},
+        "credentials":{"secrets":{"empty":{},"demo":{"values":{"PRIVATE":"value"}}}}
+    });
+    let cat = json!({"services":["secrets"]});
+    let report = Report::new(String::new(), &data, &cat, true, None).unwrap();
+    assert!(report.done());
+    let rows = &report.finish(&data, &cat)["services"]["secrets"];
+    assert_eq!(rows[0]["info"], "0 secrets");
+    assert_eq!(rows[1]["status"], "no-creds");
+    assert_eq!(rows[2]["info"], "1 secret");
 }
 
 pub(super) enum Task {

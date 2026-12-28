@@ -104,6 +104,7 @@ run_dev bun tests/imported-refresh.ts
 run_dev bun tests/builtin-status.ts
 run_dev bun tests/offline-status.ts
 run_dev bun tests/profile-probes.ts
+run_dev bun tests/mixed-report.ts
 run_dev bun tests/imported-servers.ts
 run_dev bun tests/daemon-health.ts
 run_dev bun tests/doctor.ts
