@@ -15,6 +15,9 @@ pub struct Connection {
 pub enum Link {
     Qr,
     Phone,
+    // The device was accepted but the first authenticated socket has not
+    // opened. Challenge events are stale, connection failures are not.
+    AwaitingOpen,
 }
 
 #[derive(Default)]
@@ -114,7 +117,8 @@ impl Connection {
     }
 
     fn disconnected(&mut self) {
-        // PairSuccess clears link before the normal post-scan restart.
+        // The SDK handles the planned 515 restart internally. Disconnected
+        // signals an unexpected transport loss, even after PairSuccess.
         if self.link.is_some() {
             self.phase = Phase::Stopped;
             return;
@@ -246,12 +250,12 @@ impl Connection {
                 Event::PairSuccess(_)
                     if self.link.is_some() && !matches!(self.phase, Phase::Stopped) =>
                 {
-                    self.link = None;
+                    self.link = Some(Link::AwaitingOpen);
                     // Stop serving the challenge during the post-link restart.
                     // Only the subsequent open event can commit the account.
                     self.phase = Phase::Connecting;
                 }
-                Event::PairError(_) if self.link.is_some() => {
+                Event::PairError(_) if matches!(self.link, Some(Link::Qr | Link::Phone)) => {
                     self.phase = Phase::Closed("WhatsApp pairing failed".into())
                 }
                 // Stream errors can arrive while the SDK is still retrying,
@@ -416,10 +420,104 @@ fn unexpected_worker_exit_closes_an_open_session() {
     assert!(c.require_open(true).is_err());
 }
 
+#[cfg(test)]
+fn accepted_link() -> Event {
+    use whatsapp_rust::wacore::types::events::PairSuccess;
+    Event::PairSuccess(
+        PairSuccess::builder()
+            .id("33600000000@s.whatsapp.net".parse().unwrap())
+            .lid("909@lid".parse().unwrap())
+            .business_name(String::new())
+            .platform(String::new())
+            .build(),
+    )
+}
+
+#[cfg(test)]
+fn transport_lost() -> Event {
+    use whatsapp_rust::wacore::{net::DisconnectReason, types::events::Disconnected};
+    Event::Disconnected(
+        Disconnected::builder()
+            .reason(DisconnectReason::StreamEnded)
+            .build(),
+    )
+}
+
+#[test]
+fn post_scan_restart_then_open_enables_normal_reconnects() {
+    use whatsapp_rust::wacore::types::events::StreamError;
+    for link in [Link::Qr, Link::Phone] {
+        let mut c = Connection::pairing(link);
+        c.event(&accepted_link());
+        c.event(&Event::StreamError(
+            StreamError::builder().code("515".into()).build(),
+        ));
+        assert_eq!(c.status(false), json!({"state":"connecting"}));
+        c.connected(Some("+123".into()));
+        assert_eq!(c.status(true), json!({"state":"connected","account":"+123"}));
+        c.event(&transport_lost());
+        assert_eq!(c.status(false)["detail"], "reconnecting in 1s after close (no code)");
+    }
+}
+
+#[test]
+fn post_scan_failures_are_pairing_results_until_first_open() {
+    use whatsapp_rust::wacore::types::events::StreamError;
+    let stream = |code: &str| Event::StreamError(StreamError::builder().code(code.into()).build());
+    for link in [Link::Qr, Link::Phone] {
+        for (code, expected) in [
+            ("408", json!({"state":"expired"})),
+            ("503", json!({"state":"closed","detail":"the connection closed (503)"})),
+        ] {
+            for event_first in [true, false] {
+                let mut c = Connection::pairing(link);
+                c.event(&accepted_link());
+                c.event(&stream("515"));
+                assert_eq!(c.status(false), json!({"state":"connecting"}));
+                let completion = RunCompletionReason::AutoReconnectDisabled {
+                    connection: None,
+                    connect_error: None,
+                    protocol_error: Some(Terminal::StreamErrorCode(code.parse().unwrap())),
+                };
+                if event_first {
+                    c.event(&stream(code));
+                } else {
+                    c.finished(Some(&completion));
+                }
+                assert_eq!(c.status(false), expected);
+                c.event(&stream(code));
+                c.event(&transport_lost());
+                c.finished(None);
+                c.connected(Some("+123".into()));
+                assert_eq!(c.status(true), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn post_scan_transport_loss_cannot_commit_a_late_connection() {
+    for link in [Link::Qr, Link::Phone] {
+        let mut c = Connection::pairing(link);
+        c.event(&accepted_link());
+        c.event(&Event::StreamError(
+            whatsapp_rust::wacore::types::events::StreamError::builder()
+                .code("515".into())
+                .build(),
+        ));
+        c.event(&transport_lost()); // transport failed on the next dial
+        c.connected(Some("+123".into()));
+        assert_eq!(
+            c.status(true),
+            json!({"state":"closed","detail":"the connection closed (no code)"})
+        );
+    }
+}
+
 #[test]
 fn phone_link_survives_qr_rotation_until_open() {
     use whatsapp_rust::wacore::types::events::{
-        PairSuccess, PairingCode, PairingCodeError, PairingQrCodesExhausted,
+        PairingCode, PairingCodeError, PairingQrCodesExhausted,
     };
     let mut c = Connection::pairing(Link::Phone);
     let code = Event::PairingCode(
@@ -441,20 +539,12 @@ fn phone_link_survives_qr_rotation_until_open() {
     );
     c.event(&exhausted);
     assert_eq!(c.status(false)["code"], "ABCD1234");
-    c.event(&Event::PairSuccess(
-        PairSuccess::builder()
-            .id("33600000000@s.whatsapp.net".parse().unwrap())
-            .lid("909@lid".parse().unwrap())
-            .business_name(String::new())
-            .platform(String::new())
-            .build(),
-    ));
+    c.event(&accepted_link());
     let failure = Event::PairingCodeError(
         PairingCodeError::builder()
             .error("sensitive diagnostic".into())
             .build(),
     );
-    c.disconnected();
     for stale in [&code, &exhausted, &failure] {
         c.event(stale);
         assert_eq!(c.status(false), json!({"state":"connecting"}));
@@ -488,13 +578,8 @@ fn resumed_device_keeps_account_during_reconnect() {
 
 #[test]
 fn transport_loss_invalidates_pending_links_and_allows_late_timeout() {
-    use whatsapp_rust::wacore::net::DisconnectReason;
-    use whatsapp_rust::wacore::types::events::{Disconnected, StreamError};
-    let lost = Event::Disconnected(
-        Disconnected::builder()
-            .reason(DisconnectReason::StreamEnded)
-            .build(),
-    );
+    use whatsapp_rust::wacore::types::events::StreamError;
+    let lost = transport_lost();
     let stream = |code: &str| Event::StreamError(StreamError::builder().code(code.into()).build());
     for (link, key) in [(Link::Qr, "qr"), (Link::Phone, "code")] {
         for timeout_first in [true, false] {
