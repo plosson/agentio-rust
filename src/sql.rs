@@ -274,6 +274,32 @@ async fn sqlite_query(
     Ok((Rows::Sqlite(out), count))
 }
 
+// Bun quotes invalid driver options after URL decoding. Keep control
+// characters in the diagnostic from being interpreted by the terminal.
+fn sqlite_mode_label(value: &str) -> String {
+    use std::fmt::Write;
+    let quote = if value.contains('\'') { '"' } else { '\'' };
+    let mut label = String::from(quote);
+    for ch in value.chars() {
+        match ch {
+            '\n' => label.push_str("\\n"),
+            '\r' => label.push_str("\\r"),
+            '\t' => label.push_str("\\t"),
+            '\x08' => label.push_str("\\b"),
+            '\x0c' => label.push_str("\\f"),
+            c if c.is_control() => write!(label, "\\x{:02x}", c as u32).unwrap(),
+            c => {
+                if c == quote || c == '\\' {
+                    label.push('\\');
+                }
+                label.push(c);
+            }
+        }
+    }
+    label.push(quote);
+    label
+}
+
 // Bun passes SQLite filenames through literally. SQLx's URL parser would
 // percent-decode the path and interpret different query options.
 fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::SqliteConnectOptions> {
@@ -283,6 +309,9 @@ fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::Sql
     let mut readonly = false;
     let mut create = true;
     let params = params.split('#').next().unwrap_or_default();
+    // URLSearchParams removes one leading '?' from the query string
+    // after the filename separator has already been consumed.
+    let params = params.strip_prefix('?').unwrap_or(params);
     for (name, value) in url::form_urlencoded::parse(params.as_bytes()) {
         if name != "mode" {
             continue;
@@ -297,7 +326,8 @@ fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::Sql
                 return Err(Error(
                     "API_ERROR",
                     format!(
-                        "The argument 'mode' must be one of: ro, rw, rwc, memory. Received '{value}'"
+                        "The argument 'mode' must be one of: ro, rw, rwc, memory. Received {}",
+                        sqlite_mode_label(&value)
                     ),
                 ));
             }

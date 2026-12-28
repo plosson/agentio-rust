@@ -110,6 +110,17 @@ try{
    const query=Bun.spawnSync([rust,"sql","query","SELECT 42 AS n","--profile","test"+index],{env:process.env});
    assert.equal(query.exitCode,0);
    assert.match(query.stdout.toString(),/"n": 42/);
+   // Setup and a later process must agree on SQLite's file mode.
+   const profile="existing"+index;
+   await choose(binary,"sql profile add --interactive --profile "+profile,
+     [["Database type","3\r"],["Database file path",db+"??mode=ro\r"]]);
+   for(const client of [[rust],["bun","../src/index.ts"]]){
+     const sql=(query:string)=>Bun.spawnSync([...client,"sql","query",query,"--profile",profile],{env:process.env});
+     assert.equal(sql("SELECT 1").exitCode,0);
+     const write=sql("CREATE TABLE unexpected (id INTEGER)");
+     assert.notEqual(write.exitCode,0);
+     assert.match(write.stderr.toString(),/readonly database/i);
+   }
    console.log(binary,"verified checkbox shortcuts, empty selection, selective export and SQLite setup by name");
  }
  // Object.entries enumerates array-index service names first, even if an

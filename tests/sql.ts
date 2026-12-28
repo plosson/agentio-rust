@@ -107,10 +107,23 @@ function setup(url:string,success=true){
   count++;
 }
 const connected=(sql:string)=>check(["query",sql,"--profile","connection"]);
-for(const mode of ["ro","rw","ro&mode=rwc","rwc&mode=rw","%72o","unknown",""]){
+for(const mode of ["ro","rw","ro&mode=rwc","rwc&mode=rw","%72o","unknown","",
+  "ro%00","bad%27%22%5C","%08%09%0A%0B%0C%0D%1B%7F%C2%80"]){
   const missing=home+"/missing.db";
   setup("sqlite://"+missing+"?mode="+mode,false);
   assert(!existsSync(missing));
+}
+// URLSearchParams strips just one leading question mark from the query.
+for(const scheme of ["file","sqlite"]){
+  const missing=home+"/missing.db";
+  for(const mode of ["ro","rw","%72o#fragment","invalid"]){
+    setup(scheme+"://"+missing+"??mode="+mode,false);
+    assert(!existsSync(missing));
+  }
+  setup(scheme+"://"+path+"??mode=ro");
+  connected("SELECT count(*) AS total FROM t");
+  connected("UPDATE t SET x=x");
+  setup(scheme+"://"+path+"???mode=invalid");
 }
 for(const url of ["sqlite://:memory:?mode=ro","sqlite://"+home+"/absent/db"])setup(url,false);
 for(const url of [":memory:","sqlite::memory:","file://:memory:","sqlite://:memory:?cache=shared","sqlite://"]){
