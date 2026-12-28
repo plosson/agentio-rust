@@ -43,8 +43,10 @@ function passkeysSection() {
 }
 
 async function loadPasskeys() {
+  const dashboard = state;
   state.passkeys = null; // loading: asked once until a result lands
   const res = await api('/ui/api/passkeys');
+  if (dashboard !== state) return;
   // A lost session leaves it unloaded, so the section loads again once signed back in.
   state.passkeys = res.ok ? res.body : res.lost ? undefined : 'error';
   if (!res.lost && currentRoute().view === 'settings') render();
@@ -84,8 +86,8 @@ ACTIONS.lock = async () => {
   const res = await api('/ui/api/lock', { method: 'POST' });
   if (res.lost) return;
   if (!res.ok) { toast(res.error, 'error'); return; }
-  toast('Vault locked');
   leaveHub(true);
+  toast('Vault locked');
 };
 
 /** Shows an enrolment problem under the form, without redrawing it and losing what was typed. */

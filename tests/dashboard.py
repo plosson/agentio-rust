@@ -138,6 +138,37 @@ try:
     wait.until(lambda b: "Working" in visible("#main").text)
     assert "1 secret" in visible("#main").text
     assert "PRIVATE_" not in browser.page_source
+    # Complete a background refresh after the owner has left the dashboard.
+    browser.execute_script("""
+        const request = window.fetch;
+        window.fetch = async (...args) => {
+            const response = await request(...args);
+            if (args[0] === '/ui/api/status?test=false') {
+                window.fetch = request;
+                await new Promise(resolve => { window.finishRefresh = resolve; });
+            }
+            return response;
+        };
+        document.dispatchEvent(new Event('visibilitychange'));
+    """)
+    wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function'"))
+    click('.sign-out')
+    visible("#passphrase")
+    browser.execute_async_script("""
+        const done = arguments[0];
+        window.finishRefresh();
+        requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+    """)
+    assert "Sign in to continue" in visible("#main").text
+    # A new sign-in must start with an untested profile even in the same tab.
+    visible("#passphrase").send_keys(password)
+    click("#unlock-btn")
+    button = visible('[data-action="test-one"][data-ref="secrets/demo"]')
+    assert button.is_enabled() and "Not tested" in visible("#main").text, (
+        "The previous sign-in's profile result survived sign-out")
+    click('[data-action="test-one"]')
+    wait.until(lambda b: "1 secret" in visible("#main").text)
+    print("Chromium verified fresh profile checks and delayed refresh handling across sign-out")
     click('[data-focus="description-input"]')
     label = "Finance <b>example</b>"
     field = visible("#description-input")

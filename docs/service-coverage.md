@@ -149,6 +149,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 ### Client and hub comparisons
 
+The [dashboard sign-out test](../tests/dashboard.py) delays a background refresh until after the owner signs out. Chromium checks that the sign-in screen stays visible, that the next sign-in starts with an untested profile, and that running a new check reports the stored secret count.
+
 The [Chromium dashboard test](../tests/dashboard.py) holds a profile check response while the owner tries a duplicate name and then completes a rename. When the response arrives, the renamed profile shows the result and its Test button becomes available again. [Daemon checks](../tests/dashboard-edits.ts) compare status reports with Bun while the owner removes or renames a profile during validation.
 
 The service suites below cover the 33 built-in services that use profiles. The catalog contains 402 commands for these services. The other three commands read RSS feeds directly. These suites use different fixtures and run independently. Some commands intentionally fail on a hub, including GitHub installation, which needs a local vault.

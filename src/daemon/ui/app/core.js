@@ -3,8 +3,9 @@
 const $ = (id) => document.getElementById(id);
 const main = $('main');
 
+const initialServices = { ...PLUGIN_METADATA };
 /** What the page knows. `results` are the tests the owner ran in this browser session. */
-const state = {
+const newDashboard = () => ({
   version: '',
   rows: [],
   keys: [],
@@ -13,7 +14,8 @@ const state = {
   loaded: false,
   // entrance: the next view drawn may animate in (set on every move).
   ui: { listScroll: {}, entrance: true },
-};
+});
+let state = newDashboard();
 
 /** route view -> (route) => Raw markup. Each screen file registers its views. */
 const VIEWS = {};
@@ -250,16 +252,22 @@ function systemPage({ title, why, action, details = '' }) {
 const PUBLIC_401 = ['/ui/api/unlock', '/ui/api/passkeys/unlock', '/ui/api/passkeys/handoff'];
 
 async function api(path, options = {}) {
+  // An owner can leave while a request or its JSON body is still loading.
+  // Treat that response as lost without reopening the gate in a new view.
+  const dashboard = state;
+  const discarded = { ok: false, status: 0, body: null, lost: true };
   let res;
   try {
     res = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
   } catch {
+    if (dashboard !== state) return discarded;
     return { ok: false, status: 0, body: null, lost: false, error: 'The hub did not answer. Check that it is running, then try again.' };
   }
   let body = null;
   if (res.status !== 204) {
     try { body = await res.json(); } catch { /* no body */ }
   }
+  if (dashboard !== state) return discarded;
   let lost = false;
   if (res.status === 503 && !PUBLIC_401.includes(path)) {
     lost = true;
@@ -268,6 +276,7 @@ async function api(path, options = {}) {
     // A 401 can mean this browser has no session, with the vault either unlocked or
     // locked: ask rather than assume, and only a "not signed in" answer counts as lost.
     const probe = await fetch('/ui/api/session').then((r) => r.json()).catch(() => null);
+    if (dashboard !== state) return discarded;
     if (probe && probe.authenticated === false) {
       lost = true;
       showUnlock(probe.locked);

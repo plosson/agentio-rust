@@ -8,7 +8,6 @@ const CHART_SERVICES = 6;
 const CHART_PALETTE = 6;
 /** Rows a card shows until "Show more" is pressed, so the cards side by side stay short and level. */
 const USAGE_ROWS = 5;
-let usageLoading = false;
 
 const USAGE_GLYPHS = {
   uses: html`<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 14h12v1H2zM3 9h2v4H3zM7 5h2v8H7zM11 7h2v6h-2z"/></svg>`,
@@ -51,10 +50,11 @@ VIEWS.usage = () => {
 };
 
 async function loadUsage() {
-  if (usageLoading) return;
-  usageLoading = true;
+  if (state.usageLoading) return;
+  const dashboard = state;
+  dashboard.usageLoading = true;
   const res = await api('/ui/api/usage');
-  usageLoading = false;
+  dashboard.usageLoading = false;
   if (res.lost) return;
   state.usage = res.ok ? { ...res.body, at: Date.now() } : { error: res.error, at: Date.now() };
   if (currentRoute().view === 'usage') render();
