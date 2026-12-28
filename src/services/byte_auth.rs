@@ -31,8 +31,7 @@ pub(crate) fn send(
         }
     }
     let connector = HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-        .map_err(io::Error::other)?
+        .with_tls_config(super::tls::hyper_tls()?)
         .https_or_http()
         .enable_http1()
         .build();

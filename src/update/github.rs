@@ -29,7 +29,7 @@ fn get(
     timeout: Duration,
     resource: Resource<'_>,
 ) -> Result<ureq::http::Response<ureq::Body>> {
-    let agent = services::http_agent(timeout);
+    let agent = services::update_agent(timeout);
     let initial = endpoint(url);
     services::follow_redirects(
         "GET",
@@ -89,7 +89,7 @@ fn validate_tag(tag: &str) -> Result<()> {
 }
 
 fn redirect(timeout: Duration) -> Option<String> {
-    let res = services::http_agent(timeout)
+    let res = services::update_agent(timeout)
         .head(endpoint(&format!("{WEB}/latest")))
         .header("User-Agent", USER_AGENT)
         .call()

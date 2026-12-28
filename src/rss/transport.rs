@@ -29,8 +29,9 @@ impl Client {
             .enable_all()
             .build()?;
         let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-            .map_err(|e| parse_error(&e.to_string()))?
+            .with_tls_config(
+                crate::services::tls::hyper_tls().map_err(|e| parse_error(&e.to_string()))?,
+            )
             .https_or_http()
             .enable_http1()
             .build();

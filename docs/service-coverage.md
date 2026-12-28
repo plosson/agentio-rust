@@ -57,6 +57,10 @@ For this audit a disposable Docker build recorded canonical command names on suc
 
 This measures whether each command completed at least once with test data. It does not establish that every option, provider response, live grant or device works. The [dispatch tests](../tests/dispatch.ts) separately compare all commands with an empty vault and denied hub access. Profile management and global commands are outside the 405-command count.
 
+## Packaged CLI over HTTPS
+
+The [private CA suite](../tests/private-ca.sh) extends the historical table above. All 42 Spotify commands also passed through the packaged Linux ARM64 executable. This brings cumulative standalone command coverage to 197 of 405 across the two runs. The HTTPS fixture uses a temporary certificate authority and loopback addresses inside a Docker container with external networking disabled. Both CLIs use their normal service URLs without a test endpoint override. The suite matched 236 comparisons locally and through both vault hubs and checked 42 read-only key denials. It also checked that RSS and hub connections reject untrusted issuers and mismatched hostnames.
+
 ## Live RSS verification
 
 The [public feed test](../tests/rss-live.sh) passed in Docker at Rust revision `909de8e` against Bun revision `cfa5d7a`. Both CLIs discovered the release feed from the GitHub releases page, listed the newest article and retrieved the full v3.61.1 release notes by link. All three commands produced identical stdout and stderr. This covers public HTTPS access without credentials. The [offline RSS tests](../tests/rss.ts) also check which URLs were requested when a page advertises multiple feeds.

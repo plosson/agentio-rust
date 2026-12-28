@@ -625,6 +625,12 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 
 Keep production credentials and vaults out of this development environment.
 
+### Private HTTPS services
+
+For a hub or service that uses a private certificate authority, set `NODE_EXTRA_CA_CERTS` to an absolute path to a PEM file containing the trusted CA certificates. Set it in the environment of each CLI or daemon that connects to that service. Restart a running daemon after changing the bundle. This setting applies to all of the process’s HTTP service connections, so use only a bundle you trust.
+
+The CLI checks certificate chains and hostnames. An unreadable bundle or one with no usable certificates leaves the bundled roots in effect. When additional roots are loaded, the main HTTP client omits any bundled CA whose domain restrictions cannot be represented by its certificate alone. Release downloads and update checks always use the bundled roots. Database drivers and the WhatsApp session worker manage their own TLS settings.
+
 ## Verification
 
 Run the tests in Docker with disposable homes and vaults. With `NODE_ENV=test`, the CLI can read a vault outside the process temporary directory but refuses to write it or its usage database there. Rust also checks existing symlinks and validates reset destinations before deleting files. These checks help catch fixture mistakes. They do not isolate arbitrary command outputs or protect against concurrent path changes.

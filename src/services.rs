@@ -146,15 +146,26 @@ pub fn encode_component(r: &str) -> String {
     utf8_percent_encode(r, ESC).to_string()
 }
 mod encoding;
+pub(crate) mod tls;
 
 /// Service clients handle status codes and redirects themselves so a
 /// credential never follows an HTTP redirect implicitly.
 pub(crate) fn http_agent(timeout: impl Into<Option<Duration>>) -> ureq::Agent {
+    agent_with_tls(timeout.into(), tls::service_tls())
+}
+
+pub(crate) fn update_agent(timeout: Duration) -> ureq::Agent {
+    // Executable downloads and their checksums always use bundled roots.
+    agent_with_tls(Some(timeout), ureq::tls::TlsConfig::default())
+}
+
+fn agent_with_tls(timeout: Option<Duration>, tls: ureq::tls::TlsConfig) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(tls)
         .middleware(encoding::decode)
         .accept_encoding(encoding::ACCEPT)
         .max_redirects(0)
-        .timeout_global(timeout.into())
+        .timeout_global(timeout)
         .http_status_as_error(false)
         .build()
         .into()

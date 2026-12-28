@@ -28,8 +28,8 @@ const writes=[
   ["player","queue","add",song,episode,"--device","phone1"],["player","transfer","Office","--play"]
 ];
 
-export async function compareSpotifyProfiles(origin:string,calls:any[]){
-  assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+export async function compareSpotifyProfiles(origin:string,calls:any[],https=false){
+  assert(existsSync("/.dockerenv")&&(https||process.env.RUST_TEST_BIN));
   const names=catalog.docs.commands.filter(c=>c.group==="service"&&c.command.startsWith("agentio spotify ")).map(c=>c.command).sort((a,b)=>b.length-a.length);
   assert.deepEqual([...reads,...writes].map(args=>names.find(n=>("agentio spotify "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
   const phrase="temporary Spotify profiles";
@@ -66,13 +66,14 @@ export async function compareSpotifyProfiles(origin:string,calls:any[]){
         const description=args.join(" ")+" ("+(daemon?.[0]??"local")+", "+action+")";
         async function invoke(native:boolean){
           calls.length=0;
-          const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
+          const cmd=https?[...native?["./target/release/agentio"]:["bun","../src/index.ts"],...args]:
+            native?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
             ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
-          const env={...client,AGENTIO_TOKEN:key,SPOTIFY_ARGS:JSON.stringify(args),SPOTIFY_AUTH_FIXTURE:origin+(native?"/v1":""),
+          const env=https?{...client,AGENTIO_TOKEN:key}:{...client,AGENTIO_TOKEN:key,SPOTIFY_ARGS:JSON.stringify(args),SPOTIFY_AUTH_FIXTURE:origin+(native?"/v1":""),
             SPOTIFY_HUB_FIXTURE:url,SPOTIFY_CATALOG_FIXTURE:"1"};
           const child=Bun.spawn(cmd,{env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
           const [code,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-          const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+          const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
           assert(!child.signalCode&&typeof out==="string"&&!(out+err).includes("fixture-")&&!(key&&(out+err).includes(key)));
           assert.equal(code===0,action!=="deny",description+" "+out+err);
           const requests=calls.splice(0);

@@ -58,7 +58,10 @@ const catalog:any={track,episode,playlist,album:{...track.album,release_date:"20
   audiobook:{...item("audiobook","book"),authors:[{name:"A"}],narrators:[{name:"N"}],description:"Book",total_chapters:2},
   chapter:{...item("chapter","chapter"),chapter_number:2,duration_ms:320000,description:"Chapter"}};
 const pagePorts:number[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req,listener){
+const https=process.argv.includes("--https");
+const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
+  tls:https?{key:Bun.file(process.env.HOME+"/server.key"),cert:Bun.file(process.env.HOME+"/server.pem")}:undefined,
+  async fetch(req,listener){
   const u=new URL(req.url);
   const path=u.pathname.slice(3);
   const raw=await req.text();
@@ -378,7 +381,7 @@ const origin=()=>mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedO
 if(process.argv.includes("--profiles")){
   const {compareSpotifyProfiles}=await import("./spotify-profiles");
   try{
-    await compareSpotifyProfiles(server.url.origin,calls);
+    await compareSpotifyProfiles(server.url.origin,calls,https);
   }finally{
     broken.stop();
     images.stop(true);

@@ -58,6 +58,8 @@ run_dev bun tests/metube-profiles.ts
 run_dev bun tests/pagerio.ts
 run_dev bun tests/notifications.ts
 run_dev bun tests/rss.ts
+docker run --network none --rm --add-host api.spotify.com:127.0.0.1 --add-host wrong.test:127.0.0.1 \
+  "$image_prefix:dev" sh tests/private-ca.sh
 run_dev bun tests/ask-setup.ts
 run_dev bun tests/native-prompts.ts
 run_dev bun tests/ask-tools.ts
