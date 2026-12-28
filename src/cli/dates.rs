@@ -483,8 +483,15 @@ pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
     let clock = clock.unwrap_or("00:00");
     let (clock, zone) = clock.split_at(clock.find(['Z', 'z', '+', '-']).unwrap_or(clock.len()));
     if strict {
-        let whole = clock.split_once('.').map_or(clock, |(time, _)| time);
-        if !matches!(whole.len(), 5 | 8) || whole.split(':').any(|v| v.len() != 2) {
+        // Chrono accepts space-padded fields and truncates sub-nanosecond
+        // digits. Validate the original ISO clock before either conversion.
+        let (whole, fraction) = clock.split_once('.').unwrap_or((clock, ""));
+        if !matches!(whole.len(), 5 | 8)
+            || whole
+                .split(':')
+                .any(|v| v.len() != 2 || !v.bytes().all(|b| b.is_ascii_digit()))
+            || (whole.starts_with("24:") && fraction.bytes().any(|b| b != b'0'))
+        {
             return None;
         }
     }
