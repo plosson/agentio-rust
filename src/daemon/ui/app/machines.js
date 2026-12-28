@@ -141,7 +141,8 @@ SUBMITS['save-rate'] = async (form) => {
   state.ui.editRate = null;
   state.ui.rateError = '';
   state.ui.rateDraft = null;
-  toast(`${key.name}: ${read.value === null ? 'no request limit' : `${read.value} requests a minute`}`);
+  const limit = key.requestsPerMinute;
+  toast(`${key.name}: ${limit === null ? 'no request limit' : `${limit ?? DEFAULT_RATE} requests a minute`}`);
   render();
 };
 
@@ -170,7 +171,37 @@ function storeKey(key) {
   storeKeys(state.keys.map((k) => (k.id === key.id ? key : k)));
 }
 
+// PATCH returns a whole machine. If another response already replaced it,
+// arrival order cannot tell us which change committed last. Read the current
+// machine without replaying either edit or overwriting unrelated machines.
+async function reconcileKey(previous, updated) {
+  const { id } = updated;
+  const current = keyById(id);
+  if (!current) return null;
+  if (current === previous) {
+    storeKey(updated);
+    return updated;
+  }
+  const res = await api('/ui/api/keys');
+  if (res.lost) return null;
+  if (!res.ok) {
+    toast(res.error, 'error');
+    return null;
+  }
+  // Another edit or refresh may have completed during this read.
+  if (keyById(id) !== current) return keyById(id);
+  const latest = res.body.keys.find((key) => key.id === id);
+  if (!latest) {
+    storeKeys(state.keys.filter((key) => key.id !== id));
+    render();
+    return null;
+  }
+  storeKey(latest);
+  return latest;
+}
+
 async function patchKey(id, body, edits) {
+  const previous = keyById(id);
   const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });
   if (res.lost) return null;
   if (!res.ok) {
@@ -182,8 +213,7 @@ async function patchKey(id, body, edits) {
     toast(edits?.size > 1 ? `${res.error} Remaining changes cancelled. Refresh and retry.` : res.error, 'error');
     return null;
   }
-  storeKey(res.body);
-  return res.body;
+  return reconcileKey(previous, res.body);
 }
 
 SUBMITS['save-scope'] = async (form) => {
@@ -204,14 +234,14 @@ SUBMITS['save-scope'] = async (form) => {
 CHANGES['machine-ro'] = async (input) => {
   const key = await patchKey(input.dataset.id, { readOnly: input.checked });
   if (!key) { input.checked = !input.checked; return; }
-  toast(input.checked ? `${key.name} is now read-only` : `${key.name} can write again`);
+  toast(key.readOnly ? `${key.name} is now read-only` : `${key.name} can write again`);
   render();
 };
 
 CHANGES['machine-manage'] = async (input) => {
   const key = await patchKey(input.dataset.id, { canManageProfiles: input.checked });
   if (!key) { input.checked = !input.checked; return; }
-  toast(input.checked ? `${key.name} can add and delete profiles` : `${key.name} can no longer add or delete profiles`);
+  toast(key.canManageProfiles ? `${key.name} can add and delete profiles` : `${key.name} can no longer add or delete profiles`);
   render();
 };
 
@@ -225,11 +255,8 @@ SUBMITS['rename-machine'] = async (form) => {
   const save = beginInlineSave();
   const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) });
   if (save.failed(res)) return;
-  // Another edit may have changed the scope or limit while this name
-  // was saving. Avoid replacing a newer key with the old PATCH snapshot.
-  if (keyById(id) === k) storeKey(res.body);
-  else await loadAll();
-  save.finish(`Renamed to ${name}`);
+  const key = await reconcileKey(k, res.body);
+  if (key) save.finish(`Renamed to ${key.name}`);
 };
 
 ACTIONS['replace-key'] = async (el) => {

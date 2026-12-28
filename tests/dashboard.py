@@ -116,9 +116,11 @@ try:
     # Wait for background navigation requests before the next browser action.
     browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
         window.activeCalls = 0;
+        window.machineWrites = 0;
         const fetchNative = window.fetch;
         window.fetch = (...args) => {
             window.activeCalls++;
+            if (args[1]?.method === 'PATCH' && String(args[0]).startsWith('/ui/api/keys/')) window.machineWrites++;
             return fetchNative(...args).finally(() => window.activeCalls--);
         };
     """})
@@ -162,7 +164,7 @@ try:
             requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
         """)
 
-    def hold_save(submit):
+    def hold_patch(selector):
         # The daemon has committed the change. Delay only the browser's
         # receipt of the PATCH response while the owner starts another edit.
         browser.execute_script("""
@@ -176,8 +178,11 @@ try:
                 return response;
             };
         """)
-        click(f'form[data-submit="{submit}"] button')
+        click(selector)
         wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function'"))
+
+    def hold_save(submit):
+        hold_patch(f'form[data-submit="{submit}"] button')
 
     def finish_save(message, selector, draft):
         field = visible(selector)
@@ -328,11 +333,73 @@ try:
     click('input[name="scope-scope"][value="some"]')
     click('form[data-submit="save-scope"] .primary')
     visible('[data-action="edit-scope"]')
-    for change in ("machine-ro", "machine-manage"):
-        selector = 'input[data-change="' + change + '"]'
+    # Commit each operation at the daemon, then reverse response order.
+    # No reload should be needed to see the same rights as the paired CLI.
+    ro = 'input[data-change="machine-ro"]'
+    manage = 'input[data-change="machine-manage"]'
+    def toggle_control(selector):
+        return "label:has(" + selector + ") > .text"
+
+    def toggle_setting(selector):
         old = browser.find_element(By.CSS_SELECTOR, selector)
-        click("label:has(" + selector + ") > .text")
+        click(toggle_control(selector))
         wait.until(EC.staleness_of(old))
+
+    def assert_machine_rights():
+        status = remote_status(client)
+        assert not status["services"]["secrets"][0].get("readOnly", False)
+        assert status["canManageProfiles"]
+        assert not browser.find_element(By.CSS_SELECTOR, ro).is_selected(), "Read-only switch is stale"
+        assert browser.find_element(By.CSS_SELECTOR, manage).is_selected(), "Management switch is stale"
+
+    writes = browser.execute_script("return window.machineWrites")
+    hold_patch(toggle_control(ro))
+    toggle_setting(manage)
+    release_refresh()
+    wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), "can write again"))
+    assert_machine_rights()
+
+    # Two clicks on the same permission can finish out of order too.
+    hold_patch(toggle_control(manage))
+    toggle_setting(manage)
+    # While the dashboard is reading back the two changes, commit a third.
+    # A late read must not undo the newest permission in the browser.
+    browser.execute_script("""
+        const request = window.fetch;
+        window.fetch = async (...args) => {
+            const response = await request(...args);
+            if (args[0] === '/ui/api/keys') {
+                window.fetch = request;
+                await new Promise(resolve => { window.resumeRead = resolve; });
+            }
+            return response;
+        };
+    """)
+    release_refresh()
+    wait.until(lambda b: b.execute_script("return typeof window.resumeRead === 'function'"))
+    toggle_setting(ro)
+    old = browser.find_element(By.CSS_SELECTOR, manage)
+    browser.execute_script("window.resumeRead()")
+    wait.until(EC.staleness_of(old))
+    assert browser.find_element(By.CSS_SELECTOR, ro).is_selected(), "Late read reverted a newer permission"
+    assert remote_status(client)["services"]["secrets"][0]["readOnly"]
+    toggle_setting(ro)
+    assert_machine_rights()
+
+    click('[data-action="edit-rate"]')
+    field = visible("#rate-input")
+    field.clear()
+    field.send_keys("117")
+    hold_save("save-rate")
+    toggle_setting(ro)
+    release_refresh()
+    wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), "117 requests a minute"))
+    assert browser.find_element(By.CSS_SELECTOR, ro).is_selected(), "Late rate change reverted read-only"
+    assert remote_status(client)["services"]["secrets"][0]["readOnly"]
+    toggle_setting(ro)
+    assert_machine_rights()
+    assert browser.execute_script("return window.machineWrites") == writes + 9, "Unexpected machine PATCH count"
+    print("Chromium and paired CLI verified overlapping permission switches and rate changes")
     # Explicit scope must exclude profiles added after the owner saved it.
     owner = dict(env, AGENTIO_PASSPHRASE=password)
     subprocess.run([cli, "secrets", "profile", "add", "--profile", "later", "--read-only"],

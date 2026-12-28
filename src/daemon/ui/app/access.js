@@ -69,7 +69,7 @@ async function applyAccess(id, ref, grant, edits) {
     expectedAllowedProfiles: key.allowedProfiles,
   }, edits);
   if (!saved) return false;
-  const now = saved.allowedProfiles.includes(ref);
-  toast(now ? `${key.name} can use ${ref}` : `${key.name} can no longer use ${ref}`);
+  const now = scopeIncludes(saved, ref);
+  toast(now ? `${saved.name} can use ${ref}` : `${saved.name} can no longer use ${ref}`);
   return true;
 }
