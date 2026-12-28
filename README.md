@@ -104,6 +104,15 @@ git archive 91c344dce92763cd7b3fd7eaba1cb2b48f619c30 Cargo.toml Cargo.lock catal
 docker image rm agentio-upgrade-test
 ```
 
+To rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. The directory must contain the CLI and worker files for the requested architecture. Docker needs support for that architecture.
+
+```sh
+sh tests/packaged-upgrade.sh linux/arm64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1cb2b48f619c30
+sh tests/packaged-upgrade.sh linux/amd64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1cb2b48f619c30
+```
+
+The image build downloads and verifies the previous release and compiles that commit’s updater with its loopback test endpoint. Inside an offline container, the published CLI and worker create a disposable encrypted vault and offline WhatsApp databases. The test checks that a damaged worker download leaves both programs and the saved files unchanged. It then installs the candidate pair, verifies the exact executable bytes and reopens the existing data. The simulator never contacts a phone or a live provider.
+
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
 ### Desktop OAuth registrations

@@ -2,7 +2,7 @@
 // Run only in the upgrade-test Docker stage with the network disabled.
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {copyFileSync,existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
 import {networkInterfaces} from "node:os";
 
 assert(existsSync("/.dockerenv"));
@@ -19,19 +19,41 @@ const repo="plosson/agentio-rust/releases";
 const prefix="/github.com/"+repo;
 const download=prefix+"/download/"+tag+"/";
 const names=["agentio","agentio-session"];
+// The source-only test needs just the previous updater. With a published
+// pair available, also exercise its real encrypted vault and offline store.
+const published=process.env.PREVIOUS_RELEASE;
+function run(name:string,args:string[],input=""){
+  const proc=Bun.spawnSync([home+"/"+name,...args],{env,cwd:home,
+    stdin:Buffer.from(input),timeout:20000});
+  assert.equal(proc.exitCode,0,proc.stderr.toString());
+  return proc.stdout.toString().trim();
+}
+function verifyData(){
+  assert.equal(run("agentio",["secrets","get","EXAMPLE"]),"fixture value");
+  const frames=[{key:"1".repeat(64),offline:true},{op:"contacts"}];
+  const output=run("agentio-session",[],frames.map(frame=>JSON.stringify(frame)).join("\n")+"\n");
+  assert.match(output,/"result":\[\]/);
+  for(const db of ["device.db","messages.db"]){
+    const bytes=readFileSync(home+"/"+db);
+    assert(bytes.length>16&&!bytes.subarray(0,16).equals(Buffer.from("SQLite format 3\0")));
+  }
+}
 const assets=names.map(bin=>{
   const name=bin+"-"+platform;
   const digest=createHash("sha256").update(readFileSync("/dist/"+name)).digest("hex");
-  writeFileSync(home+"/"+bin,"original "+bin,{mode:0o755});
+  if(published)copyFileSync(published+"/"+bin,home+"/"+bin);
+  else writeFileSync(home+"/"+bin,"original "+bin,{mode:0o755});
   return {name,digest:"sha256:"+digest,browser_download_url:"https:/"+download+name};
 });
 const requests:string[]=[];
+let corruptWorker=false;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const path=new URL(req.url).pathname;
   requests.push(path);
   if(path===prefix+"/latest")return Response.redirect("https:/"+prefix+"/tag/"+tag,302);
   if(path==="/api.github.com/repos/"+repo+"/tags/"+tag)return Response.json({tag_name:tag,assets});
   const file=assets.find(a=>path===download+a.name);
+  if(corruptWorker&&file===assets[1])return new Response("damaged worker");
   return file?new Response(Bun.file("/dist/"+file.name)):new Response(null,{status:404});
 }});
 async function update(...flags:string[]){
@@ -40,22 +62,51 @@ async function update(...flags:string[]){
       UPDATE_ARGS:JSON.stringify(["update",...flags])},
     stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:60000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(corruptWorker){
+    assert.notEqual(code,0);
+    assert.match(err,/Release checksum mismatch/);
+    return "";
+  }
   assert.equal(code,0,err);
   return out.split("BEGIN OUTPUT\n")[1];
 }
 try{
+  if(published){
+    for(const name of names)assert.equal(run(name,["--version"]),old);
+    run("agentio",["vault","init","--no-migrate"]);
+    run("agentio",["secrets","profile","add","--profile","demo"]);
+    run("agentio",["secrets","set","EXAMPLE"],"fixture value\n");
+    verifyData();
+  }
+  const fingerprint=(file:string)=>createHash("sha256").update(readFileSync(home+"/"+file)).digest("hex");
+  const snapshot=()=>[...names,...(published?["vault.enc","vault.path","device.db","messages.db"]:[])].map(fingerprint);
+  const original=snapshot();
   assert.deepEqual(JSON.parse(await update("--check","--json")),
     {v:1,event:"version",current:old,latest:version,updateAvailable:true});
   assert.deepEqual(requests,[prefix+"/latest"]);
-  for(const name of names)assert.equal(readFileSync(home+"/"+name,"utf8"),"original "+name);
+  assert.deepEqual(snapshot(),original);
+  const downloadRequests=[prefix+"/latest","/api.github.com/repos/"+repo+"/tags/"+tag,...assets.map(a=>download+a.name)];
+  requests.length=0;
+  corruptWorker=true;
+  await update("--yes");
+  assert.deepEqual(requests,downloadRequests);
+  assert.deepEqual(snapshot(),original);
+  assert(!readdirSync(home).some(file=>file.startsWith(".agentio-update-")));
+  requests.length=0;
+  corruptWorker=false;
   assert((await update("--yes")).includes("Successfully updated to version "+version));
-  assert.deepEqual(requests.slice(1),[prefix+"/latest","/api.github.com/repos/"+repo+"/tags/"+tag,...assets.map(a=>download+a.name)]);
+  assert.deepEqual(requests,downloadRequests);
+  assert.deepEqual(snapshot().slice(2),original.slice(2));
   for(const name of names){
     const path=home+"/"+name;
     assert(readFileSync(path).equals(readFileSync("/dist/"+name+"-"+platform)));
     const probe=Bun.spawnSync([path,"--version"],{env,stdin:"ignore",timeout:10000});
     assert.equal(probe.exitCode,0);
     assert.equal(probe.stdout.toString().trim(),version);
+  }
+  if(published){
+    verifyData();
+    console.log("Reopened the published version’s encrypted vault and offline session database");
   }
   console.log("Verified "+old+" updater discovery and paired upgrade to "+version+" on "+platform);
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
