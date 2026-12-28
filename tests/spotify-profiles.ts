@@ -28,7 +28,7 @@ const writes=[
   ["player","queue","add",song,episode,"--device","phone1"],["player","transfer","Office","--play"]
 ];
 
-export async function compareSpotifyProfiles(origin:string,calls:any[],https=false){
+export async function compareSpotifyProfiles(origin:string,calls:any[],https:boolean,setMode:(scenario:string)=>void){
   assert(existsSync("/.dockerenv")&&(https||process.env.RUST_TEST_BIN));
   const names=catalog.docs.commands.filter(c=>c.group==="service"&&c.command.startsWith("agentio spotify ")).map(c=>c.command).sort((a,b)=>b.length-a.length);
   assert.deepEqual([...reads,...writes].map(args=>names.find(n=>("agentio spotify "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
@@ -61,7 +61,7 @@ export async function compareSpotifyProfiles(origin:string,calls:any[],https=fal
       const client=daemon?{...owner,HOME:home+"/client",AGENTIO_HOME:home+"/client",AGENTIO_PASSPHRASE:""}:owner;
       const cover=home+"/cover.jpg";
       writeFileSync(cover,Buffer.from([255,216,1,0,254,255,217]));
-      async function check(step:string[],profile:string,action:"read"|"write"|"deny",key=token){
+      async function check(step:string[],profile:string,action:"read"|"write"|"deny"|"diagnostic",key=token){
         const args=["spotify",...step,"--profile",profile];
         const description=args.join(" ")+" ("+(daemon?.[0]??"local")+", "+action+")";
         async function invoke(native:boolean){
@@ -75,10 +75,14 @@ export async function compareSpotifyProfiles(origin:string,calls:any[],https=fal
           const [code,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
           const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
           assert(!child.signalCode&&typeof out==="string"&&!(out+err).includes("fixture-")&&!(key&&(out+err).includes(key)));
-          assert.equal(code===0,action!=="deny",description+" "+out+err);
+          assert.equal(code===0,action==="read"||action==="write",description+" "+out+err);
           const requests=calls.splice(0);
           for(const row of requests)assert.equal(row.auth,"Bearer fixture-"+profile);
           const changes=requests.filter(r=>r.method!=="GET");
+          if(action==="diagnostic"){
+            assert.equal(requests.length,1);
+            assert.match(out+err,/No default value/);
+          }
           if(action==="deny")assert.match(out+err,/read.only/i);
           else assert(requests.length>0,description);
           assert.equal(changes.length,action==="write"?(step[1]==="queue"?2:1):0,description);
@@ -95,6 +99,14 @@ export async function compareSpotifyProfiles(origin:string,calls:any[],https=fal
           count++;
         }
       }
+      for(const [status,error] of [
+        [400,{message:["nested",{toString:null}]}],
+        [403,{message:"denied",reason:{toString:null}}]
+      ] as const){
+        setMode("diagnostic:"+JSON.stringify({status,body:{error}}));
+        for(const flags of [[],["--json"]])await check(["account",...flags],"reader","diagnostic");
+      }
+      setMode("");
       for(const row of reads){
         await check(row,"reader","read");
         if(restricted)await check(row,"writer","read",restricted);

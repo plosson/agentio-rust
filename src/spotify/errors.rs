@@ -93,7 +93,12 @@ fn quota_across_reads_requires_a_complete_response() {
 const DIAGNOSTIC: services::fields::Fields = &[
     (
         "error",
-        Shape::Object(&[("message", Shape::Display), ("reason", Shape::Display)]),
+        Shape::Object(&[
+            ("message", Shape::Display),
+            ("reason", Shape::Display),
+            // The error object itself can be the fallback code or message.
+            ("toString", Shape::Acknowledgement),
+        ]),
     ),
     ("error_description", Shape::Display),
 ];
@@ -169,21 +174,48 @@ pub(super) fn api(
     let reason_field = ["/error/message", "/error_description", "/error"]
         .into_iter()
         .find(|path| raw.pointer(path).is_some_and(js_truthy));
-    let reason = reason_field
-        .and_then(|path| raw.pointer(path))
-        .map(js_label)
-        .unwrap_or_else(|| body.to_owned());
-    // Decode escaped reason codes before deciding whether to suggest a
-    // Premium upgrade or query the current list of playback devices.
-    let provider_code = raw
-        .pointer("/error/reason")
-        .filter(|v| js_truthy(v))
-        .or_else(|| raw.get("error"))
-        .map(js_label)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
     let suggestion =
         |code, message: &str, help: &str| Error(code, format!("{message}\nSuggestion: {help}"));
+    // Bun converts the code even if the raw body contains the marker, but
+    // only for these two statuses. A recognized code bypasses the message.
+    if matches!(status, 403 | 404) {
+        let code = raw
+            .pointer("/error/reason")
+            .filter(|v| js_truthy(v))
+            .unwrap_or(&raw["error"]);
+        if let Err(err) = check_interpolation(code) {
+            return err;
+        }
+        if reader.found()
+            || js_label(code)
+                .as_bytes()
+                .windows(reader.marker.len())
+                .any(|part| part.eq_ignore_ascii_case(reader.marker))
+        {
+            return if status == 403 {
+                suggestion(
+                    "PREMIUM_REQUIRED",
+                    "Playback control requires Spotify Premium",
+                    "Upgrade the account to Premium, or use read-only commands",
+                )
+            } else {
+                suggestion(
+                    "NO_ACTIVE_DEVICE",
+                    "No active Spotify device",
+                    "Open Spotify on a device, or pass --device",
+                )
+            };
+        }
+    }
+    let reason = match reason_field.and_then(|path| raw.pointer(path)) {
+        Some(value) => {
+            if let Err(err) = check_interpolation(value) {
+                return err;
+            }
+            js_label(value)
+        }
+        None => body.to_owned(),
+    };
     let playlist_items = method == "GET"
         && path.starts_with("/playlists/")
         && path.split('?').next().unwrap_or("").ends_with("/items");
@@ -191,16 +223,6 @@ pub(super) fn api(
         .iter()
         .any(|s| reason.to_ascii_lowercase().contains(s));
     match status {
-        403 if reader.found() || provider_code.contains("premium_required") => suggestion(
-            "PREMIUM_REQUIRED",
-            "Playback control requires Spotify Premium",
-            "Upgrade the account to Premium, or use read-only commands",
-        ),
-        404 if reader.found() || provider_code.contains("no_active_device") => suggestion(
-            "NO_ACTIVE_DEVICE",
-            "No active Spotify device",
-            "Open Spotify on a device, or pass --device",
-        ),
         403 if playlist_items => suggestion(
             "PERMISSION_DENIED",
             "Spotify only returns items for playlists you own or collaborate on.",

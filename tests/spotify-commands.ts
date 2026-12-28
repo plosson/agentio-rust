@@ -208,6 +208,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
     const items=Array.from({length:first?10:1},()=>({...track,name:first?"A\0d800":"B\ud800"}));
     return Response.json({tracks:{items}});
   }
+  if(mode.startsWith("diagnostic:")){
+    const {status,body}=JSON.parse(mode.slice(11));
+    return Response.json(body,{status});
+  }
   if(mode.startsWith("payload:") && path==="/playlists/pagefixture")return Response.json({...playlist,id:"pagefixture"});
   if(mode.startsWith("payload:"))return Response.json(JSON.parse(mode.slice(8)));
   if(mode.startsWith("move-")){
@@ -381,7 +385,7 @@ const origin=()=>mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedO
 if(process.argv.includes("--profiles")){
   const {compareSpotifyProfiles}=await import("./spotify-profiles");
   try{
-    await compareSpotifyProfiles(server.url.origin,calls,https);
+    await compareSpotifyProfiles(server.url.origin,calls,https,scenario=>{mode=scenario});
   }finally{
     broken.stop();
     images.stop(true);
@@ -418,7 +422,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   try{await program.parseAsync(args,{from:"user"})}
   catch(e){
     const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
-    const badShape=(scenario.startsWith("library-scan:") || scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
+    const badShape=(scenario.startsWith("diagnostic:") || scenario.startsWith("library-scan:") || scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
     if(!e.code && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
@@ -567,6 +571,29 @@ async function checkValidation(){
   }
 }
 try{
+  // Bun converts the provider code only for 403 and 404. The displayed
+  // message is converted later, after the Premium and device checks.
+  for(const bad of [{toString:null},["nested",{toString:false}]]){
+    for(const status of [400,403,404,500]){
+      for(const body of [
+        {error:bad},
+        {error:{message:bad}},
+        {error:{message:"denied",reason:bad}},
+        {error:{message:"PREMIUM_REQUIRED NO_ACTIVE_DEVICE",reason:bad}},
+        {error_description:bad},
+        {error:{message:"denied",toString:null}},
+        {error:{message:bad,reason:"PREMIUM_REQUIRED"}},
+        {error:{message:bad,reason:"NO_ACTIVE_DEVICE"}},
+        {error:{message:"denied",reason:"other"},error_description:bad}
+      ]){
+        await check(["account"],"diagnostic:"+JSON.stringify({status,body}));
+      }
+    }
+  }
+  // Projecting a large response must retain the fallback object's toString.
+  await check(["account"],"diagnostic:"+JSON.stringify({
+    status:403,body:{extra:JSON.parse("[".repeat(540)+"0"+"]".repeat(540)),error:{message:"denied",toString:null}}
+  }));
   // Only coerce a cursor or total when the client needs another page.
   // Text output also uses the total for the remaining-item hint.
   for(const bad of [{toString:null},["nested",{toString:false}]]){
