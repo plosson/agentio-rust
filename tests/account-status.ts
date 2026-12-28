@@ -11,7 +11,7 @@ const services=["github","slack","dropbox","spotify","revolut","jira","confluenc
 const scenarios=["normal","redirect303","redirect307","unicode","padded","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
 const additional:Record<string,string[]>={
   github:["userMetadata","rejectedMetadata"],
-  dropbox:["accountMetadata","denialMetadata"],
+  dropbox:["accountMetadata","denialMetadata","invalidEmail","invalidType","unusedName"],
   spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
   slack:["missingScope","revoked","inactive","unusedAccountFields","revokedWithMetadata"],
   jira:["fallback","siteOnly","identityMetadata","emailMetadata","unusedEmail","brokenIdentity"],
@@ -104,6 +104,9 @@ const server=Bun.serve({...listener,async fetch(req){
   if(name==="deniedNull")return Response.json(null,{status:401});
   if(name==="userMetadata")return metadataResponse({login:"demo",extra:"@extra@"});
   if(name==="rejectedMetadata")return metadataResponse({message:"Rejected",extra:"@extra@"},401);
+  if(name==="invalidEmail")return Response.json({email:{toString:false}});
+  if(name==="invalidType")return Response.json({email:"reader",account_type:{".tag":[{toString:null}]}});
+  if(name==="unusedName")return Response.json({email:"reader",name:{display_name:{toString:null}}});
   if(name==="accountMetadata")return metadataResponse({email:"demo@example.org",account_type:{".tag":"basic",extra:"@extra@"}});
   if(name==="denialMetadata")return metadataResponse({error_summary:"expired_access_token",extra:"@extra@"},401);
   if(["denied","forbidden","limited"].includes(name)){

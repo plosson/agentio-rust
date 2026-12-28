@@ -44,6 +44,7 @@ elif [ "${1:-}" = slack ]; then
     bun tests/slack.ts --hubs --https
     exit
 elif [ "${1:-}" = dropbox ]; then
+    bun tests/dropbox-signin.ts --https
     bun tests/dropbox-transfers.ts --https
     bun tests/dropbox-bulk-renewal.ts --https
     exit

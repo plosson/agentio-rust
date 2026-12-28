@@ -56,6 +56,8 @@ const server=Bun.serve({...listener,async fetch(req){
   if(scenario==="blank-login")return Response.json({login:""});
   if(scenario==="null-login")return Response.json({login:null});
   if(scenario==="numeric-login")return Response.json({login:123});
+  if(scenario==="invalid-login")return Response.json({login:["tester",{toString:null}]});
+  if(scenario==="invalid-email")return Response.json({login:"tester",email:{toString:false}});
   if(scenario==="numeric-email")return Response.json({login:"tester",email:42});
   if(scenario==="zero-user")return new Response("");
   if(scenario==="null-user")return Response.json(null);
@@ -225,8 +227,13 @@ try{
     assert.notEqual(result.status,0);
     assert.match(result.err,/Invalid JSON response/);
   }
-  for(const [renew,named] of [[false,false],[false,true],[true,false]])for(scenario of ["no-login","blank-login","null-login","numeric-login","numeric-email"]){
+  for(const [renew,named] of [[false,false],[false,true],[true,false]])for(scenario of ["no-login","blank-login","null-login","numeric-login","numeric-email","invalid-login","invalid-email"]){
     const expected=await run(false,renew,named);
+    if(scenario.startsWith("invalid-")){
+      const succeeds=renew&&scenario==="invalid-email";
+      assert.equal(expected.status===0,succeeds);
+      if(!succeeds)assert.match(expected.err,/No default value/);
+    }
     try{assert.deepEqual(await run(true,renew,named),expected);count++}
     catch(e){failed++;console.error(scenario,renew,named,e.message.slice(0,900))}
   }

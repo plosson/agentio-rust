@@ -110,6 +110,13 @@ pub(crate) fn js_field(data: &Value, key: &str) -> String {
     js_field_ref(data, key).into_owned()
 }
 
+// Use at the point a provider field is printed. A failed conversion must
+// preserve earlier output and must not reject fields the caller never uses.
+pub(crate) fn interpolate_field<'a>(data: &'a Value, key: &str) -> Result<Cow<'a, str>> {
+    check_interpolation(&data[key])?;
+    Ok(js_field_ref(data, key))
+}
+
 // Interpolate an imported JSON field like a JS template literal. Keep the
 // usual string borrowed for clients that reuse it across requests.
 pub(crate) fn js_field_ref<'a>(data: &'a Value, key: &str) -> Cow<'a, str> {

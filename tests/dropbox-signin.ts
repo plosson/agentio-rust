@@ -1,16 +1,16 @@
 import {refusedOrigin as refused} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/dbx-signin-"),phrase="temporary Dropbox fixture passphrase";
 const app="fixture+key",code="fixture+code/123",access="synthetic-access",refresh="synthetic-refresh";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 function nested(depth:number){return JSON.parse("[".repeat(depth)+"0"+"]".repeat(depth))}
 let scenario="",calls:any[]=[],challenge="";
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const path=new URL(req.url).pathname;
   const raw=await req.text();
   if(path==="/oauth2/token"){
@@ -36,6 +36,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="sparse")return Response.json({});
   if(scenario==="nullable")return Response.json({account_id:null,email:null,name:null});
   if(scenario==="deep-account")return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:"Test Person",extra:nested(540)}});
+  if(scenario==="invalid-name")return Response.json({email:"reader@example.org",name:{display_name:["reader",{toString:false}]}});
+  if(scenario==="invalid-email")return Response.json({email:{toString:null}});
   if(scenario==="numeric")return Response.json({email:123});
   if(scenario==="typed")return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:["test","user"]}});
   if(scenario==="denied")return Response.json({error_summary:"insufficient_scope"},{status:403});
@@ -57,14 +59,13 @@ try{
     const args=renew?["profile","reauth","dropbox","demo","--no-browser"]:
       ["dropbox","profile","add","--app-key"," "+app+" ","--read-only"];
     if(named)args.push("--profile","explicit");
-    const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::signin_cli","--ignored","--nocapture"]:
-      ["bun","--preload","./tests/dropbox-signin-preload.ts","../src/index.ts",...args];
+    const cmd=providerCli(native,args,"dropbox::comparison::signin_cli","dropbox-signin");
     const start=Date.now();
-    const child=Bun.spawn(cmd,{env:{...env,DROPBOX_ARGS:JSON.stringify(args),
+    const child=Bun.spawn(cmd,{env:https?env:{...env,DROPBOX_ARGS:JSON.stringify(args),
       DROPBOX_FIXTURE:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
       stdout:"pipe",stderr:"pipe",stdin:Buffer.from(scenario==="blank"?"  \n":" "+code+" \n"),timeout:10000});
     const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-    const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+    const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
     assert(out.includes("? Code Dropbox shows after you allow access"));
     assert(out.includes("\x1b[?25h"));
     const link=stderr.match(/https:\/\/www\.dropbox\.com\/oauth2\/authorize\?\S+/)?.[0];
@@ -78,7 +79,11 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,encodeURIComponent(code),access,refresh,"old-refresh"].some(s=>(stdout+stderr).includes(s)));
     const after=readFileSync(vault,"utf8");
-    if(!["success","typed","nested","too-deep","deep-account"].includes(scenario)&&!((renew||named)&&["sparse","nullable","numeric"].includes(scenario))){
+    const succeeds=["success","typed","nested","too-deep","deep-account"].includes(scenario)
+      || (renew&&scenario==="invalid-name")
+      || ((renew||named)&&["sparse","nullable","numeric"].includes(scenario));
+    if(!succeeds){
+      if(scenario.startsWith("invalid-"))assert.match(err,/No default value/);
       assert.notEqual(status,0);
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
@@ -101,12 +106,13 @@ try{
     assert.deepEqual(await run(true,true,false,key),expected);
     count++;
   }
-  for(const renew of [false,true])for(scenario of ["too-deep","nested","deep-account","success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
+  for(const renew of [false,true])for(scenario of ["too-deep","nested","deep-account","success","sparse","nullable","numeric","typed","invalid-name","invalid-email","blank","null-token","expired","missing","denied","refused","reset"]){
+    if(https&&["refused","reset"].includes(scenario))continue;
     const expected=await run(false,renew);
     assert.deepEqual(await run(true,renew),expected,scenario+" renewal="+renew);
     count++;
   }
-  for(scenario of ["sparse","nullable","numeric"]){
+  for(scenario of ["sparse","nullable","numeric","invalid-name","invalid-email"]){
     const expected=await run(false,false,true);
     assert.deepEqual(await run(true,false,true),expected,scenario+" explicit profile");
     count++;

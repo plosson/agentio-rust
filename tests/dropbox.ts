@@ -301,6 +301,11 @@ await check(["list"],"bad-page");
 await check(["list"],"sizes");
 await check(["list"],"missing-cursor");
 await check(["account"],"sparse");
+for(const bad of [{toString:null},["reader",{toString:false}]]){
+  for(const field of [{name:{display_name:bad}},{email:bad},{account_type:{".tag":bad}},{country:bad},{account_id:bad}]){
+    await check(["account"],"raw:"+JSON.stringify({name:{display_name:"Reader"},email:"user@example.org",...field}));
+  }
+}
 for(const value of [false,null,0,42,["a","b"],{label:"demo"}]){
   await check(["account"],"raw:"+JSON.stringify({name:{display_name:value},country:value,account_type:{".tag":value},email:value,email_verified:value}));
 }

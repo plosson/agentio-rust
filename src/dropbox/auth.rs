@@ -117,7 +117,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     // A stored key is already configured. Coerce it only for the OAuth request.
     let mut next = sign_in(a, &js_field(c, "appKey"), true)?;
     next["appKey"] = c["appKey"].clone();
-    eprintln!("  Done ({})", js_field(&next, "email"));
+    eprintln!("  Done ({})", interpolate_field(&next, "email")?);
     // The new account replaces all identity fields, even if an old field
     // was omitted by the latest response. Preserve unrelated profile data.
     if let (Some(old), Some(new)) = (c.as_object(), next.as_object_mut()) {
@@ -144,8 +144,8 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let c = sign_in(a, &app, false)?;
     let summary = format!(
         "Account: {} <{}>\nTest with: agentio dropbox list",
-        js_field(&c, "name"),
-        js_field(&c, "email")
+        interpolate_field(&c, "name")?,
+        interpolate_field(&c, "email")?
     );
     Ok(profiles::SetupResult::from_suggestion(
         c.get("email").cloned(),

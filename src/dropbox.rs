@@ -545,21 +545,18 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     }
     if op == "account" {
         let v = api.account()?;
-        println!(
-            "Account: {}\n  Email: {}{}\n  Type: {}",
-            js_field(&v, "name"),
-            js_field(&v, "email"),
-            if js_truthy(&v["emailVerified"]) {
-                ""
-            } else {
-                " (unverified)"
-            },
-            js_field(&v, "accountType")
-        );
+        println!("Account: {}", interpolate_field(&v, "name")?);
+        let suffix = if js_truthy(&v["emailVerified"]) {
+            ""
+        } else {
+            " (unverified)"
+        };
+        println!("  Email: {}{suffix}", interpolate_field(&v, "email")?);
+        println!("  Type: {}", interpolate_field(&v, "accountType")?);
         if js_truthy(&v["country"]) {
-            println!("  Country: {}", js_field(&v, "country"));
+            println!("  Country: {}", interpolate_field(&v, "country")?);
         }
-        println!("  ID: {}", js_field(&v, "accountId"));
+        println!("  ID: {}", interpolate_field(&v, "accountId")?);
         return Ok(());
     }
     if op == "list" || op == "search" {
@@ -721,7 +718,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     let v = api.account()?;
     Ok(format!(
         "{} ({})",
-        js_field(&v, "email"),
-        js_field(&v, "accountType")
+        interpolate_field(&v, "email")?,
+        interpolate_field(&v, "accountType")?
     ))
 }

@@ -49,7 +49,7 @@ fn sign_in(
 pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
     eprintln!("\nRe-authenticating github / {id}...");
     let next = profiles::renew_via_setup(a, id, &[])?;
-    eprintln!("  Done ({})", js_field(&next, "username"));
+    eprintln!("  Done ({})", interpolate_field(&next, "username")?);
     Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
@@ -79,10 +79,10 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         .map(|(api, token)| (api.as_str(), token.as_str()))
         .unwrap_or(endpoints);
     let credentials = sign_in(endpoints.0, endpoints.1, &id, &secret, &code, &redirect)?;
-    let login = js_field(&credentials, "username");
     if !a.has("renewal") {
+        let login = interpolate_field(&credentials, "username")?;
         let extra = if js_truthy(&credentials["email"]) {
-            format!(" ({})", js_field(&credentials, "email"))
+            format!(" ({})", interpolate_field(&credentials, "email")?)
         } else {
             String::new()
         };
