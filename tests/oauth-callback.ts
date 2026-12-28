@@ -38,10 +38,10 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Cal
  },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return ctx.credentials}}]
 };
 `);
-let count=0;
+let count=0,expectedPort=3002;
 const held:Bun.Server[]=[];
-function occupy(port:number){
- held.push(Bun.serve({port,hostname:"127.0.0.1",fetch(){return new Response("occupied",{status:409})}}));
+function occupy(port:number,hostname="127.0.0.1"){
+ held.push(Bun.serve({port,hostname,fetch(){return new Response("occupied",{status:409})}}));
 }
 async function run(cmd:string[],service:string,scenario:string,paste:boolean,renew=false){
  const external=service==="example";
@@ -69,10 +69,10 @@ async function run(cmd:string[],service:string,scenario:string,paste:boolean,ren
    const state=auth.searchParams.get("state")!;
    assert(state);
    err=err.replace(link,"AUTH-URL");
-   assert.equal(redirect,external?"http://127.0.0.1:3002/auth/return":"http://localhost:3002/callback");
+   assert.equal(redirect,external?"http://127.0.0.1:3002/auth/return":"http://localhost:"+expectedPort+"/callback");
    const url=new URL(redirect);
    if(!["empty-state","missing-state"].includes(scenario))url.searchParams.set("state",scenario==="state"?"wrong":state);
-   if(scenario==="denied"){
+   if(scenario==="denied"||scenario==="ipv6"){
     url.searchParams.set("error","access_denied");
     url.searchParams.set("error_description","No consent");
    }else if(scenario!=="missing"){
@@ -89,7 +89,7 @@ async function run(cmd:string[],service:string,scenario:string,paste:boolean,ren
      proc.stdin.end();
     }
    }else{
-    url.hostname="127.0.0.1";
+    url.hostname=scenario==="ipv6"?"[::1]":"127.0.0.1";
     const noise=await fetch(new URL("/favicon.ico",url));
     assert.equal(noise.status,404);
     const res=await fetch(url,{method:renew?"POST":"GET"});
@@ -120,6 +120,14 @@ async function check(service:string,scenario:string,paste=false,renew=false){
 try{
  for(const cmd of [reference,rust])assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env:env(cmd)}).exitCode,0);
  occupy(3000);occupy(3001);
+ // Localhost must reserve a port usable by both browser address families.
+ // The provider refusal ends the flow without contacting GitHub.
+ occupy(3002,"::1");
+ expectedPort=3003;
+ await check("github","ipv6");
+ await check("github","denied");
+ held.pop()!.stop(true);
+ expectedPort=3002;
  for(const service of ["github","example"]){
   for(const scenario of ["denied","missing","state"]){
    await check(service,scenario);

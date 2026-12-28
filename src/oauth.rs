@@ -161,10 +161,42 @@ pub(crate) fn launch_browser(raw: &str) -> bool {
     true
 }
 
+// A browser can resolve localhost to either loopback address. Reserve both
+// before constructing the URL, without exposing the callback on the LAN.
+pub(crate) struct Listeners {
+    ipv4: TcpListener,
+    ipv6: Option<TcpListener>,
+}
+
+impl Listeners {
+    pub(crate) fn port(&self) -> std::io::Result<u16> {
+        Ok(self.ipv4.local_addr()?.port())
+    }
+
+    fn bind(host: &str, port: u16) -> std::io::Result<Self> {
+        use std::io::ErrorKind;
+        let ipv4 = TcpListener::bind(("127.0.0.1", port))?;
+        let ipv6 = if host == "localhost" {
+            match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
+                Ok(socket) => Some(socket),
+                Err(e) if matches!(e.kind(), ErrorKind::AddrNotAvailable | ErrorKind::Unsupported)
+                    || e.raw_os_error() == Some(rustix::io::Errno::AFNOSUPPORT.raw_os_error()) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        Ok(Self { ipv4, ipv6 })
+    }
+}
+
 // Reserve the socket while building the authorization URL so another
 // process cannot claim the chosen port between discovery and use.
-pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<TcpListener> {
-    let bind = |port| TcpListener::bind(("127.0.0.1", port));
+pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<Listeners> {
+    let bind = |port| Listeners::bind(host, port);
     if port == 0 {
         return (3000..=3010).find_map(|p| bind(p).ok()).ok_or_else(|| {
             Error(
@@ -189,7 +221,7 @@ pub fn authorize(
 ) -> Result<(String, String)> {
     let host = "localhost";
     let listener = listen(svc, host, port)?;
-    let port = listener.local_addr()?.port();
+    let port = listener.port()?;
     let path = if svc == "ChatGPT" {
         "/auth/callback"
     } else {
@@ -207,7 +239,7 @@ pub fn authorize(
 }
 
 pub(crate) fn wait<T>(
-    listener: TcpListener,
+    listener: Listeners,
     redirect: &str,
     svc: &str,
     auth: &str,
@@ -279,12 +311,13 @@ fn wait_for_answer<T>(
 /// wait here, while a plugin host polls several callbacks between IPC frames.
 pub(crate) struct Callback {
     server: tiny_http::Server,
+    ipv6: Option<tiny_http::Server>,
     expected: url::Url,
     deadline: Instant,
 }
 impl Callback {
     pub fn start(
-        listener: TcpListener,
+        listener: Listeners,
         redirect: &str,
         svc: &str,
         auth: &str,
@@ -293,8 +326,11 @@ impl Callback {
         let expected = url::Url::parse(redirect).map_err(|_| config("Invalid callback address"))?;
         // Start the accept thread only once the provider URL is ready. Cancelling
         // a reservation before this point releases its port synchronously.
-        let server =
-            tiny_http::Server::from_listener(listener, None).map_err(|e| config(e.to_string()))?;
+        let serve = |socket: TcpListener| {
+            tiny_http::Server::from_listener(socket, None).map_err(|e| config(e.to_string()))
+        };
+        let server = serve(listener.ipv4)?;
+        let ipv6 = listener.ipv6.map(serve).transpose()?;
         if manual {
             eprintln!(
                 "\nOpen this URL in a browser on any machine to authorize {svc}:\n\n  {auth}\n"
@@ -311,6 +347,7 @@ impl Callback {
         );
         Ok(Self {
             server,
+            ipv6,
             expected,
             deadline: Instant::now() + Duration::from_secs(300),
         })
@@ -321,7 +358,17 @@ impl Callback {
         if remaining.is_zero() {
             return Err(sign_in_failed("OAuth flow timed out after 5 minutes"));
         }
-        let req = if delay.is_zero() {
+        // Each tiny_http server has its own queue. Limit the IPv4 wait when
+        // IPv6 is available so either family can complete the same flow.
+        let req = if let Some(ipv6) = &self.ipv6 {
+            match ipv6.try_recv()? {
+                Some(req) => Some(req),
+                None if delay.is_zero() => self.server.try_recv()?,
+                None => self
+                    .server
+                    .recv_timeout(remaining.min(delay).min(Duration::from_millis(50)))?,
+            }
+        } else if delay.is_zero() {
             self.server.try_recv()?
         } else {
             self.server.recv_timeout(remaining.min(delay))?
@@ -568,12 +615,31 @@ pub(crate) fn answer(
     })
 }
 #[test]
+fn fixed_callback_port_respects_loopback_family() {
+    let occupied = TcpListener::bind("[::1]:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let Err(error) = listen("ChatGPT", "localhost", port) else {
+        panic!("reserved a localhost redirect already occupied on IPv6");
+    };
+    assert_eq!(error.0, "CONFIG_ERROR");
+    assert!(error.1.contains(&format!("localhost:{port}")));
+    let explicit = listen("Spotify", "127.0.0.1", port).unwrap();
+    assert!(explicit.ipv6.is_none());
+    drop(explicit);
+    drop(occupied);
+    let reserved = listen("ChatGPT", "localhost", port).unwrap();
+    assert_eq!(reserved.port().unwrap(), port);
+    assert!(reserved.ipv6.is_some());
+}
+
+#[test]
 fn callback_timeout_after_input_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let expected = url::Url::parse(&format!("http://{addr}/callback")).unwrap();
     let callback = Callback {
         server: tiny_http::Server::from_listener(listener, None).unwrap(),
+        ipv6: None,
         expected,
         deadline: Instant::now() + Duration::from_millis(20),
     };

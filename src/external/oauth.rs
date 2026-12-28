@@ -1,7 +1,6 @@
 use super::*;
-use crate::oauth::{Callback, RedirectInput};
+use crate::oauth::{Callback, Listeners, RedirectInput};
 use std::collections::HashMap;
-use std::net::TcpListener;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -94,7 +93,7 @@ impl Flows {
 /// Hold the socket while the plugin builds its provider-specific authorization
 /// URL. The plugin never needs access to the listener or the user's stdin.
 struct Pending {
-    listener: TcpListener,
+    listener: Listeners,
     provider: Provider,
 }
 struct Provider {
@@ -127,7 +126,7 @@ impl Pending {
                 .ok_or_else(|| invalid("Invalid OAuth port"))?
         };
         let listener = crate::oauth::listen(&service, host, requested)?;
-        let port = listener.local_addr()?.port();
+        let port = listener.port()?;
         let redirect = format!("http://{host}:{port}{path}");
         let state = spec["expectedState"]
             .as_str()
