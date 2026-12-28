@@ -61,6 +61,19 @@ impl Line {
         self.pasted = false;
     }
 
+    // Inquirer clears readline and writes the completed or rejected answer
+    // back in one operation. Undo returns to an empty line. Record only the
+    // insertion length so a masked retry needs no extra plaintext copy.
+    fn restart_edit(&mut self) {
+        self.history = history::History::default();
+        self.cursor = self.value.len();
+        self.pasted = false;
+        self.sequence.clear();
+        if self.cursor != 0 {
+            self.history.record("", 0, 0..0, self.cursor);
+        }
+    }
+
     // Readline waits 500 ms for a Meta key after a standalone Escape.
     // Once CSI or SS3 has started, keep waiting for the whole sequence.
     pub(super) fn expire_escape(&mut self) {
@@ -900,9 +913,7 @@ fn edit_line<W: Write + IsTerminal>(
                 if let Err(Error(_, message)) = validate(answer) {
                     // Keep the editable line and its private kill ring in this question.
                     write!(output, "{}\r\n", message.lines().next().unwrap_or_default())?;
-                    line.cursor = line.value.len();
-                    line.pasted = false;
-                    line.sequence.clear();
+                    line.restart_edit();
                     position = masked;
                     draw(&mut output, &line, default)?;
                     continue;
@@ -946,18 +957,16 @@ fn edit_line<W: Write + IsTerminal>(
                 } else {
                     "Yes"
                 };
-                line.clear();
+                line.value.clear();
                 line.value.push_str(next);
-                line.cursor = line.value.len();
-                line.pasted = false;
+                line.restart_edit();
             }
             b'\t' if !escaped && line.value.is_empty() && has_default => {
                 // Tab still requests completion after the suggestion was
                 // dismissed. Never insert a literal tab in an empty path.
                 if let Some(suggestion) = default.take() {
-                    line.clear();
                     line.value.push_str(suggestion);
-                    line.cursor = line.value.len();
+                    line.restart_edit();
                 }
             }
             b => {

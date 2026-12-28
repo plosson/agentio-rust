@@ -233,7 +233,7 @@ At the interactive OAuth redirect prompt, you can edit a pasted URL or code with
 
 In a visible setup question or OAuth redirect prompt, press `Ctrl+L` to clear the screen and redraw the current answer without moving the cursor within the text. If an answer wraps across lines, you can press Enter from any row. The next prompt appears below the complete answer. Masked prompts use the terminal width at the start of the question to track the cursor across wrapped rows.
 
-Press `Ctrl+_` to undo or `Ctrl+^` to redo an edit in a text field, password prompt or menu search. Each question keeps up to 2,048 edits. Undo restores the cursor position and keeps hidden values hidden. History clears when you move to the next question.
+Press `Ctrl+_` to undo or `Ctrl+^` to redo an edit in a text field, password prompt or menu search. Each question keeps up to 2,048 edits. Undo restores the cursor position and keeps hidden values hidden. History clears when you move to the next question. During vault setup, you can undo a Tab completion or clear a rejected path or passphrase with one `Ctrl+_`. Undoing a Tab choice at the vault reset prompt restores the default No.
 
 For an Alt shortcut, you can press `Esc` and then the shortcut key within half a second. After that pause, the next character is ordinary input, including in hidden prompts.
 

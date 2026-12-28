@@ -68,6 +68,9 @@ async function run(binary:string){
   assert.match(cancelledReset.diagnostics,/User force closed the prompt with SIGINT/);
   assert(beforeReset.equals(readFileSync(pointer())),"Interrupted reset deleted or changed the vault");
   await tty("reset",[["Continue?","\x04"]]);
+  // Undo the Tab completion before submitting. The empty answer defaults to No.
+  await tty("reset",[["Continue?","\t\x1f\r"]]);
+  assert(beforeReset.equals(readFileSync(pointer())));
   await tty("reset",[["Continue?","y\t\r"]]);
   assert(beforeReset.equals(readFileSync(pointer())));
   await tty("reset",[["Continue?","\t\r"]]);
@@ -76,6 +79,19 @@ async function run(binary:string){
   // an empty line dismisses that proposal, so Enter needs a new path.
   await tty("init --no-migrate",[[location,"\t.custom\r"],[create,phrase+"\r"],[confirm,phrase+"\r"]]);
   assert.equal(pointer(),file("vault.enc.custom"));
+  await tty("reset --force",[]);
+  // Inquirer writes each completion or rejected answer back as one edit.
+  // Undo must clear that entire edit, including on the masked retry.
+  await tty("init --no-migrate",[[location,"\t\x1f"+home+"/undo.enc\r"],
+    [create,"short-secret\r"],["Passphrase must be at least","\x1f"+phrase+"\r"],
+    [confirm,phrase+"\r"]]);
+  assert.equal(pointer(),home+"/undo.enc");
+  assert.equal((await read(pointer(),phrase)).version,1);
+  await tty("reset --force",[]);
+  await tty("init --no-migrate",[[location,"relative\r"],
+    ["Path must be absolute","\x1f\x1e\x1f"+home+"/retry.enc\r"],
+    [create,phrase+"\r"],[confirm,phrase+"\r"]]);
+  assert.equal(pointer(),home+"/retry.enc");
   await tty("reset --force",[]);
   await tty("init --no-migrate",[[location,"\x7f\r"],["Path must be absolute",home+"/explicit.enc\r"],
     [create,phrase+"\r"],[confirm,phrase+"\r"]]);
