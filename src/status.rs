@@ -238,10 +238,10 @@ fn collect(
                     .map(|spinner| spinner.start(format!("{id} {name} ({index}/{})", o.total)))
             });
             // The profile list and its labels stay fixed for this report.
-            // Checks use the latest credentials from the same vault, and
-            // never hold its writer lock while calling a provider.
+            // Even --no-test records credential presence for each row.
+            // Keep reads current without locking the vault across calls.
             let source = match source {
-                Source::Local(initial) if index > 1 && !a.has("no-test") => {
+                Source::Local(initial) if index > 1 => {
                     if let Some(updated) = latest.as_ref().unwrap_or(initial).updated()? {
                         latest = Some(updated);
                     }

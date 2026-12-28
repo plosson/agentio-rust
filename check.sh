@@ -127,6 +127,7 @@ run_dev bun tests/hub-transfer.ts
 run_external bun tests/plugin-refresh.ts
 run_external bun tests/plugin-errors.ts
 run_dev bun tests/status.ts
+run_dev bun tests/status-no-test.ts
 run_dev bun tests/status-pipes.ts
 run_dev bun tests/status-changes.ts
 run_dev bun tests/imported-refresh.ts
