@@ -328,8 +328,19 @@ impl<'a> Menu<'a> {
     fn finish(&self, label: &str, answer: &str) {
         self.clear();
         let space = if answer.is_empty() { "" } else { " " };
-        // Preserve spaces in the submitted labels when the terminal wraps.
-        print!("✔ {label}{space}{answer}\r\n");
+        let summary = format!("✔ {label}{space}{answer}");
+        // The terminal can be resized between the last repaint and Enter.
+        // Keep the summary on one logical line for redirected output.
+        let columns = rustix::termios::tcgetwinsize(io::stdout())
+            .map(|size| usize::from(size.ws_col))
+            .unwrap_or_default();
+        if columns == 0 {
+            print!("{summary}\r\n");
+        } else {
+            // Inquirer's string-width counts the check mark as two cells.
+            let extra = 2usize.saturating_sub("✔".width());
+            print!("{}\r\n", wrap(&summary, columns.max(3), extra).join("\r\n"));
+        }
     }
 
     fn render(

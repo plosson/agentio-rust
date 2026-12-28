@@ -25,6 +25,12 @@ async function exercise(binary:string){
        assert.equal(screen,"? What would you like to export?\n❯ All profiles (10)\n  Select specific profiles\n\n↑↓ navigate • ⏎ select");
      }
      if(step>0){
+       if(step===1){
+         const confirmation=screen.slice(screen.indexOf("✔ What"),screen.indexOf("? Select profiles to export:"));
+         const lines=confirmation.trimEnd().split("\n").map(line=>line.trimEnd());
+         assert.deepEqual(lines,["✔ What would you like to","export? Select specific profiles"]);
+         frames.push(lines);
+       }
        const rows=stripped.replaceAll("\r","").split("\n").filter(line=>line.includes("notes:")||line.startsWith("界"));
        assert.equal(rows.length,7,binary+" page "+step);
        assert.equal(rows.filter(row=>row.startsWith("❯")).length,1);
@@ -40,6 +46,10 @@ async function exercise(binary:string){
    }
    assert.equal(await p.exited,0,binary+" "+step+" "+text.slice(-170));
    assert.equal(step,5);
+   const summary=text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"").replaceAll("\r","");
+   const rows=summary.slice(summary.indexOf("✔ Select profiles"),summary.indexOf("Exported 2 profiles")).trimEnd().split("\n");
+   assert.equal(rows.length,4,rows.join("\n"));
+   frames.push(rows);
    const saved=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
    assert.deepEqual(saved.config.profiles.notes,[names[0],names[8]]);
    assert.deepEqual(Object.keys(saved.credentials.notes),[names[0],names[8]]);
@@ -52,5 +62,5 @@ try{
  writeFileSync(home+"/vault.enc",await encryptVault(JSON.stringify(vault),phrase));
  const expected=await exercise("bun ../src/index.ts");
  assert.deepEqual(await exercise("./target/release/agentio"),expected);
- console.log("Narrow-terminal profile pages, focus, checkbox state and exported records matched Bun");
+ console.log("Narrow-terminal profile pages, focus, checkbox state, confirmation rows and exported records matched Bun");
 }finally{rmSync(home,{recursive:true,force:true})}
