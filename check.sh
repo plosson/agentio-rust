@@ -58,7 +58,7 @@ run_dev bun tests/metube-profiles.ts
 run_dev bun tests/pagerio.ts
 run_dev bun tests/notifications.ts
 run_dev bun tests/rss.ts
-docker run --network none --rm --add-host api.spotify.com:127.0.0.1 --add-host wrong.test:127.0.0.1 \
+docker run --network none --rm --add-host api.spotify.com:127.0.0.1 --add-host accounts.spotify.com:127.0.0.1 --add-host wrong.test:127.0.0.1 \
   "$image_prefix:dev" sh tests/private-ca.sh
 docker run --network none --rm --add-host slack.com:127.0.0.1 --add-host files.slack.com:127.0.0.1 \
   --add-host hooks.slack.com:127.0.0.1 --add-host cdn.example.test:127.0.0.1 \

@@ -1,8 +1,9 @@
+import {https,listener} from "./provider-https";
+import {spotifyCli,spotifyPath} from "./spotify-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
 
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/spotify-playback-"),phrase="temporary playback passphrase";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
@@ -14,13 +15,14 @@ const devices=[
 const song="spotify:track:one",episode="spotify:episode:two";
 let mode="",attempt=0;
 const calls:{method:string,path:string,auth:string|null,body:string,type:string|null,accept:string|null}[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const u=new URL(req.url);
+  u.pathname=spotifyPath(req);
   const body=await req.text();
   calls.push({method:req.method,path:u.pathname+u.search,auth:req.headers.get("authorization"),body,
     type:req.headers.get("content-type"),accept:req.headers.get("accept")});
   if(mode==="redirect"&&u.pathname==="/me/player/play"){
-    return Response.redirect(server.url.origin+"/moved",307);
+    return Response.redirect(u.origin+(https?"/v1/moved":"/moved"),307);
   }
   if(mode.startsWith("denied:")&&u.pathname==="/me")return Response.json({id:"owner"});
   if(mode.startsWith("denied:"))return new Response(mode.slice(7),{status:403});
@@ -66,12 +68,11 @@ try{
     async function run(native:boolean){
       writeFileSync(vault,seed);
       calls.length=attempt=0;
-      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
-        ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
+      const cmd=spotifyCli(native,args);
       const child=Bun.spawn(cmd,{env:{...env,SPOTIFY_ARGS:JSON.stringify(args),SPOTIFY_AUTH_FIXTURE:server.url.origin},
         stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
       const [status,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       assert(!child.signalCode&&typeof out==="string");
       assert(!(out+err).includes("fixture-"));
       const saved=readFileSync(vault,"utf8");

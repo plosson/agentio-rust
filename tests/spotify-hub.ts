@@ -1,3 +1,5 @@
+import {https,listener} from "./provider-https";
+import {spotifyCli,spotifyPath} from "./spotify-provider";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -5,7 +7,6 @@ import {networkInterfaces} from "node:os";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {withDashboard} from "./with-dashboard";
 
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const phrase="temporary Spotify hub test";
 const profiles=[{name:"reader",readOnly:true,description:"Read only"},{name:"writer",description:"Playback"}];
@@ -14,9 +15,6 @@ const grants=Object.fromEntries(profiles.map(p=>[p.name,{
   clientId:"app-"+p.name,accessToken:"old-access",refreshToken:"old-refresh",userId:"previous",extra:"keep"
 }]));
 const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:profiles}},credentials:{spotify:grants}}),phrase);
-const rust=process.env.RUST_TEST_BIN!;
-const bun=["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts"];
-
 async function exercise(nativeHub:boolean,nativeClient:boolean){
   const home=mkdtempSync("/tmp/spotify-hub-"),file=home+"/vault.enc";
   writeFileSync(home+"/vault.path",file);
@@ -26,8 +24,9 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
   // refresh with the same header encoding as the CLI's imported profiles.
   const access=(stage:string)=>stage+"-access"+(name==="writer"?"-éÿ":"");
   const calls:string[]=[];
-  const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const provider=Bun.serve({...listener,async fetch(req){
     const u=new URL(req.url);
+    u.pathname=spotifyPath(req);
     calls.push(req.method+" "+u.pathname+u.search);
     if(u.pathname==="/token"){
       const fields=new URLSearchParams(await req.text());
@@ -59,7 +58,7 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
     return data.credentials.spotify[name];
   }
   try{
-    const daemon=nativeHub?[rust,"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:bun;
+    const daemon=spotifyCli(nativeHub);
     return await withDashboard(daemon,async(base)=>{
       const url=new URL(base).origin;
       const key=Bun.spawnSync([nativeHub?"./target/release/agentio":"bun",...(nativeHub?[]:["../src/index.ts"]),
@@ -73,7 +72,7 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
       async function invoke(args:string[],ok:boolean){
         calls.length=0;
         challenge="";
-        const cmd=nativeClient?[rust,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:[...bun,...args];
+        const cmd=spotifyCli(nativeClient,args);
         const child=Bun.spawn(cmd,{env:{...client,SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
           stdin:args[0]==="profile"?Buffer.from("test-code\n"):"ignore",timeout:12000});
         const [code,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -87,7 +86,7 @@ async function exercise(nativeHub:boolean,nativeClient:boolean){
           assert.equal(params.get("scope")!.includes("user-modify-playback-state"),name==="writer");
         }
         const err=(link?stderr.replace(link,"AUTH-URL"):stderr).replaceAll(url,"HUB");
-        results.push({name,code,err,out:nativeClient?stdout.split("BEGIN OUTPUT\n")[1]:stdout,scope:params?.get("scope"),calls:[...calls]});
+        results.push({name,code,err,out:nativeClient&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout,scope:params?.get("scope"),calls:[...calls]});
       }
       for(const profile of profiles){
         name=profile.name;

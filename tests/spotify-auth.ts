@@ -1,17 +1,18 @@
+import {https,listener} from "./provider-https";
+import {spotifyCli,spotifyPath} from "./spotify-provider";
 import {interruptedProvider,refusedOrigin} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {createHash} from "node:crypto";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
-assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/spotify-auth-"),phrase="temporary spotify fixture passphrase";
 const client="client+id",code="demo+code",access="synthetic-access",refresh="synthetic-refresh";
 const original={clientId:client,accessToken:"old-access",refreshToken:"old-refresh",userId:"old",displayName:"Old",
   scopes:["old-scope"],authorizedAt:new Date(Date.now()-86400000).toISOString(),expiryDate:1,readOnly:true,extra:"preserved"};
 const {readOnly:oldMode,scopes:oldScopes,...legacy}=original;
 let scenario="",calls:any[]=[],count=0;
-const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const path=new URL(req.url).pathname;
+const provider=Bun.serve({...listener,async fetch(req){
+  const path=spotifyPath(req);
   if(path.startsWith("/v1/profiles")){
     assert.equal(req.headers.get("authorization"),"Bearer "+token);
     if(path==="/v1/profiles")return Response.json({canManageProfiles:scenario!=="remote-reader",
@@ -37,7 +38,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path==="/token"&&scenario==="moved"&&!new URL(req.url).search){
     assert.equal(req.method,"POST");
-    return new Response(null,{status:307,headers:{location:"/token?moved=1"}});
+    return new Response(null,{status:307,headers:{location:new URL(req.url).pathname+"?moved=1"}});
   }
   if(path==="/token"){
     if(scenario==="local-deleted")writeFileSync(vault,empty);
@@ -156,8 +157,7 @@ async function run(rust:boolean,args:string[],input:string){
     accountSeed?accountSeed:scenario==="rotate"?seeded:args===check?unexpired:
     scenario==="legacy"?imported:args===account||args===renew||args===browserRenew?seeded:empty;
   writeFileSync(vault,before);
-  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
-    ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
+  const cmd=spotifyCli(rust,args);
   const start=Date.now();
   const endpoint=scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refusedOrigin:scenario==="reset"?"http://127.0.0.1:"+reset.port:provider.url.origin;
   const child=Bun.spawn(cmd,{env:{...env,PATH:home+":"+env.PATH,SPOTIFY_AUTH_FIXTURE:endpoint,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
@@ -211,7 +211,7 @@ async function run(rust:boolean,args:string[],input:string){
     assert(answered,err);
     assert.deepEqual(calls.map(c=>c.path),["browser-ok","browser-eof"].includes(scenario)?["/token","/me"]:[]);
   }else assert(!existsSync(opened));
-  const out=rust?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  const out=rust&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
   assert(out!==undefined);
   assert(![access,refresh,"old-refresh","old-access",code].some(v=>(out+err).includes(v)));
   const address=err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)?.[0];
@@ -279,6 +279,8 @@ async function run(rust:boolean,args:string[],input:string){
   return {status,out:out.replace(/Sign-in expires: .*/,"Sign-in expires: <time>"),err,calls,profiles:data.config.profiles.spotify,saved};
 }
 async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
+  // Raw TCP failures use the injected listener in the original suite.
+  if(https&&(mode.startsWith("cut:")||mode==="refused"||mode==="reset"))return;
   scenario=mode;
   const expected=await run(false,args,input),actual=await run(true,args,input);
   if(mode.startsWith("cut:")){

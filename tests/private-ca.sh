@@ -5,7 +5,7 @@ for flags in /sys/class/net/*/flags; do
     test "$flags" = /sys/class/net/lo/flags && continue
     test "$(( $(cat "$flags") & 1 ))" = 0
 done
-hosts=api.spotify.com
+hosts="api.spotify.com accounts.spotify.com"
 if [ "${1:-}" = provider ]; then
     hosts=$(sh tests/provider-hosts.sh "$2")
 elif [ "${1:-}" = slack ]; then
@@ -60,3 +60,7 @@ export AGENTIO_PASSPHRASE="temporary private issuer fixture"
 ./target/release/agentio vault init --no-migrate
 bun tests/private-ca.ts
 bun tests/spotify-commands.ts --profiles --https
+bun tests/spotify-dashboard.ts --https
+bun tests/spotify-hub.ts --https
+bun tests/spotify-auth.ts --https
+bun tests/spotify-playback.ts --https

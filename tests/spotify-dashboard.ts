@@ -1,10 +1,11 @@
+import {listener} from "./provider-https";
+import {spotifyCli,spotifyPath} from "./spotify-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {networkInterfaces} from "node:os";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {withDashboard} from "./with-dashboard";
 
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const home=mkdtempSync("/tmp/spotify-dashboard-"),vault=home+"/vault.enc",phrase="disposable dashboard fixture";
 const now=Date.now(),day=86400000;
@@ -22,8 +23,8 @@ const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotif
 writeFileSync(home+"/vault.path",vault);
 const calls:string[]=[];
 let failure=0;
-const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  if(new URL(req.url).pathname==="/token"){
+const provider=Bun.serve({...listener,async fetch(req){
+  if(spotifyPath(req)==="/token"){
     assert.equal(req.method,"POST");
     const fields=new URLSearchParams(await req.text());
     assert.equal(fields.get("grant_type"),"refresh_token");
@@ -36,7 +37,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({access_token:"private-"+next,expires_in:name==="noLifetime"?undefined:3600,
       ...(name==="missing"?{}:{refresh_token:"rotate-"+next,scope:"user-read-private user-top-read"})});
   }
-  assert.equal(new URL(req.url).pathname,"/me");
+  assert.equal(spotifyPath(req),"/me");
   assert.equal(req.method,"GET");
   const header=req.headers.get("authorization")!;
   assert(header.startsWith("Bearer private-"));
@@ -52,8 +53,7 @@ async function exercise(native:boolean){
   calls.length=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
     NODE_ENV:"test",SPOTIFY_AUTH_FIXTURE:provider.url.origin,AGENTIO_NO_AUTO_UPDATE:"1"};
-  const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:
-    ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts"];
+  const cmd=spotifyCli(native);
   return withDashboard(cmd,async(base,cookie)=>{
     async function report(route:string){
       const response=await fetch(base+route,{headers:{cookie},signal:AbortSignal.timeout(20000)});
