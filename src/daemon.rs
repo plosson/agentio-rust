@@ -179,7 +179,7 @@ fn error_response(Error(code, detail): Error) -> (u16, Value) {
     };
     let status = match code {
         "AUTH_FAILED" => 401,
-        "AUTH_EXPIRED" | "TOKEN_EXPIRED" => 409,
+        "AUTH_EXPIRED" | "TOKEN_EXPIRED" | "SCOPE_CHANGED" => 409,
         "PERMISSION_DENIED" | "READ_ONLY_PROFILE" | "PREMIUM_REQUIRED" => 403,
         "NOT_FOUND" | "PROFILE_NOT_FOUND" | "NO_ACTIVE_DEVICE" => 404,
         "RATE_LIMITED" | "QUOTA_EXCEEDED" => 429,

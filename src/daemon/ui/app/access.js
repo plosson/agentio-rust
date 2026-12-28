@@ -62,16 +62,14 @@ async function applyAccess(id, ref, grant, edits) {
     toast(change.error, 'error', { href: routeHash({ view: 'machine', id }), label: 'Revoke instead' });
     return true;
   }
-  const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ allowedProfiles: change.allowedProfiles }) });
-  if (res.lost) return false;
-  if (!res.ok) {
-    // A lost reply can leave the actual scope unknown. Do not send a
-    // replacement list based on the last known state in that case.
-    toast(edits.size > 1 ? `${res.error} Remaining changes cancelled. Refresh and retry.` : res.error, 'error');
-    return false;
-  }
-  storeKey(res.body);
-  const now = res.body.allowedProfiles.includes(ref);
+  // If the hub cannot confirm this change, stop the queue. Replaying a
+  // stale list could undo a change already committed in another tab.
+  const saved = await patchKey(id, {
+    allowedProfiles: change.allowedProfiles,
+    expectedAllowedProfiles: key.allowedProfiles,
+  }, edits);
+  if (!saved) return false;
+  const now = saved.allowedProfiles.includes(ref);
   toast(now ? `${key.name} can use ${ref}` : `${key.name} can no longer use ${ref}`);
   return true;
 }

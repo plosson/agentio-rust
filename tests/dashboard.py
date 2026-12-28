@@ -347,6 +347,49 @@ try:
     assert profiles() == ["demo", "later"]
     change_access("backup", "Read")
     assert profiles() == ["backup", "demo", "later"]
+    # Keep an edit open in one tab while another removes a different
+    # profile. Neither the matrix nor the machine form may restore it.
+    first_tab = browser.current_window_handle
+    for editor in ("form", "matrix"):
+        if editor == "form":
+            click('th a[href^="#machine="]')
+            click('[data-action="edit-scope"]')
+            click('input[name="scope-ref"][value="secrets/backup"]')
+        else:
+            browser.execute_script("""
+                const request = window.fetch;
+                window.fetch = async (...args) => {
+                    if (args[0].startsWith('/ui/api/keys/') && args[1]?.method === 'PATCH') {
+                        window.fetch = request;
+                        await new Promise(resolve => { window.sendEdit = resolve; });
+                    }
+                    return request(...args);
+                };
+            """)
+            click(cell("backup"))
+            wait.until(lambda b: b.execute_script("return typeof window.sendEdit === 'function'"))
+        browser.switch_to.new_window("tab")
+        browser.get(hub["url"] + "/ui#access")
+        change_access("demo", "None")
+        assert profiles() == ["backup", "later"]
+        browser.close()
+        browser.switch_to.window(first_tab)
+        wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+        if editor == "form":
+            click('form[data-submit="save-scope"] .primary')
+        else:
+            browser.execute_script("window.sendEdit()")
+        wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+        assert profiles() == ["backup", "later"], f"Stale {editor} restored a removed profile"
+        wait.until(lambda b: "Access changed" in visible("#toasts").text)
+        errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
+        assert len(errors) == 1 and errors[0]["source"] == "network", errors
+        assert "409 (Conflict)" in errors[0]["message"], errors
+        browser.get(hub["url"] + "/ui#access")
+        assert visible(cell("demo")).text == "None"
+        assert visible(cell("backup")).text == "Read"
+        change_access("demo", "Write")
+    print("Chromium and paired CLI verified stale edits in two tabs cannot restore removed profiles")
     # Hold the reply after the hub commits the first removal. The next
     # click must not send the old list and silently restore that access.
     def overlap_removals(lose_reply):

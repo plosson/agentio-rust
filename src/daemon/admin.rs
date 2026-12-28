@@ -79,6 +79,13 @@ fn access_body(req: &Request, fields: impl IntoIterator<Item = &'static str>) ->
         let raw = value.get();
         input[field] = match raw.as_bytes()[0] {
             b'{' => json!({}),
+            // The previous scope may legitimately be empty after a profile
+            // was deleted. Never turn malformed input into an empty match.
+            b'[' if field == "expectedAllowedProfiles" => {
+                let refs = serde_json::from_str::<Vec<String>>(raw)
+                    .map_err(|_| invalid("Expected a list of profile names"))?;
+                Value::from(refs)
+            }
             // Both list validators reject an empty or mixed list identically.
             b'[' => Value::from(serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()),
             b'"' => serde_json::from_str(raw).map_err(|_| invalid("Body must be JSON"))?,
@@ -636,7 +643,10 @@ impl Admin {
             let key = decode_segment(id)?.into_owned();
             match (method.as_str(), s != id) {
                 ("DELETE", false) => Access::Revoke(key),
-                ("PATCH", false) => Access::Update(key, access_body(req, KEY_FIELDS)?),
+                ("PATCH", false) => Access::Update(
+                    key,
+                    access_body(req, KEY_FIELDS.into_iter().chain(["expectedAllowedProfiles"]))?,
+                ),
                 ("POST", true) => {
                     let body = access_body(req, ["url"])?;
                     Access::Rotate(

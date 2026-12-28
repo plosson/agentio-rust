@@ -358,6 +358,17 @@ pub fn update(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
         key["name"] = validate_name(n)?.into();
     }
     if let Some(scope) = body.get("allowedProfiles") {
+        // The dashboard sends the scope the owner actually edited. Compare
+        // inside the vault write lock, even if this PATCH waited in the queue.
+        // Older clients and explicit CLI replacements omit this condition.
+        if let Some(expected) = body.get("expectedAllowedProfiles")
+            && expected != &key["allowedProfiles"]
+        {
+            return Err(Error(
+                "SCOPE_CHANGED",
+                "Access changed elsewhere. Review the current profiles and try again.".into(),
+            ));
+        }
         key["allowedProfiles"] = validate_scope(data, &parse_scope(scope)?)?;
     }
     apply_flags(&mut key, body, false)?;
@@ -595,4 +606,24 @@ fn stored_limits_agree_across_views() {
         assert_eq!(scope(&key).contains("unlimited"), expected == 0);
         assert_eq!(scope(&key).contains(" requests"), expected != DEFAULT_RATE);
     }
+}
+
+#[test]
+fn stale_scope_prevents_the_entire_key_update() {
+    let mut data = json!({"config":{"apiKeys":[{
+        "id":"test","name":"before","allowedProfiles":["secrets/demo"],"readOnly":true
+    }]}});
+    let original = data.clone();
+    let mut change = json!({
+        "name":"after","allowedProfiles":"*","expectedAllowedProfiles":"*","readOnly":false
+    });
+    let err = update(&mut data, "test", &change).unwrap_err();
+    assert_eq!(err.0, "SCOPE_CHANGED");
+    assert_eq!(data, original);
+    change["expectedAllowedProfiles"] = json!(["secrets/demo"]);
+    let saved = update(&mut data, "test", &change).unwrap();
+    assert_eq!(saved["name"], "after");
+    assert_eq!(saved["allowedProfiles"], "*");
+    assert!(saved.get("expectedAllowedProfiles").is_none());
+    update(&mut data, "test", &json!({"allowedProfiles":"*"})).unwrap();
 }

@@ -51,7 +51,7 @@ VIEWS.machine = (route) => {
         ${displayPanel('Can use', value, `${k.readOnly ? 'Read-only' : 'Read and write'} · ${seen.word.toLowerCase()}`)}
         <h2>Profiles ${editing ? '' : html`<button class="button link" data-action="edit-scope" data-id="${k.id}">Change</button>`}</h2>
         ${editing
-          ? html`<form data-submit="save-scope" data-id="${k.id}">${profileChooser('scope', k.allowedProfiles)}
+          ? html`<form data-submit="save-scope" data-id="${k.id}" data-scope="${JSON.stringify(k.allowedProfiles)}">${profileChooser('scope', k.allowedProfiles)}
               <div class="actions"><button type="button" class="button" data-action="cancel-scope">Cancel</button><button class="button primary">Save</button></div></form>`
           : refs.length
             ? html`<ul class="list">${refs.map((ref) => {
@@ -170,10 +170,18 @@ function storeKey(key) {
   storeKeys(state.keys.map((k) => (k.id === key.id ? key : k)));
 }
 
-async function patchKey(id, body) {
+async function patchKey(id, body, edits) {
   const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });
   if (res.lost) return null;
-  if (!res.ok) { toast(res.error, 'error'); return null; }
+  if (!res.ok) {
+    if (res.body?.code === 'SCOPE_CHANGED') {
+      if (state.ui.editScope === id) state.ui.editScope = null;
+      if (!(await loadAll())) return null;
+      render();
+    }
+    toast(edits?.size > 1 ? `${res.error} Remaining changes cancelled. Refresh and retry.` : res.error, 'error');
+    return null;
+  }
   storeKey(res.body);
   return res.body;
 }
@@ -184,7 +192,9 @@ SUBMITS['save-scope'] = async (form) => {
     toast('A machine needs at least one profile. To cut it off, revoke it.', 'error');
     return;
   }
-  if (await patchKey(form.dataset.id, { allowedProfiles })) {
+  // A visibility refresh may have updated the model behind this open form.
+  const expectedAllowedProfiles = JSON.parse(form.dataset.scope);
+  if (await patchKey(form.dataset.id, { allowedProfiles, expectedAllowedProfiles })) {
     state.ui.editScope = null;
     toast('Saved');
     render();
