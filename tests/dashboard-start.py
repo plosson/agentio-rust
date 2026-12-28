@@ -1,6 +1,7 @@
 """First-run dashboard and CLI handoff in both directions, using only Docker fixtures."""
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import tempfile
@@ -25,6 +26,70 @@ assert len(services) == 33
 assert {f"{service} profile add" for service in services} == {
     path for path in catalog["help"] if path.endswith(" profile add")
 }
+
+
+def check_repairs(browser, name, vault):
+    before = vault.read_bytes()
+    wait = WebDriverWait(browser, 5, poll_frequency=0.05)
+    callbacks = []
+    commands = {}
+    for mode in ("browser", "denied", "allowed"):
+        if mode != "browser":
+            browser.execute_script("""
+                window.calls = [];
+                window.agentioCompanion = {
+                    present: true, canManageProfiles: arguments[0],
+                    reauth(...args) { window.calls.push(args); }
+                };
+            """, mode == "allowed")
+        for service in sorted(services):
+            admin = catalog["plugins"][service]["admin"]
+            ref = service + "/" + name
+            browser.execute_script("location.hash = arguments[0]", "profile=" + quote(ref, safe=""))
+            # Background reports can replace the whole panel. Read its controls
+            # and dispatch both clicks in one browser task on the same DOM.
+            panel = wait.until(lambda b: b.execute_script("""
+                const root = document.querySelector('#main .columns > section');
+                if (root?.querySelector('[data-action="test-one"]')?.dataset.ref !== arguments[0])
+                    return null;
+                const buttons = root.querySelectorAll('[data-action="reauth-in-app"]');
+                const commands = Array.from(root.querySelectorAll('.command'), block => [
+                    block.querySelector('code').innerText, block.querySelector('button').dataset.text
+                ]);
+                const result = {text: root.innerText, count: buttons.length, commands};
+                if (buttons.length === 1 && arguments[1]) {
+                    const button = buttons[0];
+                    result.label = button.innerText;
+                    result.ref = button.dataset.ref;
+                    window.agentioCompanion.canManageProfiles = false;
+                    button.click();
+                    result.denied = window.calls.slice();
+                    window.agentioCompanion.canManageProfiles = true;
+                    button.click();
+                    result.allowed = window.calls.slice();
+                }
+                return result;
+            """, ref, mode == "allowed"), message=ref)
+            assert "This profile has no credentials yet." in panel["text"], ref
+            if mode == "allowed" and admin["reauth"]:
+                assert panel["count"] == 1 and not panel["commands"], ref
+                assert panel["label"] == "Sign in again" and panel["ref"] == ref, ref
+                assert panel["denied"] == callbacks, ref
+                callbacks.append([service, name, admin["displayName"]])
+                assert panel["allowed"] == callbacks, ref
+            else:
+                assert panel["count"] == 0 and len(panel["commands"]) == 1, (mode, ref)
+                command, copy = panel["commands"][0]
+                assert copy == command, ref
+                expected = (["agentio", "profile", "reauth", service, name] if admin["reauth"]
+                            else ["agentio", service, "profile", "add", "--profile", name])
+                assert shlex.split(command) == expected, (ref, command)
+                assert commands.setdefault(service, command) == command
+        if mode != "browser":
+            assert browser.execute_script("return window.calls") == callbacks
+        assert vault.read_bytes() == before, mode
+    print(len(commands), "repair commands and", len(callbacks), "Companion sign-in callbacks matched")
+    return commands, callbacks
 
 
 def exercise(server, client, home):
@@ -80,6 +145,19 @@ def exercise(server, client, home):
         click('[data-action="all-services"]')
         cards = '[data-action="add-service"]'
         assert {e.get_attribute("data-service") for e in browser.find_elements(By.CSS_SELECTOR, cards)} == services
+        browser.execute_script("""
+            window.adds = [];
+            window.agentioCompanion = {
+                present: true, canManageProfiles: true,
+                addProfile(...args) { window.adds.push(args); }
+            };
+        """)
+        for service in sorted(services):
+            click(cards + f'[data-service="{service}"]')
+        assert browser.execute_script("return window.adds") == [
+            [service, catalog["plugins"][service]["admin"]["displayName"]] for service in sorted(services)
+        ]
+        browser.execute_script("delete window.agentioCompanion")
         for service in sorted(services - {"secrets"}) + ["secrets"]:
             click(cards + f'[data-service="{service}"]')
             command("#add-dialog .command", service)
@@ -153,6 +231,21 @@ def exercise(server, client, home):
             assert "reports" in run("sql", "query", "SELECT name FROM sqlite_master", "--profile", name, binary=binary)
         print(server[0], "dashboard and", client[0], "CLI matched 33 setup commands, discovery, repair and daemon handoff")
         exercise_renewal(browser, wait, env, client, server, click, contains, visible)
+
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        env["AGENTIO_HOME"] = home + "/repairs"
+        run("vault", "init", "--no-migrate")
+        name = "Équipe #1's +50%"
+        profiles = {service: [name] for service in services}
+        subprocess.run([bun[0], "-e", """
+            import { updateVault } from "./src/vault/vault";
+            await updateVault(v => { v.config.profiles = JSON.parse(process.env.PROFILES); });
+        """], cwd="/work", env=dict(env, PROFILES=json.dumps(profiles)), check=True, timeout=15)
+        daemon = launch(server)
+        unlock(json.loads(daemon.stdout.readline()))
+        visible('#main [data-action="test-all"]')
+        return check_repairs(browser, name, Path(env["AGENTIO_HOME"], "vault.enc"))
     finally:
         if browser:
             browser.quit()
@@ -160,6 +253,8 @@ def exercise(server, client, home):
         daemon.wait(timeout=10)
 
 
+results = []
 for server, client in [(bun, rust), (rust, bun)]:
     with tempfile.TemporaryDirectory() as home:
-        exercise(server, client, home)
+        results.append(exercise(server, client, home))
+assert results[0] == results[1]
