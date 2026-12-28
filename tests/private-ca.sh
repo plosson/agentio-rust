@@ -40,6 +40,7 @@ if [ "${1:-}" = provider ]; then
     bun "tests/$2.ts" --https
     if [ "$2" = google-dashboard ]; then
         bun tests/google-renewal.ts --https
+        bun tests/google-bulk-renewal.ts --https
         bun tests/google-hub-renewal.ts --https
     fi
     if [ "$2" = atlassian-auth ]; then bun tests/atlassian-bulk-renewal.ts --https; fi

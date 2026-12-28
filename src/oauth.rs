@@ -196,7 +196,20 @@ impl Listeners {
 // Reserve the socket while building the authorization URL so another
 // process cannot claim the chosen port between discovery and use.
 pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<Listeners> {
-    let bind = |port| Listeners::bind(host, port);
+    let bind = |port| {
+        // tiny_http releases its accept sockets asynchronously. A declined
+        // login can immediately start the next profile on the same port.
+        // Retry only address conflicts, with a bounded delay per candidate.
+        let mut result = Listeners::bind(host, port);
+        for delay in [1, 4, 10] {
+            if !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+            result = Listeners::bind(host, port);
+        }
+        result
+    };
     if port == 0 {
         return (3000..=3010).find_map(|p| bind(p).ok()).ok_or_else(|| {
             Error(
@@ -651,14 +664,10 @@ fn callback_timeout_after_input_closes() {
     let error = wait_for_answer(callback, closed, |_, _| Ok(())).unwrap_err();
     assert_eq!(error.0, "AUTH_FAILED");
     assert!(error.1.starts_with("OAuth flow timed out after 5 minutes"));
-    // tiny_http closes its accept thread asynchronously on drop.
-    for _ in 0..100 {
-        if TcpListener::bind(addr).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("OAuth listener stayed open after the timeout");
+    // A follow-up sign-in must be able to reserve the same callback
+    // without requiring the caller to wait for the HTTP worker to exit.
+    let next = listen("Spotify", "127.0.0.1", addr.port()).unwrap();
+    assert_eq!(next.port().unwrap(), addr.port());
 }
 
 #[test]
