@@ -52,9 +52,12 @@ VIEWS.usage = () => {
 async function loadUsage() {
   if (state.usageLoading) return;
   const dashboard = state;
-  dashboard.usageLoading = true;
-  const res = await api('/ui/api/usage');
-  dashboard.usageLoading = false;
+  const request = api('/ui/api/usage');
+  dashboard.usageLoading = request;
+  const res = await request;
+  // A refresh may have started a replacement report for renamed profiles.
+  if (dashboard.usageLoading !== request) return;
+  dashboard.usageLoading = null;
   if (res.lost) return;
   state.usage = res.ok ? { ...res.body, at: Date.now() } : { error: res.error, at: Date.now() };
   if (currentRoute().view === 'usage') render();

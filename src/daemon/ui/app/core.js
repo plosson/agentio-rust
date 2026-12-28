@@ -380,9 +380,16 @@ async function loadAll() {
   // Quietly kept as it was on failure: a hub older than the route answers 404, and the page still works without it.
   if (services.ok && services.body?.services && typeof services.body.services === 'object') setServices(services.body.services);
   if (status.ok) {
+    const previous = (state.usage || state.usageLoading) && new Set(state.rows.map(refOf));
     state.version = status.body.version || '';
     state.rows = Object.entries(status.body.services).flatMap(([service, list]) =>
       list.map((p) => ({ service, profile: p.profile, readOnly: Boolean(p.readOnly), description: p.description, status: p.status, info: p.info, error: p.error, account: p.account, url: p.url, serviceUrl: p.serviceUrl })));
+    // A rename also moves the SQLite history. Drop the old report and
+    // detach its pending request, including changes made by another CLI.
+    if (previous && (previous.size !== state.rows.length || state.rows.some(row => !previous.has(refOf(row))))) {
+      state.usage = null;
+      state.usageLoading = null;
+    }
   }
   state.refreshed.profiles = revision;
   if (keys.ok) storeKeys(keys.body.keys, revision);

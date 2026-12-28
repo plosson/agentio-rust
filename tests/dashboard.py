@@ -118,9 +118,11 @@ try:
     browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
         window.activeCalls = 0;
         window.machineWrites = 0;
+        window.usageReads = 0;
         const fetchNative = window.fetch;
         window.fetch = (...args) => {
             window.activeCalls++;
+            if (args[0] === '/ui/api/usage') window.usageReads++;
             if (args[1]?.method === 'PATCH' && String(args[0]).startsWith('/ui/api/keys/')) window.machineWrites++;
             return fetchNative(...args).finally(() => window.activeCalls--);
         };
@@ -374,6 +376,54 @@ try:
             click('[data-action="usage-more"][data-card="profiles"]')
             click('.usage-rows a[href^="#profile="]')
             wait.until(lambda b: label in visible("#main").text)
+    # The usage page was just cached. A dashboard rename should immediately
+    # move both the history and its link, without waiting for cache expiry.
+    owner = dict(env, AGENTIO_PASSPHRASE=password)
+    def usage_profile(name):
+        report = json.loads(subprocess.check_output(
+            [cli, "usage", "--by", "profile", "--since", "30d", "--json"], env=owner, timeout=10))
+        rows = [r for r in report["rows"] if r["group"].startswith("secrets/")]
+        assert [r["group"] for r in rows] == ["secrets/" + name]
+        link = '.usage-rows a[href="#profile=secrets%2F' + name + '"]'
+        count = visible(link + ' .usage-count b').text
+        assert int(count) == rows[0]["count"]
+        return link
+
+    click('[data-tab="profiles"]')
+    click('#list a[href="#profile=secrets%2Fdemo"]')
+    click('[data-action="start-rename"][data-key="profile:secrets/demo"]')
+    field = visible("#rename-input")
+    field.clear()
+    field.send_keys("archive")
+    click('form[data-submit="rename-profile"] button')
+    visible('[data-action="delete-profile"][data-ref="secrets/archive"]')
+    click('[data-tab="usage"]')
+    link = usage_profile("archive")
+    assert browser.execute_script("return window.usageReads") == 2
+    click(link)
+    wait.until(lambda b: label in visible("#main").text)
+    # While an older report is in flight, rename from the CLI. Simulate
+    # returning to this tab, then release the older report last.
+    browser.refresh()
+    visible('[data-action="delete-profile"][data-ref="secrets/archive"]')
+    hold_refresh("/ui/api/usage", '[data-tab="usage"]')
+    subprocess.run([cli, "profile", "rename", "secrets", "archive", "demo"],
+                   env=owner, check=True, capture_output=True, timeout=10)
+    browser.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+    visible(".usage-stats")
+    click('[data-action="usage-more"][data-card="profiles"]')
+    link = usage_profile("demo")
+    release_refresh()
+    assert "archive" not in visible(".usage").text
+    # Refresh the profile list again without changing names. Reuse the
+    # valid report and the owner's expanded card.
+    hold_refresh()
+    release_refresh()
+    assert browser.execute_script("return window.usageReads") == 2
+    click(link)
+    wait.until(lambda b: label in visible("#main").text)
+    print("Chromium verified cached and delayed usage reports follow dashboard and CLI profile renames")
+
     # Apply changes in the owner UI and verify them from the paired CLI.
     def remote_status(settings, accepted=True):
         result = subprocess.run([cli, "status", "--no-test", "--json"], env=settings,
@@ -501,7 +551,6 @@ try:
     assert browser.execute_script("return window.machineWrites") == writes + 9, "Unexpected machine PATCH count"
     print("Chromium and paired CLI verified overlapping permission switches and rate changes")
     # Explicit scope must exclude profiles added after the owner saved it.
-    owner = dict(env, AGENTIO_PASSPHRASE=password)
     subprocess.run([cli, "secrets", "profile", "add", "--profile", "later", "--read-only"],
                    env=owner, check=True, stdout=subprocess.DEVNULL)
     subprocess.run([cli, "secrets", "profile", "add", "--profile", "backup", "--read-only"],
