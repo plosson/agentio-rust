@@ -3,7 +3,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 . ./tests/images.sh
-trap cleanup_test_images EXIT
+snapshots=false
+if [ "${1:-}" = --snapshots ]; then snapshots=true; shift; fi
+volume=
+cleanup_rss() {
+  if [ -n "$volume" ]; then docker volume rm "$volume" >/dev/null || echo "Could not remove $volume" >&2; fi
+  cleanup_test_images
+}
+trap cleanup_rss EXIT
 trap 'exit 1' HUP INT TERM
 case "$#:${1:-}" in
   0:) target=dev; build_test_image "$target" ;;
@@ -13,8 +20,16 @@ case "$#:${1:-}" in
     target=published-rss
     build_test_image "$target" --platform "$2" --build-arg "VERSION=$3"
     set -- --platform "$2" ;;
-  *) echo "Usage: $0 [--release linux/arm64|linux/amd64 VERSION]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [--snapshots] [--release linux/arm64|linux/amd64 VERSION]" >&2; exit 2 ;;
 esac
+if "$snapshots"; then
+  volume=$(docker volume create)
+  docker run --rm -i "$@" -v "$volume:/feeds" -e RSS_STAGE=fetch "$image_prefix:$target" \
+    timeout 150 bun - <tests/rss-snapshots.ts
+  docker run --rm -i "$@" -v "$volume:/feeds:ro" --network none -e RSS_STAGE=replay "$image_prefix:$target" \
+    timeout 600 bun - <tests/rss-snapshots.ts
+  exit
+fi
 docker run --rm -i "$@" "$image_prefix:$target" timeout 150 sh -eu <<'CONTAINER'
 export NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 export AGENTIO_PASSPHRASE='disposable public feed fixture'

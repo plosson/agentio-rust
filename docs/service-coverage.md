@@ -84,6 +84,10 @@ The [provider suites](../tests/provider-hosts.sh) run the Rust executable and Bu
 
 The [public feed test](../tests/rss-live.sh) passed with both [v3.61.2 Linux downloads](https://github.com/plosson/agentio-rust/releases/tag/v3.61.2) against Bun revision `cfa5d7a`. Docker installed each release pair from GitHub on `linux/amd64` and `linux/arm64`. Each architecture matched Bun’s stdout and stderr on five calls. The clients discovered the Atom feed from the GitHub releases page, listed one and two articles in the same order, and fetched the full v3.61.2 and v3.61.1 notes by link. This covers public HTTPS access without credentials. The [offline RSS tests](../tests/rss.ts) also check which URLs were requested when a page advertises multiple feeds.
 
+The [snapshot test](../tests/rss-snapshots.ts) compares both clients on 22 public feeds, including Japanese, French and German news, software release notes and podcasts. Each architecture downloads its own snapshots. The clients then use the same local copies for all 110 commands per architecture. The test compares exit status, stdout and stderr. It exercises feed metadata, up to 50 articles, a date cutoff and two full article lookups per feed.
+
+On each of the v3.61.2 Linux builds (ARM64 and x64), 108 calls succeeded and two GitHub Changelog lookups returned the same error in both clients. The feed uses categories with a `domain` attribute. Bun represents them as objects and reports `No default value` when joining them as text. Rust preserves that error. The test counts these separately and fails on any other error.
+
 ## Profile management
 
 The catalog lists five profile commands for each of 33 services. RSS runs without profiles.

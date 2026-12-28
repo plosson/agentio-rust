@@ -669,9 +669,12 @@ For an optional live comparison, run `./tests/rss-live.sh` to test the current c
 ```sh
 ./tests/rss-live.sh --release linux/arm64 3.61.2
 ./tests/rss-live.sh --release linux/amd64 3.61.2
+./tests/rss-live.sh --snapshots --release linux/arm64 3.61.2
 ```
 
 The release check installs the requested version inside Docker and compares it with the pinned Bun source. Both clients use separate disposable vaults and outbound HTTPS without GitHub credentials. They discover the Atom feed from the public releases page, list one and two articles, and retrieve both articles by link. The script checks article order and compares stdout and stderr. A release published during the test can change the feed between requests.
+
+With `--snapshots`, a downloader fetches 22 public feeds once into a temporary Docker volume. Both clients then read identical copies over loopback in a second container with external networking disabled. The test compares metadata, article lists, date filtering and two article lookups per feed. It reports matching GitHub Changelog category errors separately. An unavailable publisher or a feed with fewer than two article links fails the check. The script removes the volume on exit.
 
 The [vault handoff test](tests/vault-handoff.sh) starts the Bun hub, switches to standalone Rust and returns to Bun. Three isolated containers share one disposable Docker volume. The test verifies that the original read-only key follows a renamed profile, hidden profiles stay inaccessible, and SQLite data and usage history survive both switches.
 The Rust CLI and worker share a Cargo package version. The `reference` image and checked-in `catalog.json` retain the pinned Bun version. The `comparison` image sets only the disposable Bun package’s version to the Rust version so tests can compare versioned headers, status reports and generated documentation. Release tests check both packed binaries and both documentation formats independently of Bun.
