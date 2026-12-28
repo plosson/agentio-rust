@@ -4,7 +4,7 @@ import {withDashboard} from "./with-dashboard";
 
 export type RemoteProfile={origin:string,home:string,token:string,restricted:string};
 
-// Each daemon opens the vault its own CLI populated. The clients only see a hub key.
+// Each daemon opens a disposable vault supplied by the service fixture. The clients only see a hub key.
 export async function profileDaemons(owner:(side:string)=>NodeJS.ProcessEnv,profiles:string[],
   check:(remote:RemoteProfile)=>Promise<void>){
   for(const side of ["rust","bun"]){
@@ -13,7 +13,7 @@ export async function profileDaemons(owner:(side:string)=>NodeJS.ProcessEnv,prof
     await withDashboard(daemon,async base=>{
       const origin=new URL(base).origin;
       function grant(name:string,...flags:string[]){
-        const result=Bun.spawnSync([...daemon,"key","create",name,"--url",origin,"--profiles",profiles.join(","),
+        const result=Bun.spawnSync([...daemon,"key","create",side+"-"+name,"--url",origin,"--profiles",profiles.join(","),
           "--requests-per-minute","unlimited",...flags],{env,stdin:"ignore",timeout:12000});
         assert.equal(result.exitCode,0,result.stderr.toString());
         const token=result.stdout.toString().trim();

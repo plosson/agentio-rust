@@ -1,3 +1,4 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
 import {resolve} from "node:path";
 import {nestedJson} from "./nested-json";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
@@ -8,12 +9,17 @@ const home=mkdtempSync("/tmp/claude-"),stub=home+"/claude",log=home+"/request";
 const rust=[resolve("./target/release/agentio")],bun=[process.execPath,resolve("../src/index.ts")];
 const api="sk-ant-api-synthetic",oauth="sk-ant-oat-synthetic";
 let count=0;
+let remote:RemoteProfile|undefined,restricted=false;
 function run(client:string[],args:string[],input="",search?:string){
   const env={...process.env,PATH:search??home+":"+process.env.PATH,HOME:home,AGENTIO_HOME:home+(client===rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic claude vault",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",
     HTTPS_PROXY:"http://proxy.invalid:8031",no_proxy:"localhost,127.0.0.1",SSL_CERT_DIR:"/etc/ssl/certs",ANTHROPIC_API_KEY:"ambient",CLAUDE_CODE_OAUTH_TOKEN:"ambient",ANTHROPIC_AUTH_TOKEN:"ambient",ANTHROPIC_BASE_URL:"https://invalid.invalid",CLAUDE_CODE_USE_VERTEX:"1",CLAUDE_CODE_USE_FOUNDRY:"1",CLAUDE_CODE_USE_BEDROCK:"1"};
+  if(remote)Object.assign(env,clientEnv(remote,client===rust?"rust":"bun",restricted));
+  if(client===rust)writeFileSync(stub+".rust","");
+  else rmSync(stub+".rust",{force:true});
   rmSync(log,{force:true});
   const proc=Bun.spawnSync([...client,...args],{env,cwd:search===undefined?process.cwd():home,stdin:input?Buffer.from(input):"ignore",timeout:10000});
   const out=proc.stdout.toString(),err=proc.stderr.toString();
+  if(remote)for(const grant of [remote.token,remote.restricted])assert(!(out+err).includes(grant));
   assert(![api,oauth].some(t=>out.includes(t)||err.includes(t)));
   const call=existsSync(log)?JSON.parse(readFileSync(log,"utf8")):null;
   if(call){assert(call.cwd&&!call.ambient);assert(["api","oauth"].includes(call.kind))}
@@ -38,7 +44,7 @@ writeFileSync(stub,`#!/usr/local/bin/bun
 import {writeFileSync,readdirSync,statSync} from 'node:fs';
 const e=process.env, args=process.argv.slice(2), input=await Bun.stdin.text();
 if(e.HTTPS_PROXY!=="http://proxy.invalid:8031"||e.no_proxy!=="localhost,127.0.0.1"||e.SSL_CERT_DIR!=="/etc/ssl/certs")process.exit(98);
-if(e.HOME!=="${home}"&&(e.AGENTIO_HOME||e.AGENTIO_PASSPHRASE))process.exit(97);
+if(await Bun.file(import.meta.path+".rust").exists()&&(e.AGENTIO_TOKEN||e.AGENTIO_HOME||e.AGENTIO_PASSPHRASE))process.exit(97);
 const kind=e.ANTHROPIC_API_KEY==="${api}"&&!e.CLAUDE_CODE_OAUTH_TOKEN?"api":e.CLAUDE_CODE_OAUTH_TOKEN==="${oauth}"&&!e.ANTHROPIC_API_KEY?"oauth":"bad";
 const ambient=!!(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_BASE_URL||e.CLAUDE_CODE_USE_BEDROCK||e.CLAUDE_CODE_USE_VERTEX||e.CLAUDE_CODE_USE_FOUNDRY);
 writeFileSync("${log}",JSON.stringify({kind,ambient,mode:statSync(".").mode&0o777,prefix:process.cwd().split("/").pop().startsWith("agentio-claude-"),cwd:!readdirSync(".").length,args,input}));
@@ -127,4 +133,21 @@ for(const dir of ["rust","bun"]){
 }
 for(const kind of ["apiKey","oauth","account"])
   compare(["ask","test","--profile","imported-"+kind,"--json"],"",true);
+const local=count;
+await profileDaemons(side=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic claude vault",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"}),
+  ["claude/default","claude/subscriber"],async hub=>{
+    remote=hub;
+    for(restricted of [false,true]){
+      for(const profile of ["default","subscriber"]){
+        const args=["ask","Question","--profile",profile];
+        reply({result:"ok",duration_ms:4,usage:{input_tokens:3}});
+        compare(args," Context ",true);
+        compare([...args,"--json","--model","override","--system","test","--effort","low"],"",true);
+        reply({is_error:true,result:"access denied "+(profile==="default"?api:oauth),api_error_status:401});
+        compare([...args,"--json"]);
+      }
+    }
+    remote=undefined;
+  });
+console.log("Matched",count-local,"Claude ask comparisons through both daemons");
 console.log("Matched",count,"Claude CLI cases including profile setup, prompt execution, usage and errors");

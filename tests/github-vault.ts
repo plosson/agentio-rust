@@ -1,3 +1,4 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
 import {interruptedProvider} from "./interrupted-provider";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -52,7 +53,7 @@ const token="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
-  let count=0;
+  let count=0,hubChecks=0;
   for(const mode of ["success","reader","missing","invalid","denied","ambiguous","named","cut-public","cut-first","cut-denied","cut-second",...Object.keys(badKeys)]){
     badKey=Object.hasOwn(badKeys,mode)?mode:"";
     cutoff=mode.startsWith("cut-")?mode:"";
@@ -73,16 +74,17 @@ try{
       const args=["github",op,mode==="invalid"?"broken":"owner/repo"];
       if(mode==="named")args.push("--profile","demo");
       if(mode==="missing")args.push("--profile","missing");
-      async function run(native:boolean){
+      async function run(native:boolean,hub?:RemoteProfile,restricted=false){
         calls=[];key="";exported=undefined;
-        writeFileSync(vault,seed);
+        if(!hub)writeFileSync(vault,seed);
+        const client=hub?clientEnv(hub,native?"rust":"bun",restricted):{AGENTIO_TOKEN:remote?token:""};
         const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
           ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
-        const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?token:"",GH_ARGS:JSON.stringify(args),
-          GH_HUB_FIXTURE:server.url.origin,GH_FIXTURE:cutoff?broken.origin:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:10000});
+        const child=Bun.spawn(cmd,{env:{...env,...client,GH_ARGS:JSON.stringify(args),
+          GH_HUB_FIXTURE:hub?.origin??server.url.origin,GH_FIXTURE:cutoff?broken.origin:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:10000});
         const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
         const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
-        for(const secret of [token,credentials.accessToken,"synthetic-vault-value",key])
+        for(const secret of [client.AGENTIO_TOKEN,token,credentials.accessToken,"synthetic-vault-value",key])
           if(secret)assert(!(out+err).includes(secret));
         if(success&&op==="install"&&!remote)assert.equal(exported,JSON.stringify(data));
         if((remote&&op==="install")||readOnly||mode==="ambiguous")assert(!calls.some(c=>c.includes("/repos/")));
@@ -103,7 +105,22 @@ try{
       assert.equal(expected.code===0,success&&(!remote||op==="uninstall"),JSON.stringify(expected));
       assert.deepEqual(await run(true),expected,mode+" "+op+" remote="+remote);
       count++;
+      if(remote&&mode==="success"){
+        writeFileSync(vault,seed);
+        await profileDaemons(()=>env,["github/demo"],async hub=>{
+          for(const restricted of [false,true]){
+            const reference=await run(false,hub,restricted);
+            assert.deepEqual(await run(true,hub,restricted),reference);
+            const allowed=op==="uninstall"&&!restricted;
+            assert.equal(reference.code===0,allowed);
+            assert.equal(reference.calls.length,allowed?2:0);
+            if(allowed)assert(reference.calls.every(c=>c.startsWith("DELETE /repos/owner/repo/actions/secrets/")));
+            hubChecks++;
+          }
+        });
+      }
     }
   }
+  console.log(hubChecks+" GitHub comparisons through both daemons");
   console.log(count+" GitHub local and remote vault CLI comparisons passed");
 }finally{broken.stop();server.stop(true);rmSync(home,{recursive:true,force:true})}

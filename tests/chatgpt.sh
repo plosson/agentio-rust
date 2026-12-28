@@ -23,15 +23,21 @@ const home=process.env.CODEX_HOME;
 for(const dir of [home,process.cwd()])assert.equal(statSync(dir).mode & 0o777,0o700);
 assert(home.split("/").pop().startsWith("agentio-codex-home-"));
 assert(process.cwd().split("/").pop().startsWith("agentio-codex-"));
-const auth=await Bun.file(home+"/auth.json").json();
-assert.equal(statSync(home+"/auth.json").mode & 0o777,0o600);
-assert.equal(auth.auth_mode,"chatgpt");
-assert.equal(auth.last_refresh,new Date(auth.last_refresh).toISOString());
-assert.deepEqual(auth.tokens,{access_token:"example-access",id_token:"example-id",account_id:"example-account",refresh_token:""});
-assert.equal(process.env.CODEX_API_KEY,undefined);
+// The reference can inherit the caller environment. Rust isolates the external tool.
+if(await Bun.file(import.meta.path+".rust").exists()&&process.env.AGENTIO_TOKEN)process.exit(97);
+if(process.env.CODEX_API_KEY==="synthetic"){
+  assert(!await Bun.file(home+"/auth.json").exists());
+}else{
+  const auth=await Bun.file(home+"/auth.json").json();
+  assert.equal(statSync(home+"/auth.json").mode & 0o777,0o600);
+  assert.equal(auth.auth_mode,"chatgpt");
+  assert.equal(auth.last_refresh,new Date(auth.last_refresh).toISOString());
+  assert.deepEqual(auth.tokens,{access_token:"example-access",id_token:"example-id",account_id:"example-account",refresh_token:""});
+  assert.equal(process.env.CODEX_API_KEY,undefined);
+}
 assert.equal(process.env.OPENAI_BASE_URL,undefined);
 const prompt=await Bun.stdin.text();
-if(prompt==="expired"){console.log(JSON.stringify({type:"turn.failed",error:{message:"401 expired example-access example-id"}}));process.exit(1)}
+if(prompt==="expired"){console.log(JSON.stringify({type:"turn.failed",error:{message:process.env.CODEX_API_KEY?"401 expired synthetic":"401 expired example-access example-id"}}));process.exit(1)}
 if(prompt==="limited"){console.log(JSON.stringify({type:"error",message:"usage limit reached"}));process.exit(1)}
 assert.equal(prompt,"Question\n\nContext");
 await Bun.write(home+"/answer.txt","Fixture answer");
@@ -52,3 +58,4 @@ for mode in expired limited; do
   ! grep -Eq 'example-access|example-id|must-stay-in-vault' "$HOME/out" "$HOME/error"
 done
 echo 'ChatGPT account adapter, vault interoperability, reauthentication, redaction and rate limit checks passed'
+bun tests/chatgpt-profiles.ts

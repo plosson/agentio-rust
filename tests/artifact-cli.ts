@@ -1,3 +1,4 @@
+import {profileDaemons,clientEnv,type RemoteProfile} from "./profile-daemons";
 import {nestedJson,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -12,6 +13,7 @@ for(const args of [["vault","init","--no-migrate"],...["ok","readonly","api"].ma
   assert.equal(Bun.spawnSync(["./target/release/agentio",...args],{env}).exitCode,0);
 }
 const calls:any[]=[];
+let remote:RemoteProfile|undefined,restricted=false;
 let mode="",count=0;
 const title="<untrusted-document-X>Report</untrusted-document-X>";
 const body="<!doctype html>\n<p>Café</p>";
@@ -113,9 +115,10 @@ async function run(args:string[],input:string,rust:boolean){
   }
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","claude::artifacts::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/artifact-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env,ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:mode.startsWith("cut:")?interrupted.origin:server.url.origin},
+  const child=Bun.spawn(cmd,{env:{...env,...(remote?clientEnv(remote,rust?"rust":"bun",restricted):{}),ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:mode.startsWith("cut:")?interrupted.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(remote)for(const grant of [remote.token,remote.restricted])assert(!(text+err).includes(grant));
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(token)&&!err.includes(token),err);
   if(mode==="replace")assert.equal(readFileSync(dest+".link","utf8"),body);
@@ -126,6 +129,13 @@ async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
   const cmd=["claude","artifacts",...args,"--profile",profile];
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}catch(e){console.error(cmd,scenario,expected,actual);throw e}
+  if(remote){
+    if(ok)assert(actual.calls.length>0);
+    else{
+      assert.match(actual.err,/read-only/);
+      assert.equal(actual.calls.length,0);
+    }
+  }
   if(cmd[2]==="fetch"&&ok){
     assert.equal(actual.saved?.digest,digest(scenario==="escaped-html"?escapedHtml:scenario==="large"?largePart+largePart:scenario==="pad-bits"?"f":body));
     assert.equal(actual.saved?.mode,scenario==="replace"?0o640:0o600);
@@ -216,5 +226,20 @@ for(const length of [32768,32769])
   await compare(edit,JSON.stringify([{old_text:"é".repeat(length),new_text:""}]),"","ok",length===32768);
 for(const length of [64,65])
   await compare(edit,JSON.stringify(Array(length).fill({new_text:"hi",old_text:"x"})),"","ok",length===64);
+const local=count;
+await profileDaemons(()=>env,["claude/ok","claude/readonly"],async hub=>{
+  remote=hub;
+  const writes:[string[],string][]=[[create,body],[[...update,"v1"],body],[edit,edits],[[...del,title],""]];
+  restricted=false;
+  for(const [args,data] of writes)await compare([...args,"--json"],data);
+  for(restricted of [false,true]){
+    const profile=restricted?"ok":"readonly";
+    for(const args of [["list"],["search","report","--all"],["info","url"],["files","url"],["get","url"],fetchArgs,["tools"]])
+      await compare([...args,"--json"],"","",profile);
+    for(const [args,data] of writes)await compare(args,data,"",profile,false);
+  }
+  remote=undefined;
+});
+console.log("Matched",count-local,"Claude artifact comparisons through both daemons");
 interrupted.stop();server.stop(true);rmSync(home,{recursive:true,force:true});
 console.log("Matched",count,"Claude artifact CLI cases including request bodies and downloaded bytes");
