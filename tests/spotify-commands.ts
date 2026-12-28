@@ -955,6 +955,42 @@ try{
   // Scan failures skip the rest of the affected playlist, preserving earlier hits.
   const unprintable={toString:null};
   for(const flags of [[],["--json"],["--uris-only"]]){
+    // Text conversion can fail after earlier lines were printed. Structured
+    // and URI-only views bypass the human-readable formatter.
+    for(const field of [{name:unprintable},{artists:[{name:[unprintable]}]},{uri:unprintable}]){
+      const bad={...track,...field};
+      await payload(["player","status",...flags],{item:bad,progress_ms:1200});
+      await payload(["player","queue",...flags],{currently_playing:bad,queue:[track]});
+      await payload(["player","queue",...flags],{currently_playing:episode,queue:[track,bad]});
+      await payload(["history",...flags],{items:[{track},{track:bad}]});
+      await payload(["library","list",...flags],{items:[{track},{track:bad}]});
+      await payload(["playlist","items","spotify:playlist:pagefixture",...flags],
+        {items:[{track},{track:bad}],total:2});
+    }
+    for(const field of [{name:unprintable},{owner:{display_name:unprintable}},{uri:unprintable}]){
+      await payload(["playlist","items",list,...flags],{...playlist,...field,items:[{track}]});
+    }
+    for(const field of [{repeat_state:unprintable},{context:{uri:[unprintable]}}]){
+      await payload(["player","status",...flags],{item:episode,progress_ms:1200,...field});
+    }
+    await payload(["history",...flags],{items:[{track},{track,played_at:unprintable}]});
+    await payload(["library","list",...flags],{items:[{track},{track,added_at:unprintable}]});
+    const metadata:Record<string,object[]>={
+      track:[{album:{name:unprintable}},{artists:[{name:unprintable}]}],
+      album:[{release_date:unprintable},{total_tracks:unprintable}],
+      artist:[{genres:["a",unprintable]},{genres:["a","b","c",unprintable]}],
+      playlist:[{owner:{display_name:unprintable}},{items:{total:unprintable}},
+        {snapshot_id:unprintable},{description:unprintable}],
+      show:[{publisher:unprintable}],episode:[],audiobook:[{authors:[{name:unprintable}]}]
+    };
+    for(const [kind,fields] of Object.entries(metadata)){
+      const good=catalog[kind];
+      for(const field of [{name:unprintable},{uri:unprintable},...fields]){
+        const bad={...good,...field};
+        await payload(["get",good.uri,...flags],bad);
+        await payload(["search","test","--type",kind,...flags],{[kind+"s"]:{items:[good,bad]}});
+      }
+    }
     for(const field of ["track","artist","album","name","id"]){
       await check(["library","search","Test","--type","","--in-playlists",...flags],"library-scan:"+field);
     }

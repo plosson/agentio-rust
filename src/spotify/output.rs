@@ -27,12 +27,15 @@ pub(super) fn names(v: &Value, key: &str, separator: &str) -> String {
         .collect::<Vec<_>>()
         .join(separator)
 }
-fn caption(v: &Value) -> String {
-    let name = js_field(v, "name");
+fn caption(v: &Value) -> Result<String> {
+    let name = interpolate_field(v, "name")?;
     if v["artists"].is_array() {
-        format!("{name} — {}", names(v, "artists", ", "))
+        for artist in items(v, "artists") {
+            check_interpolation(&artist["name"])?;
+        }
+        Ok(format!("{name} — {}", names(v, "artists", ", ")))
     } else {
-        name
+        Ok(name.into_owned())
     }
 }
 pub(super) fn optional_label(value: &Value) -> String {
@@ -42,13 +45,13 @@ pub(super) fn optional_label(value: &Value) -> String {
         String::new()
     }
 }
-fn owner(v: &Value) -> String {
-    ["ownerName", "ownerId"]
-        .iter()
-        .map(|k| &v[k])
-        .find(|value| js_truthy(value))
-        .map(js_label)
-        .unwrap_or_else(|| "?".into())
+fn owner(v: &Value) -> Result<String> {
+    for key in ["ownerName", "ownerId"] {
+        if js_truthy(&v[key]) {
+            return Ok(interpolate_field(v, key)?.into_owned());
+        }
+    }
+    Ok("?".into())
 }
 fn visibility(v: &Value) -> &str {
     if js_truthy(&v["collaborative"]) {
@@ -78,6 +81,9 @@ fn genres(value: &Value, single: bool) -> Result<Option<String>> {
         } else {
             &rows[..rows.len().min(3)]
         };
+        for genre in shown {
+            check_interpolation(genre)?;
+        }
         return Ok((!shown.is_empty()).then(|| js_join(shown, ", ")));
     }
     let string = value.as_str().is_some_and(|s| !s.is_empty());
@@ -105,41 +111,49 @@ fn list_label(kind: &str, row: &Value) -> Result<String> {
         "audiobook" => {
             for author in decode::Array::Authors.read(&row["authors"])? {
                 decode::required(Some(author), "a.name")?;
+                check_interpolation(&author["name"])?;
             }
             format!(" — {}", names(row, "authors", ", "))
         }
-        _ => return Ok(label(kind, row, false)),
+        _ => return label(kind, row, false),
     };
     Ok(format!(
         "{}{extra}  {}",
-        js_field(row, "name"),
-        js_field(row, "uri")
+        interpolate_field(row, "name")?,
+        interpolate_field(row, "uri")?
     ))
 }
 
-fn label(k: &str, v: &Value, single: bool) -> String {
-    let name = js_field(v, "name");
-    let uri = js_field(v, "uri");
+fn label(k: &str, v: &Value, single: bool) -> Result<String> {
+    let name = interpolate_field(v, "name")?;
+    let uri = interpolate_field(v, "uri")?;
+    match k {
+        "track" => check_interpolation(&v["album"]["name"])?,
+        "album" => check_interpolation(&v["releaseDate"])?,
+        "show" => check_interpolation(&v["publisher"])?,
+        "playlist" if !single => check_interpolation(&v["totalItems"])?,
+        _ => (),
+    }
     let date = optional_label(&v["releaseDate"]);
     let mut label = match k {
         "track" => format!(
             "{}{} · {}",
-            caption(v),
+            caption(v)?,
             suffix(&optional_label(&v["album"]["name"])),
             duration(&v["durationMs"])
         ),
         "album" if single => format!(
             "{} ({})",
-            caption(v),
+            caption(v)?,
             if date.is_empty() { "?" } else { &date }
         ),
-        "album" => format!("{}{}", caption(v), suffix(&date)),
+        "album" => format!("{}{}", caption(v)?, suffix(&date)),
         "playlist" if !single => format!(
             "{name} — {} (owner: {}, {})",
             v.get("totalItems")
                 .map(|x| format!("{} items", js_label(x)))
                 .unwrap_or_default(),
-            owner(v),
+            owner(v)?,
             visibility(v)
         ),
         "show" => format!("{name} — {}", optional_label(&v["publisher"])),
@@ -151,34 +165,10 @@ fn label(k: &str, v: &Value, single: bool) -> String {
             }
             s
         }
-        _ => name,
+        _ => name.into_owned(),
     };
     label += &format!("  {uri}");
-    if single {
-        match k {
-            "album" => {
-                if let Some(n) = v.get("totalTracks") {
-                    label += &format!("\nTracks: {}", js_label(n))
-                }
-            }
-            "playlist" => {
-                label += &format!(
-                    "\nOwner: {}\nPublic: {}  Collaborative: {}",
-                    owner(v),
-                    yes(&v["public"]),
-                    yes(&v["collaborative"])
-                );
-                for (key, prefix) in [("snapshotId", "Snapshot: "), ("description", "")] {
-                    if js_truthy(&v[key]) {
-                        label += &format!("\n{prefix}{}", js_label(&v[key]))
-                    }
-                }
-                label += "\n(use: agentio spotify playlist items … for contents)";
-            }
-            _ => (),
-        }
-    }
-    label
+    Ok(label)
 }
 pub(super) fn device(v: &Value) -> Result<String> {
     for key in ["name", "type", "id"] {
@@ -228,30 +218,81 @@ pub(super) fn uri_line(row: &Value) -> String {
     inspect::field(row, "uri")
 }
 
+// URI-only output never evaluates text captions. Lists preserve one line
+// per row except where the provider command explicitly filters empty IDs.
+fn uri_lines(kind: &str, v: &Value, mut emit: impl FnMut(String)) {
+    let present = |id: &Value| js_truthy(id).then(|| inspect::console(id));
+    match kind {
+        "status" => {
+            if let Some(id) = present(&v["item"]["uri"]) {
+                emit(id);
+            }
+        }
+        "devices" => {
+            for device in items(v, "devices") {
+                if let Some(id) = present(&device["id"]) {
+                    emit(id);
+                }
+            }
+        }
+        "queue" => {
+            if let Some(id) = present(&v["currentlyPlaying"]["uri"]) {
+                emit(id);
+            }
+            for item in items(v, "queue") {
+                emit(uri_line(item));
+            }
+        }
+        "hits" => {
+            for hit in items(v, "hits") {
+                emit(uri_line(hit));
+            }
+        }
+        _ if v["items"].is_array() => {
+            for row in items(v, "items") {
+                match kind {
+                    "saved" => emit(uri_line(&row["item"])),
+                    "history" => emit(uri_line(&row["track"])),
+                    "entry" => {
+                        if let Some(id) = present(&row["uri"])
+                            .or_else(|| present(&row["track"]["uri"]))
+                            .or_else(|| present(&row["episode"]["uri"]))
+                        {
+                            emit(id);
+                        }
+                    }
+                    _ => emit(uri_line(row)),
+                }
+            }
+        }
+        _ => {
+            if let Some(id) = present(&v["uri"]) {
+                emit(id);
+            }
+        }
+    }
+}
+
 // Emit each row immediately so a later formatting error retains prior output.
 fn lines(
     kind: &str,
     v: &Value,
     offset: f64,
     uris: bool,
-    mut write: impl FnMut(String),
+    mut emit: impl FnMut(String),
 ) -> Result<()> {
-    let mut emit = |line: String, id: Option<String>| {
-        if !uris {
-            write(line)
-        } else if let Some(id) = id {
-            write(id)
-        }
-    };
-    // Only some commands filter empty URIs. Lists preserve one line per result.
-    let present = |id: &Value| js_truthy(id).then(|| inspect::console(id));
+    if uris {
+        uri_lines(kind, v, emit);
+        return Ok(());
+    }
     match kind {
         "status" => {
             if v["playing"] == false {
-                emit("Nothing playing".into(), None);
+                emit("Nothing playing".into());
                 return Ok(());
             }
             let item = &v["item"];
+            check_interpolation(&item["uri"])?;
             let uri = item
                 .get("uri")
                 .filter(|u| !u.is_null())
@@ -260,56 +301,44 @@ fn lines(
             let name = if item.is_null() {
                 "(unknown)".into()
             } else {
-                caption(item)
+                caption(item)?
             };
             let state = if v["isPlaying"] == true {
                 "Playing"
             } else {
                 "Paused"
             };
-            emit(format!("{state}: {name}  {uri}"), present(&item["uri"]));
+            emit(format!("{state}: {name}  {uri}"));
             if !v["progressMs"].is_null() && item.get("durationMs").is_some() {
-                emit(
-                    format!(
-                        "Progress: {} / {}",
-                        duration(&v["progressMs"]),
-                        duration(&item["durationMs"])
-                    ),
-                    None,
-                );
+                emit(format!(
+                    "Progress: {} / {}",
+                    duration(&v["progressMs"]),
+                    duration(&item["durationMs"])
+                ));
             }
-            if !uris && v["device"].is_object() {
-                emit(format!("Device:   {}", device(&v["device"])?), None)
+            if v["device"].is_object() {
+                emit(format!("Device:   {}", device(&v["device"])?))
             }
-            emit(
-                format!(
-                    "Shuffle:  {}   Repeat: {}",
-                    if v["shuffleState"] == true {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    js_field(v, "repeatState")
-                ),
-                None,
-            );
+            emit(format!(
+                "Shuffle:  {}   Repeat: {}",
+                if v["shuffleState"] == true {
+                    "on"
+                } else {
+                    "off"
+                },
+                interpolate_field(v, "repeatState")?
+            ));
             let context = &v["context"]["uri"];
             if js_truthy(context) {
-                emit(format!("Context:  {}", js_label(context)), None)
+                check_interpolation(context)?;
+                emit(format!("Context:  {}", js_label(context)))
             }
         }
         "devices" => {
             if items(v, "devices").is_empty() {
-                emit(
-                    "No devices. Open Spotify on a phone, desktop, or web player.".into(),
-                    None,
-                )
+                emit("No devices. Open Spotify on a phone, desktop, or web player.".into())
             }
             for d in items(v, "devices") {
-                if uris {
-                    emit(String::new(), present(&d["id"]));
-                    continue;
-                }
                 check_interpolation(&d["volumePercent"])?;
                 let mut line = device(d)?;
                 if d["isActive"] == true {
@@ -318,73 +347,64 @@ fn lines(
                 if !d["volumePercent"].is_null() {
                     line += &format!(" vol={}", js_label(&d["volumePercent"]))
                 }
-                emit(line, None)
+                emit(line)
             }
         }
         "queue" => {
             let now = &v["currentlyPlaying"];
             if now.is_object() {
-                emit("Now:".into(), None);
-                emit(
-                    format!("  {}  {}", caption(now), js_field(now, "uri")),
-                    present(&now["uri"]),
-                );
+                emit("Now:".into());
+                emit(format!(
+                    "  {}  {}",
+                    caption(now)?,
+                    interpolate_field(now, "uri")?
+                ));
             }
-            emit("Queue:".into(), None);
+            emit("Queue:".into());
             for (i, item) in items(v, "queue").iter().enumerate() {
-                emit(
-                    format!(" {:2}. {}  {}", i + 1, caption(item), js_field(item, "uri")),
-                    Some(uri_line(item)),
-                )
+                emit(format!(
+                    " {:2}. {}  {}",
+                    i + 1,
+                    caption(item)?,
+                    interpolate_field(item, "uri")?
+                ))
             }
         }
         "hits" => {
             if items(v, "hits").is_empty() {
-                emit("No matches".into(), None)
+                emit("No matches".into())
             }
             for h in items(v, "hits") {
-                if uris {
-                    emit(String::new(), Some(uri_line(h)));
-                    continue;
-                }
                 check_interpolation(&h["uri"])?;
                 let extra = if js_truthy(&h["where"]) {
                     format!(" (in {})", js_field(h, "where"))
                 } else {
                     String::new()
                 };
-                emit(
-                    format!(
-                        "{}: {}{extra}  {}",
-                        text(h, "kind"),
-                        text(h, "label"),
-                        js_field(h, "uri")
-                    ),
-                    None,
-                )
+                emit(format!(
+                    "{}: {}{extra}  {}",
+                    text(h, "kind"),
+                    text(h, "label"),
+                    js_field(h, "uri")
+                ))
             }
         }
         _ if v["items"].is_array() => {
             let rows = items(v, "items");
             let total = &v["total"];
             if kind == "entry" {
-                if !uris {
-                    check_interpolation(total)?;
-                }
+                check_interpolation(total)?;
                 let p = &v["playlist"];
-                emit(
-                    format!(
-                        "{} — {} items (owner: {}, {}) {}",
-                        js_field(p, "name"),
-                        js_label(total),
-                        owner(p),
-                        visibility(p),
-                        js_field(p, "uri")
-                    ),
-                    None,
-                );
+                emit(format!(
+                    "{} — {} items (owner: {}, {}) {}",
+                    interpolate_field(p, "name")?,
+                    js_label(total),
+                    owner(p)?,
+                    visibility(p),
+                    interpolate_field(p, "uri")?
+                ));
             } else if !text(v, "title").is_empty() {
-                emit(text(v, "title").into(), None)
+                emit(text(v, "title").into())
             }
             for (i, row) in rows.iter().enumerate() {
                 let n = decimal_string(offset + i as f64 + 1.);
@@ -396,15 +416,12 @@ fn lines(
                             ("track", "playedAt")
                         };
                         let item = &row[key];
-                        emit(
-                            format!(
-                                "{n:>2}. [{}] {}  {}",
-                                js_field(row, stamp),
-                                caption(item),
-                                js_field(item, "uri")
-                            ),
-                            Some(uri_line(item)),
-                        )
+                        emit(format!(
+                            "{n:>2}. [{}] {}  {}",
+                            interpolate_field(row, stamp)?,
+                            caption(item)?,
+                            interpolate_field(item, "uri")?
+                        ))
                     }
                     "entry" => {
                         let k = if row["track"].is_object() {
@@ -414,45 +431,52 @@ fn lines(
                         };
                         let item = &row[k];
                         let s = if item.is_object() {
-                            label(k, item, true)
+                            label(k, item, true)?
                         } else {
                             "(unavailable item)".into()
                         };
-                        emit(
-                            format!(" {n:>2}. {s}"),
-                            present(&row["uri"]).or_else(|| present(&item["uri"])),
-                        );
+                        emit(format!(" {n:>2}. {s}"));
                     }
-                    _ if uris => emit(String::new(), Some(uri_line(row))),
-                    _ => emit(
-                        format!("{n:>2}. {}", list_label(kind, row)?),
-                        Some(uri_line(row)),
-                    ),
+                    _ => emit(format!("{n:>2}. {}", list_label(kind, row)?)),
                 }
-            }
-            if uris {
-                return Ok(());
             }
             check_interpolation(total)?;
             let remaining = provider_number(total) - offset - rows.len() as f64;
             if remaining > 0. {
                 let shown = decimal_string(offset + rows.len() as f64);
-                emit(
-                    format!(
-                        "({} more — use --all or --offset {shown})",
-                        decimal_string(remaining)
-                    ),
-                    None,
-                )
+                emit(format!(
+                    "({} more — use --all or --offset {shown})",
+                    decimal_string(remaining)
+                ))
             }
         }
         _ => {
-            emit(label(kind, v, true), present(&v["uri"]));
-            if !uris
-                && kind == "artist"
-                && let Some(s) = genres(&v["genres"], true)?
-            {
-                emit(format!("Genres: {s}"), None);
+            emit(label(kind, v, true)?);
+            match kind {
+                "album" if v.get("totalTracks").is_some() => {
+                    emit(format!("Tracks: {}", interpolate_field(v, "totalTracks")?));
+                }
+                "playlist" => {
+                    emit(format!("Owner: {}", owner(v)?));
+                    emit(format!(
+                        "Public: {}  Collaborative: {}",
+                        yes(&v["public"]),
+                        yes(&v["collaborative"])
+                    ));
+                    if js_truthy(&v["snapshotId"]) {
+                        emit(format!("Snapshot: {}", interpolate_field(v, "snapshotId")?));
+                    }
+                    if js_truthy(&v["description"]) {
+                        emit(inspect::console(&v["description"]));
+                    }
+                    emit("(use: agentio spotify playlist items … for contents)".into());
+                }
+                "artist" => {
+                    if let Some(s) = genres(&v["genres"], true)? {
+                        emit(format!("Genres: {s}"));
+                    }
+                }
+                _ => (),
             }
         }
     }

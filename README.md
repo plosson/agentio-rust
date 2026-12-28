@@ -624,7 +624,7 @@ When piping URIs into `spotify playlist replace <playlist> -`, use `--yes` only 
 
 Spotify playlist changes use batches of up to 100 items. `spotify playlist dedupe --dry-run` lists repeated URIs in playlist order, including repeats across pages. `spotify playlist add --skip-duplicates` checks the existing playlist before adding tracks or episodes. Each removal passes the previous response’s snapshot ID to the next batch. If a batch fails or returns an empty response, the CLI stops. Changes from earlier batches can still be present. Structured URIs retain punctuation and Unicode in playback and library requests. IDs used in API paths must fit in one path segment.
 
-Spotify prints text results one row at a time. If an artist has malformed genres or an audiobook has a malformed author list, earlier rows stay visible when the command reports the error. Use `--json` to inspect the original fields or `--uris-only` to skip text formatting.
+Spotify prints text results one line at a time. If a field cannot be displayed, earlier lines stay visible. For example, `spotify player queue` can show the current track and part of the queue before reporting a malformed artist name. Use `--json` to inspect the fields or `--uris-only` to retrieve URIs without formatting the track details.
 
 If Spotify cannot return playlist details for a structured reference, the export retains the parsed URI. Spotify playlist exports preserve the original millisecond duration in CSV and round to whole seconds in M3U. With `--uris-only`, playlist items skip unavailable entries. Queue entries, search results and listening history keep a line for each result, including entries with missing or null URIs.
 
