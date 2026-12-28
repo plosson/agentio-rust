@@ -8,8 +8,9 @@ Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHR
 const rust="./target/release/agentio",bun="bun ../src/index.ts";
 const key="ad12".repeat(16);
 type Step=[string,string];
-async function choose(binary:string,args:string,steps:Step[],success=true,interrupt=false){
- const p=Bun.spawn(["script","-qec",binary+" "+args,"/dev/null"],{
+async function choose(binary:string,args:string,steps:Step[],success=true,interrupt=false,piped=false){
+ const command=binary+" "+args;
+ const p=Bun.spawn(["script","-qec",piped?"bash -o pipefail -c '"+command+" | cat'":command,"/dev/null"],{
    env:process.env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:9000});
  let i=0,transcript="",start=0;
  const decoder=new TextDecoder();
@@ -28,9 +29,13 @@ async function choose(binary:string,args:string,steps:Step[],success=true,interr
    const code=await p.exited;
    assert.equal(i,steps.length,binary+" missing "+steps[i]?.[0]+" "+transcript.slice(-250));
    assert.equal(code,success?0:1,binary+" "+transcript.slice(-400));
-   if(binary===rust){
+   if(binary===rust||piped){
      const hidden=transcript.lastIndexOf("\x1b[?25l");
      assert(hidden>=0&&transcript.lastIndexOf("\x1b[?25h")>hidden,"menu left the terminal cursor hidden");
+   }
+   if(piped){
+     assert.match(transcript,/\x1b\[\d+A/,"menu must move back up through the pipe");
+     assert.match(transcript,/\x1b\[(?:0J|2K)/,"menu must clear the old choices");
    }
    if(interrupt)assert.match(transcript,/User force closed the prompt with SIGINT/);
    else if(!success)assert.match(transcript,/At least one option must be selected/);
@@ -45,6 +50,19 @@ try{
  for(const [index,binary] of [bun,rust].entries()){
    const vault=process.env.AGENTIO_HOME+"/vault.enc";
    const before=readFileSync(vault);
+   // The input stays interactive when output is piped back to the terminal.
+   for(const [args,label] of [["sql profile add --interactive","Database type"],["reauth","Select profiles to re-authenticate:"]]){
+     await choose(binary,args,[[label,"\x1b[B\x03"]],false,true,true);
+     // Keep the terminal foreground process group so the producer can read
+     // from the PTY. No keystroke should be needed after the consumer exits.
+     const command="before=$(stty -g); bash -o pipefail -c '(sleep .05; exec timeout --foreground -k 1 5 "+
+       binary+" "+args+") | head -c0'; status=$?; "+(binary===rust?'[ "$(stty -g)" = "$before" ] || exit 99; ':"")+"exit $status";
+     const child=Bun.spawn(["script","-qec",command,"/dev/null"],{env:process.env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:8000});
+     const output=await new Response(child.stdout).text();
+     assert.equal(await child.exited,1,output.slice(-250));
+     assert.match(output,/EPIPE/);
+     assert(before.equals(readFileSync(vault)));
+   }
    await choose(binary,"sql profile add --interactive",[["Database type","\x03"]],false,true);
    await choose(binary,"reauth",[["Select profiles to re-authenticate:","\x03"]],false,true);
    const eof=await choose(binary,"sql profile add --interactive",[["Database type","\x04"]]);

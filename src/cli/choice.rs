@@ -75,6 +75,9 @@ fn choose(
     loop {
         if changed || previous != Some(index) {
             menu.render(&heading, &names, index, multiple.then_some(&checked));
+            // A closed reader cannot show the choices. Restore the terminal
+            // instead of blocking for an answer to an invisible question.
+            streams::check_output()?;
             previous = Some(index);
             changed = false;
         }
@@ -130,6 +133,7 @@ fn choose(
                     .collect::<Vec<_>>()
                     .join(", ");
                 menu.finish(&label, &answer);
+                streams::check_output()?;
                 drop(cursor);
                 drop(restore);
                 if selected.is_empty() {
@@ -216,23 +220,19 @@ fn choice_number(prefix: &str) -> Option<f64> {
     value.parse().ok()
 }
 
-// Keep the cursor out of the list and restore it on errors and cancellation.
-struct Cursor(bool);
+// Like Inquirer, use the interactive input to decide whether to redraw.
+// stdout may reach the terminal via a pipe such as tee.
+struct Cursor;
 impl Cursor {
     fn hide() -> Self {
-        let tty = io::stdout().is_terminal();
-        if tty {
-            print!("\x1b[?25l");
-        }
-        Self(tty)
+        print!("\x1b[?25l");
+        Self
     }
 }
 impl Drop for Cursor {
     fn drop(&mut self) {
-        if self.0 {
-            let _ = io::stdout().write_all(b"\x1b[?25h");
-            let _ = io::stdout().flush();
-        }
+        let _ = io::stdout().write_all(b"\x1b[?25h");
+        let _ = io::stdout().flush();
     }
 }
 
@@ -321,11 +321,7 @@ impl<'a> Menu<'a> {
     // the wrapped heading, with the submitted labels in selection order.
     fn clear(&self) {
         if self.previous_rows > 0 {
-            if io::stdout().is_terminal() {
-                print!("\r\x1b[{}A\x1b[0J", self.previous_rows);
-            } else {
-                print!("\r\n");
-            }
+            print!("\r\x1b[{}A\x1b[0J", self.previous_rows);
         }
     }
 

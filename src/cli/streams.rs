@@ -51,6 +51,10 @@ pub(crate) fn stdout(args: fmt::Arguments<'_>, output: Output) {
 /// avoid trying to print a second JSON error to the same closed pipe.
 pub(crate) fn progress(event: &serde_json::Value) -> super::Result<()> {
     println!("{}", super::js_json(event, false));
+    check_output()
+}
+
+pub(crate) fn check_output() -> super::Result<()> {
     if output_failed() {
         return Err(super::Error("OUTPUT_FAILED", String::new()));
     }
