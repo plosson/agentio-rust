@@ -4,9 +4,6 @@ use super::*;
 use std::io::Read;
 
 fn download(url: &str, file: &str) -> Result<()> {
-    if url.is_empty() {
-        return Err(Error("NOT_FOUND", "Playlist has no cover image".into()));
-    }
     let endpoint = url::Url::parse(url)
         .ok()
         .filter(|u| {
@@ -14,7 +11,7 @@ fn download(url: &str, file: &str) -> Result<()> {
                 && u.username().is_empty()
                 && u.password().is_none()
         })
-        .ok_or_else(|| invalid("Invalid cover URL"))?;
+        .ok_or_else(|| Error("UNKNOWN_ERROR", "fetch() URL is invalid".into()))?;
     let mut response = services::follow_redirects(
         "GET",
         endpoint.as_str(),
@@ -65,7 +62,13 @@ pub(super) fn run(ctx: &Context, api: &Api, source: &JsonDocument, playlist: &Va
     let doc = api.document(&route()?)?;
     let images = &doc.value;
     if let Some(file) = a.get("output").filter(|s| !s.is_empty()) {
-        return download(&doc.display(text(&images[0], "url")), file);
+        let url = &images[0]["url"];
+        if !js_truthy(url) {
+            return Err(Error("NOT_FOUND", "Playlist has no cover image".into()));
+        }
+        // Bun checks the first image before fetch converts its URL to a string.
+        check_interpolation(url)?;
+        return download(&doc.display(&js_label(url)), file);
     }
     let rows = match images {
         Value::Array(rows) => rows,

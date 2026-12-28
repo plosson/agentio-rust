@@ -384,6 +384,8 @@ if(process.argv.includes("--profiles")){
 }
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
+  // Let Bun's fetch validate malformed cover metadata before URL construction.
+  if(mode.startsWith("art:") && calls.at(-1)?.path.endsWith("/images"))return originalFetch(input,init);
   const u=new URL(String(input));
   if(u.origin===broken.origin||u.origin===images.url.origin||u.origin==="http://127.0.0.1:"+reset.port||u.origin===refusedOrigin)return originalFetch(input,init);
   assert.equal(u.origin,"https://api.spotify.com");
@@ -967,7 +969,9 @@ try{
       await check(["playlist","cover",list],"art:"+JSON.stringify(art));
     }
   }
-  for(const art of [[null],[{}],[{url:false}],[{url:""},{url:"later"}]]){
+  const invalidUrls=["relative.jpg","/image","  ","https://","https://bad host/","http://127.0.0.1:99999",1,true,[],{},["invalid"],unprintable];
+  for(const art of [[null],[{}],[{url:false}],[{url:""},{url:"later"}],
+    ...invalidUrls.map(url=>[{url},{url:images.url.origin+"/smaller"}])]){
     await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"art:"+JSON.stringify(art),"",true);
   }
   for(const scenario of ["cover-deep","cover-large"]){
