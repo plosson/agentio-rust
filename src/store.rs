@@ -264,6 +264,7 @@ pub(crate) fn select_vault(home: &Path, a: &Args) -> Result<()> {
     let previous = selected_path(home);
     let pw = password(a, false)?;
     let _lock = writer_lock(home)?;
+    vault::check_destination(home, &path, None)?;
     let encoded = paths::input_file(&path)?;
     let data: Value = crypto::decrypt(encoded.trim_matches(js_space), &pw)
         .and_then(|plain| parse_bounded(&plain).ok())
@@ -574,6 +575,9 @@ impl Store {
                 lock
             }
         };
+        if create {
+            vault::check_destination(&home, &path, None)?;
+        }
         let mut encrypted = None;
         let mut migrated = None;
         let mut data = if action == "vault init"

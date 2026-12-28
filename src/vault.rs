@@ -504,6 +504,76 @@ fn export_label(entry: &Value) -> crate::cli::Result<std::borrow::Cow<'_, str>> 
     Ok(profile_label(entry))
 }
 
+// Atomic replacement operates on the directory entry, so resolve aliases
+// of the parent even when the file itself does not exist yet.
+fn destination(path: &Path) -> std::path::PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_owned();
+    };
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let dir = parent.canonicalize().unwrap_or_else(|_| {
+        let normalized = crate::cli::paths::normalized(parent);
+        normalized.canonicalize().unwrap_or(normalized)
+    });
+    dir.join(name)
+}
+
+/// A new selection must survive the next pointer read. For exports, keep
+/// the selected vault and its adjacent usage database intact.
+pub(crate) fn check_destination(
+    home: &Path,
+    path: &Path,
+    source: Option<&Path>,
+) -> crate::cli::Result<()> {
+    use crate::cli::invalid;
+    if source.is_none() && path.to_string_lossy().ends_with(js_space) {
+        return Err(invalid("Vault file name cannot end in whitespace"));
+    }
+    let target = destination(path);
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let reserved = matches!(
+        name,
+        "vault.path"
+            | "vault.passphrase"
+            | "passkeys.json"
+            | "rust.lock"
+            | "config.json"
+            | "tokens.enc"
+            | "daemon.json"
+            | "token"
+            | "update-check.json"
+            | "update.lock"
+    );
+    if reserved && target == destination(&home.join(name)) {
+        return Err(invalid(
+            "This file is used by Agentio. Choose another destination",
+        ));
+    }
+    if let Some(source) = source {
+        let vault = destination(source);
+        if target == vault || source.canonicalize().is_ok_and(|p| p == target) {
+            return Err(invalid(
+                "Cannot export over the active vault. Choose another destination",
+            ));
+        }
+        if vault.parent() != target.parent() {
+            return Ok(());
+        }
+    }
+    if matches!(
+        name,
+        "usage.db" | "usage.db-wal" | "usage.db-shm" | "usage.db-journal"
+    ) {
+        return Err(invalid(
+            "This file is used for vault usage. Choose another destination",
+        ));
+    }
+    Ok(())
+}
+
 pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Result<()> {
     use crate::cli::*;
     let key = match a.get("key").filter(|s| !s.is_empty()) {
@@ -511,7 +581,9 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
         None => Zeroizing::new(crypto::random_key()),
     };
     // Take a consistent snapshot, releasing the writer lock before the picker.
-    let mut data = crate::store::Store::open(home, a)?.snapshot();
+    let store = crate::store::Store::open(home.clone(), a)?;
+    let source = store.path.clone();
+    let mut data = store.snapshot();
     let mut entries = vec![];
     let Value::Object(mut services) = data["config"]["profiles"].take() else {
         return Err(config("Malformed profiles"));
@@ -573,6 +645,16 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
     let file = a.get("file").filter(|s| !s.is_empty());
     if let Some(file) = file {
         let dest = transfer_path(file)?;
+        // The owner could switch vaults while the profile picker was open.
+        let _lock = crate::store::writer_lock(&home)?;
+        if crate::store::selected_path(&home)?
+            .as_deref()
+            .map(Path::new)
+            != Some(&source)
+        {
+            return Err(config("Vault changed while waiting for input"));
+        }
+        check_destination(&home, &dest, Some(&source))?;
         crate::store::private_in_existing_dir(&dest, encrypted.as_bytes(), false)
             .map_err(|err| paths::file_error(&dest, "open", err))?;
         eprintln!("Exported {count} {noun} to {}", dest.display());

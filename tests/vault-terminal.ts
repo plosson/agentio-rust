@@ -1,11 +1,11 @@
 import {strict as assert} from "node:assert";
-import {existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync} from "node:fs";
+import {copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync} from "node:fs";
 import {decryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const root=mkdtempSync("/tmp/vault-terminal-");
 const rust="./target/release/agentio",bun="bun ../src/index.ts";
 const phrase="four synthetic words for tests",next="second synthetic passphrase value";
-type Step=[string,string];
+type Step=[string,string,(()=>void)?];
 async function run(binary:string){
   const home=root+(binary===rust?"/rust":"/bun");
   const config=home+"/config";
@@ -33,7 +33,8 @@ async function run(binary:string){
         transcript+=decoder.decode(part,{stream:true});
         const clean=transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
         if(index<steps.length&&clean.includes(steps[index][0],cursor)){
-          const [,keys]=steps[index++];
+          const [,keys,beforeInput]=steps[index++];
+          beforeInput?.();
           await Bun.sleep(100);
           cursor=clean.length;
           child.stdin.write(keys);child.stdin.flush();
@@ -175,6 +176,19 @@ async function run(binary:string){
   const exported=await read(home+"/export",key);
   assert.deepEqual(exported.config.profiles.secrets,[{name:"two",readOnly:true}]);
   assert.deepEqual(Object.keys(exported.credentials.secrets),["two"]);
+  if(binary===rust){
+    // Select the proposed output as the live vault while the picker is
+    // waiting. The export must not replace it or print a transfer key.
+    const dest=home+"/other.enc",source=pointer(),before=readFileSync(source);
+    copyFileSync(source,dest);
+    const changed=await tty("export --file "+dest+" --key "+key,[
+      ["What would you like to export?","\r",()=>cli("vault","set",dest,"--passphrase",phrase)]
+    ],false);
+    assert.match(changed.diagnostics,/Vault changed while waiting for input/);
+    assert(!changed.transcript.includes("AGENTIO_KEY="));
+    assert.equal(pointer(),dest);
+    assert(before.equals(readFileSync(source))&&before.equals(readFileSync(dest)));
+  }
   console.log(binary,"terminal path, retries, masked editing, cancellation, rotation, set, reset and selective export passed");
 }
 try{await run(bun);await run(rust)}finally{rmSync(root,{recursive:true,force:true})}

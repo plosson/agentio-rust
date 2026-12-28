@@ -644,6 +644,8 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 
 ### Known differences and verification limits
 
+- Rust rejects vault destinations that collide with Agentio’s configuration files or the usage database beside the vault. A vault filename cannot end in whitespace because the shared pointer format trims it. Use a separate file for `vault export`. The CLI stops if you select a different vault while the export picker is open.
+
 - Rust rejects HTTPS redirects to plain HTTP. In the Revolut receipt fixture, Bun followed this downgrade. Use HTTPS for the entire download chain.
 - At the `vault reset` prompt, Rust requires exactly `y` or `yes` (case-insensitive) to confirm deletion. Bun also accepts longer answers beginning with `y`. Press Ctrl+C to cancel.
 - When a stored MCP service is present at daemon startup, the pinned Bun hub includes its command and display name in public MCP instructions, even while locked. Rust keeps both names private. The owner can see the service in the unlocked dashboard.
