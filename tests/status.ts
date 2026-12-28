@@ -36,6 +36,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
   }
   if(path==="/v1/profiles"){
+    if(mode.startsWith("diagnostic:"))return Response.json(JSON.parse(mode.slice(11)),{status:503});
     if(mode.startsWith("listing-"))return failure(mode.slice(8),401);
     if(mode==="object")return Response.json({profiles:{legacy:[]}});
     if(mode==="string")return Response.json({profiles:"legacy"});
@@ -64,6 +65,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(mode==="slow" && path.endsWith("/credentials"))await Bun.sleep(300);
   if(path==="/v1/profiles/secrets/last/credentials" && mode){
+    if(mode.startsWith("credential:"))return Response.json(JSON.parse(mode.slice(11)),{status:403});
     if(mode==="no-store")return Response.json({code:"NOT_FOUND",error:"No credentials stored for secrets/last"},{status:404});
     return failure(mode==="slow"?"AUTH_FAILED":mode,403);
   }
@@ -110,6 +112,30 @@ try{
     });
   `],{env});
   assert.equal(seed.exitCode,0,seed.stderr.toString());
+  // The hub's message and its suggested fix are independent fields. Either
+  // can contain multiple lines, including a literal "Suggestion:" heading.
+  for(const body of [
+    {error:"",suggestion:"Retry later"},
+    {error:"Service busy  \n",suggestion:"Retry later  "},
+    {error:"Offline\nSuggestion: from proxy"},
+    {error:"Busy\nSuggestion: from proxy",suggestion:"Retry\nSuggestion: from hub"},
+    {code:"AUTH_FAILED",error:"Rejected\nSuggestion: from proxy"},
+    {error:"Offline",suggestion:["wait","retry"]},
+  ]){
+    mode="diagnostic:"+JSON.stringify(body);
+    for(const args of [["status"],["status","--json"],["doctor"]]){
+      await compare([],{AGENTIO_TOKEN:token},args);
+      assert.deepEqual(calls,["GET /v1/profiles"]);
+    }
+  }
+  for(const code of ["AUTH_FAILED","PERMISSION_DENIED","NOT_FOUND","TOKEN_EXPIRED"]){
+    mode="credential:"+JSON.stringify({code,error:"Rejected\nSuggestion: from proxy",suggestion:"Retry"});
+    for(const flags of [[],["--json"]]){
+      await compare(flags,{AGENTIO_TOKEN:token});
+      assert.deepEqual(calls,["GET /v1/profiles","POST /v1/profiles/secrets/ok/credentials",
+        "POST /v1/profiles/secrets/last/credentials"]);
+    }
+  }
   for(const flags of [[],["--json"],["--no-test"],["--no-test","--json"]]){
     mode="local metadata";await compare(flags,{});
     mode="locked";await compare(flags,{AGENTIO_PASSPHRASE:"wrong"});

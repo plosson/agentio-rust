@@ -42,7 +42,7 @@ pub fn run(
         Ok(())
     };
     run().map_err(|e| {
-        if e.0 == "OUTPUT_FAILED" {
+        if matches!(e.0, "OUTPUT_FAILED" | "STATUS_FAILED") {
             return e;
         }
         Error(
@@ -84,10 +84,13 @@ pub fn remote(
     Ok(())
 }
 fn failure(err: Error) -> Value {
-    let message = if err.0 == "TOKEN_EXPIRED" {
+    failure_detail(err.0, err.message())
+}
+fn failure_detail(code: &str, detail: &str) -> Value {
+    let message = if code == "TOKEN_EXPIRED" {
         "refresh token rejected, re-authenticate"
     } else {
-        err.message()
+        detail
     };
     json!({"valid":false,"error":message})
 }
@@ -169,7 +172,11 @@ fn check_profile(
                     .ok_or_else(|| crate::plugins::no_credentials(id, name))?;
                 return crate::external::check(cat, id, name, grant.json.get(), false);
             }
-            return validate(&hub.strict_credentials(id, name, a)?["credentials"], false);
+            return match hub.strict_credentials(id, name, a) {
+                Ok(grant) => validate(&grant["credentials"], false),
+                Err(e) if session_failure(e.code) => Err(Error("STATUS_FAILED", e.detail)),
+                Err(e) => Ok(failure_detail(e.code, &e.detail)),
+            };
         }
         Source::Local(snapshot) => snapshot,
     };
@@ -507,25 +514,23 @@ pub(crate) fn retry(result: &Value) -> bool {
         result["valid"] != true && !crate::google::text(result, "error").contains("re-authenticate")
     })
 }
+fn session_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "AUTH_FAILED"
+            | "NETWORK_ERROR"
+            | "CONFIG_ERROR"
+            | "RATE_LIMITED"
+            | "VAULT_LOCKED"
+            | "VAULT_NOT_CONFIGURED"
+            | "VAULT_CORRUPT"
+    )
+}
 pub(crate) fn checked(result: Result<Value>) -> Result<Value> {
-    Ok(match result {
-        Ok(result) => result,
-        Err(err)
-            if matches!(
-                err.0,
-                "AUTH_FAILED"
-                    | "NETWORK_ERROR"
-                    | "CONFIG_ERROR"
-                    | "RATE_LIMITED"
-                    | "VAULT_LOCKED"
-                    | "VAULT_NOT_CONFIGURED"
-                    | "VAULT_CORRUPT"
-            ) =>
-        {
-            return Err(err);
-        }
-        Err(err) => failure(err),
-    })
+    match result {
+        Err(err) if err.0 != "STATUS_FAILED" && !session_failure(err.0) => Ok(failure(err)),
+        other => other,
+    }
 }
 pub(crate) fn row(entry: &Value) -> Value {
     let mut row = json!({});

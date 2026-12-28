@@ -145,6 +145,18 @@ try{
     }
     assert.equal(output.split("[redacted]").length-1,2,route);
   }
+  // Reports use separate fields. Redact both before rendering the doctor
+  // fix or returning just the status message.
+  target="GET /v1/profiles";
+  reply={error:"Unavailable\nSuggestion: "+token(base),suggestion:["Remove",token(base)]};
+  for(const args of [["doctor"],["status","--json"]]){
+    const report=await run(args);
+    assert.equal(report.status,1);
+    assert.deepEqual(report.calls,[target]);
+    assert(![report.out,report.err].some(s=>s.includes("private-fixture")));
+    if(args[0]==="doctor")assert.match(report.out,/— \[redacted\]\n    fix: \[redacted\]\n$/);
+    else assert.equal(report.err,"Error: [redacted]\n");
+  }
   // An error quoting the last item in a large import is still private.
   target="PUT /v1/profiles/secrets/demo";
   const file=home+"/batch.env";
@@ -156,5 +168,5 @@ try{
   assert(!result.err.includes(secret));
   assert.match(result.err,/\[redacted\]/);
   assert.match(result.err,/Review permissions/);
-  console.log(count+" hub response comparisons, 9 redaction checks and large secret import passed");
+  console.log(count+" hub response comparisons, 11 redaction checks and large secret import passed");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

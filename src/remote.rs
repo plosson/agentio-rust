@@ -125,7 +125,7 @@ pub struct Hub {
     pub(crate) token: Zeroizing<String>,
     source: &'static str,
     agent: ureq::Agent,
-    listing: std::sync::OnceLock<Result<Value>>,
+    listing: std::sync::OnceLock<HubResult<Value>>,
     catalog: std::sync::OnceLock<Result<crate::mcp::RemoteCatalog>>,
 }
 /// The CLI pre-action hook uses the leaf and its immediate parent, including
@@ -202,9 +202,12 @@ impl Hub {
     // A Hub belongs to one CLI invocation. Dynamic registration, command
     // validation and dispatch all see the same listing or the same failure.
     pub(crate) fn listing(&self) -> Result<&Value> {
+        self.listing_report().map_err(Into::into)
+    }
+    fn listing_report(&self) -> HubResult<&Value> {
         self.listing
             .get_or_init(|| {
-                self.get_fields(
+                self.fields_report(
                     "/v1/profiles",
                     Object(&[
                         (
@@ -226,7 +229,7 @@ impl Hub {
                 )
             })
             .as_ref()
-            .map_err(|e| Error(e.0, e.1.clone()))
+            .map_err(Clone::clone)
     }
     /// Unlike best-effort command discovery, an explicit MCP inventory
     /// must distinguish an unreadable hub response from an empty catalog.
@@ -284,8 +287,13 @@ impl Hub {
         hub_json(res.body_mut())
     }
     pub(crate) fn get_fields(&self, path: &str, shape: Shape) -> Result<Value> {
-        let mut res = self.http().fetch("GET", path, None, None, HUB_TIMEOUT)?;
-        hub_fields(res.body_mut(), shape)
+        Ok(self.fields_report(path, shape)?)
+    }
+    fn fields_report(&self, path: &str, shape: Shape) -> HubResult<Value> {
+        let mut res = self
+            .http()
+            .fetch_report("GET", path, None, None, HUB_TIMEOUT)?;
+        Ok(hub_fields(res.body_mut(), shape)?)
     }
     fn http(&self) -> HubHttp<'_> {
         HubHttp {
@@ -300,10 +308,11 @@ impl Hub {
         &self,
         path: &str,
         a: &Args,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
-        self.http().fetch("POST", path, None, Some(a), HUB_TIMEOUT)
+    ) -> HubResult<ureq::http::Response<ureq::Body>> {
+        self.http()
+            .fetch_report("POST", path, None, Some(a), HUB_TIMEOUT)
     }
-    fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
+    fn request_credentials(&self, path: &str, a: &Args) -> HubResult<Value> {
         let mut res = self.credential_response(path, a)?;
         let answer = hub_fields(
             res.body_mut(),
@@ -313,17 +322,18 @@ impl Hub {
         // envelope can report that no grant is stored. Preserve the CLI
         // diagnostic emitted by Bun when accessing the missing envelope.
         if answer.is_null() {
-            return Err(invalid_envelope());
+            return Err(invalid_envelope().into());
         }
         Ok(answer)
     }
     pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
-        self.request_credentials(&format!("{}/credentials", route(svc, id)), a)
+        Ok(self.request_credentials(&format!("{}/credentials", route(svc, id)), a)?)
     }
-    pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
-        self.strict_read(svc, id, self.credentials(svc, id, a))?
+    pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> HubResult<Value> {
+        let response = self.request_credentials(&format!("{}/credentials", route(svc, id)), a);
+        self.strict_read(svc, id, response)?
             .filter(|reply| vault::credential_present(&reply["credentials"]))
-            .ok_or_else(|| crate::plugins::no_credentials(svc, id))
+            .ok_or_else(|| crate::plugins::no_credentials(svc, id).into())
     }
     pub(crate) fn sdk_credentials(
         &self,
@@ -350,18 +360,18 @@ impl Hub {
     }
     // A profile may exist before its first sign-in. Only an explicit
     // "No credentials stored" response can turn a 404 into an empty grant.
-    fn strict_read<T>(&self, svc: &str, id: &str, response: Result<T>) -> Result<Option<T>> {
+    fn strict_read<T>(&self, svc: &str, id: &str, response: HubResult<T>) -> HubResult<Option<T>> {
         match response {
-            Err(Error("NOT_FOUND", reason)) if reason.starts_with("No credentials stored") => {
-                Ok(None)
+            Err(mut e) if e.code == "NOT_FOUND" => {
+                if e.detail.starts_with("No credentials stored") {
+                    return Ok(None);
+                }
+                e.detail = format!(
+                    "The vault hub at {} cannot hand out {svc}/{id}: {}",
+                    self.url, e.detail
+                );
+                Err(e)
             }
-            Err(Error("NOT_FOUND", reason)) => Err(Error(
-                "NOT_FOUND",
-                format!(
-                    "The vault hub at {} cannot hand out {svc}/{id}: {reason}",
-                    self.url
-                ),
-            )),
             Err(error) => Err(error),
             Ok(value) => Ok(Some(value)),
         }
@@ -516,18 +526,22 @@ impl Hub {
             return Ok(());
         }
         let (listing, rows) = match self
-            .listing()
-            .and_then(|listing| profile_rows(listing, &path).map(|rows| (listing, rows)))
+            .listing_report()
+            .and_then(|listing| Ok((listing, profile_rows(listing, &path)?)))
         {
             Err(e) if path == ["doctor"] => {
-                println!(
-                    "✗ Hub                — {}",
-                    e.1.strip_suffix("\nSuggestion: ")
-                        .unwrap_or(&e.1)
-                        .replace("\nSuggestion: ", "\n    fix: ")
-                );
+                let mut line = "✗ Hub".to_owned();
+                if !e.detail.is_empty() {
+                    line.push_str("                — ");
+                    line.push_str(&e.detail);
+                }
+                println!("{}", line.trim_end_matches(js_space));
+                if let Some(fix) = e.fix.filter(|s| !s.is_empty()) {
+                    println!("    fix: {fix}");
+                }
                 std::process::exit(1)
             }
+            Err(e) if path == ["status"] => return Err(Error("STATUS_FAILED", e.detail)),
             result => result?,
         };
         let mut data = json!({"config":{"profiles":{}},"credentials":{}});
@@ -739,6 +753,16 @@ impl HubHttp<'_> {
         usage: Option<&Args>,
         timeout: Duration,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        Ok(self.fetch_report(method, path, body, usage, timeout)?)
+    }
+    fn fetch_report(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        usage: Option<&Args>,
+        timeout: Duration,
+    ) -> HubResult<ureq::http::Response<ureq::Body>> {
         let base = self.base;
         let offline = |reason: &str| {
             Error(
@@ -958,6 +982,40 @@ fn hub_diagnostic(message: String, token: Option<&str>, body: Option<&Value>) ->
 }
 
 /// Leave successful bodies untouched so session media can stream directly to disk.
+// Keep the two hub fields separate until the caller chooses how to render
+// them. Either can contain a literal line beginning with "Suggestion:".
+pub(crate) type HubResult<T> = std::result::Result<T, HubFailure>;
+
+#[derive(Clone)]
+pub(crate) struct HubFailure {
+    pub code: &'static str,
+    pub detail: String,
+    fix: Option<String>,
+}
+
+impl From<Error> for HubFailure {
+    fn from(error: Error) -> Self {
+        let (detail, fix) = Error::split_suggestion(&error.1)
+            .map_or((error.1.as_str(), None), |(m, s)| (m, Some(s.to_owned())));
+        Self {
+            code: error.0,
+            detail: detail.to_owned(),
+            fix,
+        }
+    }
+}
+
+impl From<HubFailure> for Error {
+    fn from(e: HubFailure) -> Self {
+        let mut detail = e.detail;
+        if let Some(fix) = e.fix {
+            detail.push_str("\nSuggestion: ");
+            detail.push_str(&fix);
+        }
+        Error(e.code, detail)
+    }
+}
+
 fn check_response(
     base: &str,
     method: &str,
@@ -965,7 +1023,7 @@ fn check_response(
     res: &mut ureq::http::Response<ureq::Body>,
     token: Option<&str>,
     body: Option<&Value>,
-) -> Result<()> {
+) -> HubResult<()> {
     if !res.status().is_success() {
         let status = res.status().as_u16();
         // A truncated or malformed diagnostic falls back to HTTP status.
@@ -1019,7 +1077,7 @@ fn check_response(
         {
             return Err(config(format!(
                 "The vault hub at {base} cannot change MCP servers from another machine\nSuggestion: Update the hub, or run the command on the hub host"
-            )));
+            )).into());
         }
         if code == "NOT_FOUND"
             && method == "PUT"
@@ -1031,36 +1089,33 @@ fn check_response(
             let service = percent_encoding::percent_decode_str(service).decode_utf8_lossy();
             return Err(config(format!(
                 "The vault hub at {base} does not know the service \"{service}\"\nSuggestion: The hub is running an older agentio. Update it, or unset the hub token to store this profile in the local vault."
-            )));
+            )).into());
         }
-        return Err(match code {
-            "AUTH_FAILED" => Error(
+        let (code, detail, fix) = match code {
+            "AUTH_FAILED" => (
                 code,
-                format!(
-                    "The vault hub rejected this token: {detail}\nSuggestion: Get a new token from the hub admin UI, or `agentio key create` on the hub host"
-                ),
+                format!("The vault hub rejected this token: {detail}"),
+                Some("Get a new token from the hub admin UI, or `agentio key create` on the hub host".into()),
             ),
-            "TOKEN_EXPIRED" => Error(
+            "TOKEN_EXPIRED" => (
                 code,
-                format!(
-                    "Re-authentication is needed on the vault host: {detail}\nSuggestion: Reauth the profile on the hub host, then retry"
-                ),
+                format!("Re-authentication is needed on the vault host: {detail}"),
+                Some("Reauth the profile on the hub host, then retry".into()),
             ),
-            "VAULT_LOCKED" => config(format!(
-                "The vault is locked on the hub\nSuggestion: Unlock it at {}/ui",
-                base
-            )),
-            _ => Error(
+            "VAULT_LOCKED" => (
+                "CONFIG_ERROR",
+                "The vault is locked on the hub".into(),
+                Some(format!("Unlock it at {base}/ui")),
+            ),
+            _ => (
                 code,
-                match answer["suggestion"].as_str() {
-                    Some(s) => format!(
-                        "{detail}\nSuggestion: {}",
-                        hub_diagnostic(s.to_owned(), token, body)
-                    ),
-                    None => detail,
-                },
+                detail,
+                answer.get("suggestion")
+                    .filter(|s| s.is_string() || js_truthy(s))
+                    .map(|s| hub_diagnostic(js_label(s), token, body)),
             ),
-        });
+        };
+        return Err(HubFailure { code, detail, fix });
     }
     Ok(())
 }
