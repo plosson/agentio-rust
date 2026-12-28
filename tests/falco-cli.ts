@@ -2,7 +2,7 @@ import {falcoProfiles} from "./falco-profiles";
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/falco-"),token="xoxp-synthetic-falco";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic falco fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
 const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:{...process.env}});
@@ -82,12 +82,11 @@ const server=await falcoProvider(()=>mode,async req=>{
 async function run(args:string[],rust:boolean,input:string,remote:Record<string,string>={}){
  calls=[];sent=false;
  started=Promise.withResolvers<void>();release=Promise.withResolvers<void>();waited=false;
- const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
- ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,...remote,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const cmd=providerCli(rust,args,"falco::comparison::fixture","falco");
+ const child=Bun.spawn(cmd,{env:https?{...process.env,...remote}:{...process.env,...remote,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  release.resolve();
- const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ const stdout=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&!stdout.includes(token)&&!err.includes(token));
  // The Bun client starts the organization and customer reads concurrently.
  if(args[2]==="create"&&args[1]==="invoices")calls.sort((a,b)=>Number(a[1].includes("organizations/"))-Number(b[1].includes("organizations/")));
@@ -148,6 +147,10 @@ await falcoProfiles("billing",[
  [c,"create","--name","Acme",j],[c,"update","id","--email","b@x",j],
  [...create,j],[...create,"--credit-note",j],[...del,j],[...send,"--email","--peppol",j]
 ],(args,rust,remote)=>run(args,rust,"",remote));
+if(https){
+ server.stop();rmSync(home,{recursive:true,force:true});
+ process.exit(0);
+}
 // A copied document must use the same VAT basis for the source unit
 // price, computed totals and serialized flag.
 const billing=(document={},org={},customer?:object)=>"billing:"+JSON.stringify({document,org,customer});

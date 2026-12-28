@@ -1,3 +1,4 @@
+import {https} from "./provider-https";
 import {strict as assert} from "node:assert";
 import {existsSync} from "node:fs";
 import catalog from "../catalog.json";
@@ -9,6 +10,19 @@ type Client=(args:string[],rust:boolean,remote:Record<string,string>)=>Promise<R
 export async function falcoProfiles(group:"billing"|"documents",reads:string[][],writes:string[][],run:Client){
   const commands=catalog.docs.commands.filter(c=>c.group==="service"&&c.command.startsWith("agentio falco "))
     .map(c=>c.command).filter(c=>(c.includes(" peppol ")||c.endsWith(" invoices sync"))===(group==="documents"));
+  if(https){
+    const matched=new Set<string>();
+    for(const step of [...reads,...writes]){
+      const args=["falco",...step,"--profile",reads.includes(step)?"reader":"demo"];
+      const reference=await run(args,false,{}),actual=await run(args,true,{});
+      assert.deepEqual(actual,reference,args.join(" "));
+      assert.equal(actual.status,0,actual.err);
+      assert(actual.calls.length&&actual.calls.every(c=>c[3]));
+      matched.add("agentio falco "+step.slice(0,2).join(" "));
+    }
+    assert.deepEqual(matched,new Set(commands));
+    console.log("Matched",commands.length,"Falco",group,"commands locally");
+  }
   let count=0;
   for(const daemon of [["bun","../src/index.ts"],["./target/release/agentio"]]){
     const matched=new Set<string>();

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import sodium from "libsodium-wrappers";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 await sodium.ready;
 const home=mkdtempSync("/tmp/github-vault-"),phrase="temporary vault test phrase";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
@@ -19,7 +19,7 @@ const badKeys:Record<string,unknown>={
   "invalid-start":{key:"???"},"trailing-input":{key:"AA==!"},"second-key":{key:"not-base64"}
 };
 let badKey="";
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const path=new URL(req.url).pathname;
   calls.push(req.method+" "+path);
   if(path==="/v1/profiles")return Response.json({profiles:profiles.map(p=>({...p,service:"github",hasCredentials:true}))});
@@ -55,6 +55,7 @@ try{
   const vault=readFileSync(home+"/vault.path","utf8").trim();
   let count=0,hubChecks=0;
   for(const mode of ["success","reader","missing","invalid","denied","ambiguous","named","cut-public","cut-first","cut-denied","cut-second",...Object.keys(badKeys)]){
+    if(https&&mode.startsWith("cut-"))continue;
     badKey=Object.hasOwn(badKeys,mode)?mode:"";
     cutoff=mode.startsWith("cut-")?mode:"";
     readOnly=mode==="reader";deny=mode==="denied";
@@ -78,12 +79,11 @@ try{
         calls=[];key="";exported=undefined;
         if(!hub)writeFileSync(vault,seed);
         const client=hub?clientEnv(hub,native?"rust":"bun",restricted):{AGENTIO_TOKEN:remote?token:""};
-        const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
-          ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
-        const child=Bun.spawn(cmd,{env:{...env,...client,GH_ARGS:JSON.stringify(args),
+        const cmd=providerCli(native,args,"github::comparison::signin_cli","github-signin");
+        const child=Bun.spawn(cmd,{env:https?{...env,...client}:{...env,...client,GH_ARGS:JSON.stringify(args),
           GH_HUB_FIXTURE:hub?.origin??server.url.origin,GH_FIXTURE:cutoff?broken.origin:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:10000});
         const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
-        const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+        const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
         for(const secret of [client.AGENTIO_TOKEN,token,credentials.accessToken,"synthetic-vault-value",key])
           if(secret)assert(!(out+err).includes(secret));
         if(success&&op==="install"&&!remote)assert.equal(exported,JSON.stringify(data));

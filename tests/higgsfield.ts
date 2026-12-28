@@ -5,7 +5,7 @@ import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync,mkdirSync} from "node:fs";
 import {createHash} from "node:crypto";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/hf-"),key="fixture:syntheticSecret",dest=home+"/download";
 const calls:any[]=[];
 let mode="",count=0,id="",ticket=0,poll=0,submission=0;
@@ -35,7 +35,7 @@ const broken=await interruptedProvider(async req=>{
   if(phase==="retry"&&submission===1)return {status:429,data:{detail:"busy"},complete:true};
   return {status:Number(code),data:{request_id:id,status:"completed",detail:"partial",usd:0.25},chunked:framing==="chunked"};
 });
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const {u,path,storage}=await capture(req);
   const json=(data:any,status=200)=>Response.json(data,{status,headers:{"retry-after":"0"}});
   if(mode.startsWith("apiMove")&&!storage&&!u.pathname.startsWith("/moved/")){
@@ -109,13 +109,16 @@ async function run(args:string[],input:string|Buffer,rust:boolean){
   rmSync(dest,{recursive:true,force:true});mkdirSync(dest);
   if(mode==="exists")writeFileSync(dest+"/job-2.png","original");
   const side=rust?"rust":"bun";
-  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","higgsfield::fixture","--ignored","--nocapture"]:
-    ["bun","--preload","./tests/higgsfield-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env(side),HF_CASE:JSON.stringify(args),HF_TEST_ORIGIN:mode.startsWith("broken-")?broken.origin:server.url.origin},
-    stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
+  const cmd=providerCli(rust,args,"higgsfield::fixture","higgsfield");
+  // Production polling starts at 2s and backs off to 10s plus jitter.
+  // The ten-poll recovery case can take over a minute per client.
+  const timeout=https&&args.includes("--follow")?90000:15000;
+  const child=Bun.spawn(cmd,{env:https?env(side):{...env(side),HF_CASE:JSON.stringify(args),HF_TEST_ORIGIN:mode.startsWith("broken-")?broken.origin:server.url.origin},
+    stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   if(remote)for(const token of [remote.token,remote.restricted])assert(!(text+err).includes(token));
-  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+  assert.equal(child.signalCode,null,"Higgsfield subprocess interrupted");
+  const out=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(key)&&!err.includes(key),err);
   assert(new Set(ids).size<=1);
   if(submission)assert.equal(ids.length,submission*(mode.startsWith("apiMove")?2:1));
@@ -177,7 +180,7 @@ await compare([...estimate,"--arg","a[]=one","--arg","b=true","--arg","c=001","-
 const first=home+"/Z.PNG",second=home+"/a.jpg";
 writeFileSync(first,"fixture one");writeFileSync(second,"fixture two");
 await compare([...estimate,"--arg","z="+first,"--arg","a="+second,"--arg",'nested={"source":"~/Z.PNG"}',"--arg","other=https://example.invalid/p.png","--json"]);
-for(const framing of ["length","chunked"]){
+if(!https)for(const framing of ["length","chunked"]){
   for(const [args,status] of [
     [submit,200],[submit,503],[estimate,422],[["status","job","--follow"],429],
     [["fetch","job","--wait","-o",dest],200],[["cancel","job"],200],
@@ -188,7 +191,7 @@ for(const framing of ["length","chunked"]){
 }
 // Both clients stop at the interrupted file. The Rust writer keeps its
 // temporary file private and never installs incomplete downloads.
-for(const flags of [[],["--json"]]){
+if(!https)for(const flags of [[],["--json"]]){
   for(const framing of ["length","chunked"]){
     mode="broken-storage-200-"+framing;
     const cmd=["higgsfield","fetch","job","-o",dest,...flags,"--profile","demo"];

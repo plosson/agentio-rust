@@ -6,7 +6,9 @@ for flags in /sys/class/net/*/flags; do
     test "$(( $(cat "$flags") & 1 ))" = 0
 done
 hosts=api.spotify.com
-if [ "${1:-}" = slack ]; then
+if [ "${1:-}" = provider ]; then
+    hosts=$(sh tests/provider-hosts.sh "$2")
+elif [ "${1:-}" = slack ]; then
     hosts="slack.com files.slack.com hooks.slack.com cdn.example.test"
 elif [ "${1:-}" = dropbox ]; then
     hosts="api.dropboxapi.com content.dropboxapi.com"
@@ -34,7 +36,10 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 echo "subjectAltName=$san" > "$dir/server.ext"
 openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
     -CAcreateserial -days 1 -extfile "$dir/server.ext" -out "$dir/server.pem"
-if [ "${1:-}" = slack ]; then
+if [ "${1:-}" = provider ]; then
+    bun "tests/$2.ts" --https
+    exit
+elif [ "${1:-}" = slack ]; then
     bun tests/slack.ts --hubs --https
     exit
 elif [ "${1:-}" = dropbox ]; then

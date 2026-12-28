@@ -65,6 +65,14 @@ docker run --network none --rm --add-host slack.com:127.0.0.1 --add-host files.s
   "$image_prefix:dev" sh tests/private-ca.sh slack
 docker run --network none --rm --add-host api.dropboxapi.com:127.0.0.1 --add-host content.dropboxapi.com:127.0.0.1 \
   "$image_prefix:dev" sh tests/private-ca.sh dropbox
+(
+  for suite in jev picsi higgsfield atlassian-auth github-vault falco-cli falco-peppol artifact-cli revolut-cli; do
+    set -- --network none --rm
+    hosts=$(sh tests/provider-hosts.sh "$suite")
+    for host in $hosts; do set -- "$@" --add-host "$host:127.0.0.1"; done
+    docker run "$@" "$image_prefix:dev" sh tests/private-ca.sh provider "$suite"
+  done
+)
 run_dev bun tests/ask-setup.ts
 run_dev bun tests/native-prompts.ts
 run_dev bun tests/ask-tools.ts

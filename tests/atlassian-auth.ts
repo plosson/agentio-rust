@@ -1,3 +1,4 @@
+import {https,listener,providerCli} from "./provider-https";
 import catalog from "../catalog.json";
 import {metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
@@ -22,9 +23,13 @@ const {ConfluenceClient}=await import("../../src/plugins/confluence/client");
 let mode="",count=0;
 const sites=[{name:"Team",url:"https://team.example.org",id:"a"},{name:"Second",url:"https://second.example.org",id:"b"}];
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
   const u=new URL(req.url);
+  if(https)assert.equal(u.hostname,u.pathname==="/oauth/token"?"auth.atlassian.com":"api.atlassian.com");
   const grant=["POST","PUT"].includes(req.method)?await req.json():null;
+  if(https&&u.pathname==="/oauth/token"){
+    assert(grant?.client_id===app.clientId&&grant.client_secret===app.clientSecret,"Missing synthetic OAuth app");
+  }
   calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant,req.headers.get("accept"),req.headers.get("content-type")]);
   if(mode==="commands")return provider(u,req.method);
   if(mode.startsWith("move")&&!u.pathname.startsWith("/moved/"))return new Response(null,{status:307,headers:{location:"/moved"+u.pathname+u.search}});
@@ -84,7 +89,7 @@ const broken=await interruptedProvider(async req=>{
 });
 const origin=()=>mode.startsWith("cut:")?broken.origin:server.url.origin;
 const originalFetch=globalThis.fetch;
-globalThis.fetch=((input,init)=>{
+if(!https)globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
   assert.equal(u.origin,u.pathname==="/oauth/token"?"https://auth.atlassian.com":"https://api.atlassian.com");
   return originalFetch(origin()+u.pathname+u.search,init);
@@ -208,6 +213,7 @@ async function check(svc:string,op:string,scenario=""){
   }
   count++;
 }
+async function compareLifecycle(){
 for(const svc of ["jira","confluence"]){
   for(const mode of ["","short","string","omitted","none","multiple","reject","forbidden","tty"])await check(svc,"setup",mode);
   for(const mode of ["","retain","reject","none","multiple"])await check(svc,"renew",mode);
@@ -234,6 +240,8 @@ for(const service of ["jira","confluence"])for(const mode of ["no-body:204","no-
   for(const op of ["setup","renew"])await check(service,op,mode+":sites");
 }
 // Each command runs in a fresh process against the same encrypted vault.
+}
+if(!https)await compareLifecycle();
 const home=mkdtempSync("/tmp/atlassian-signin-"),phrase="temporary Atlassian fixture passphrase";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_ATLASSIAN_CLIENT_ID:app.clientId,AGENTIO_ATLASSIAN_CLIENT_SECRET:app.clientSecret,
@@ -320,7 +328,7 @@ try{
     }
     return {add,first,rejected,original,switched,second,current,interactive};
   }
-  for(const service of ["jira","confluence"]){
+  if(!https)for(const service of ["jira","confluence"]){
     const expected=await workflow(service,false);
     assert.deepEqual(await workflow(service,true),expected);
     count+=9;
@@ -331,7 +339,7 @@ try{
 }finally{rmSync(home,{recursive:true,force:true})}
 broken.stop();
 server.stop(true);
-console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");
+if(!https)console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");
 
 function provider(url:URL,method:string){
   const user={accountId:"acct:1",displayName:"Éloïse",active:true};
@@ -401,8 +409,10 @@ async function compareHubs(){
       const token=key.stdout.toString().trim();
       const results=[];
       async function invoke(args:string[],tty=false){
-        const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::signin_cli","--ignored","--nocapture"]:
-          ["bun","--preload","./tests/atlassian-signin-preload.ts","../src/index.ts",...args];
+        // Bun bundles its own desktop app. Substitute only the test app for renewals.
+        const cmd=https&&!native&&args[0]==="profile"?
+          ["bun","--preload","./tests/atlassian-test-app.ts","../src/index.ts",...args]:
+          providerCli(native,args,"atlassian::comparison::signin_cli","atlassian-signin");
         const client={...owner,HOME:dir+"/client",AGENTIO_HOME:dir+"/client",AGENTIO_PASSPHRASE:"",
           AGENTIO_TOKEN:token,ATL_ARGS:JSON.stringify(args),ATL_HUB_FIXTURE:url,TERM:"xterm"};
         calls.length=0;
@@ -417,7 +427,7 @@ async function compareHubs(){
         if(tty)assert(transcript.includes("Stored on the vault hub at "+url));
         const normalized=auth?stderr.replace(auth,"AUTH-URL"):stderr;
         return {code,auth:auth?authorization(auth):null,requests:calls.splice(0),
-          out:tty?"":native?stdout.split("BEGIN OUTPUT\n")[1]:stdout,err:normalized.replaceAll(url,"HUB")};
+          out:tty?"":native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout,err:normalized.replaceAll(url,"HUB")};
       }
       for(const id of services){
         let previous=credentials[id].demo;
@@ -475,6 +485,23 @@ async function compareHubs(){
       assert(!existsSync(dir+"/client/vault.path"));
       return results;
     },owner);
+  }
+  if(https){
+    mode="commands";
+    const dir=mkdtempSync(home+"/local-"),file=dir+"/vault.enc";
+    writeFileSync(file,seed,{mode:0o600});
+    writeFileSync(dir+"/vault.path",file);
+    async function local(cli:string[],args:string[]){
+      calls.length=0;
+      const child=Bun.spawn([...cli,...args,"--profile","writer"],{
+        env:{...env,HOME:dir,AGENTIO_HOME:dir},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
+      const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+      assert.equal(code,0,args.join(" ")+err);
+      assert(calls.length&&calls.every(call=>call[2]==="Bearer write-access"));
+      return {out,err,requests:calls.splice(0)};
+    }
+    for(const args of operations)assert.deepEqual(await local(rust,args),await local(bun,args),args.join(" "));
+    console.log("Matched",operations.length,"Jira and Confluence commands locally");
   }
   const expected=await exercise(bun,false);
   for(const daemon of [bun,rust])for(const native of [false,true]){

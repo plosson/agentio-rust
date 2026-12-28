@@ -4,7 +4,7 @@ import {relative} from "node:path";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,symlinkSync,truncateSync,readdirSync,statSync} from "node:fs";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/picsi-"),out=home+"/out.png",source=home+"/Source.JPEG",target=home+"/target.webp";
 const token="synthetic-picsi-session",ticket="synthetic-slot+/=";
 const bytes=Buffer.from([1,0,254,1,55]);
@@ -91,12 +91,12 @@ async function respond(req:Request):Promise<Response>{
  if(mode==="submit-busy")return Response.json({code:9031});
  if(mode==="race")writeFileSync(out,"existing");
  const outputs:Record<string,string>={inline:"data:image/png;base64,"+bytes.toString("base64"),invalid:"not an address",unsafe:"http://example.test/x",scheme:"data:text/plain;base64,QQ==",missing:""};
- const origin=mode.startsWith("broken-")?broken.origin:server.url.origin;
+ const origin=https?"https://cdn.example.test":mode.startsWith("broken-")?broken.origin:server.url.origin;
  const output=mode==="embedded"?"data:image/png;base64,"+resultBytes(inlineSize).toString("base64"):
    mode.startsWith("base64:")?"data:image/png;base64,"+mode.slice(7):outputs[mode]??origin+"/files/result";
  return Response.json({code:0,data:{output,extra:mode==="deep-result"?nestedMetadata:undefined,userInfo:mode==="no-credits"?{creditsAll:9}:account}});
 }
-const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:respond});
+const server=Bun.serve({...listener,fetch:respond});
 const broken=await interruptedProvider(async req=>{
  const data=await respond(req);
  const [,phase,framing]=mode.split("-");
@@ -104,7 +104,7 @@ const broken=await interruptedProvider(async req=>{
  return {status:data.status,data,complete,chunked:!complete&&framing==="chunked"};
 });
 let remote:RemoteProfile|undefined,restricted=false;
-const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic picsi password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_CHROME:home+"/absent-browser",PICSI_FIXTURE:mode.startsWith("broken-")?broken.origin:server.url.origin});
+const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic picsi password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_CHROME:home+"/absent-browser",PICSI_FIXTURE:https?undefined:mode.startsWith("broken-")?broken.origin:server.url.origin});
 for(const rust of [false,true]){
  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
  assert.equal(init.exitCode,0,init.stderr.toString());
@@ -113,12 +113,11 @@ async function run(args:string[],rust:boolean,input=""){
  calls.length=0;
  rmSync(out,{force:true});
  if(mode==="occupied")writeFileSync(out,"existing");
- const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::fixture","--ignored","--nocapture"]:
- ["bun","--preload","./tests/picsi-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...env(rust),...(remote?clientEnv(remote,rust?"rust":"bun",restricted):{}),PICSI_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const cmd=providerCli(rust,args,"picsi::comparison::fixture","picsi");
+ const child=Bun.spawn(cmd,{env:{...env(rust),...(remote?clientEnv(remote,rust?"rust":"bun",restricted):{}),PICSI_CASE:https?undefined:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  if(remote)for(const grant of [remote.token,remote.restricted])assert(!(text+err).includes(grant));
- const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ const stdout=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![token,ticket].some(s=>stdout.includes(s)||err.includes(s)),"credential exposed");
  assert(!readdirSync(home).some(p=>p.startsWith(".tmp")),"leaked temporary file");
  let saved=null;
@@ -166,13 +165,13 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  count++;
 }
 const setup=["profile","add","--token",token];
-await compare(["profile","add"],"",false,"missing-browser");
+if(!https)await compare(["profile","add"],"",false,"missing-browser");
 await compare(setup,"deep",true,"nested");
 await compare(["profile","remove"],"",true,"nested");
 await compare(setup);
 // A failed renewal must point back to the existing profile, even on a
 // headless machine. Never suggest creating a second default profile.
-{
+if(!https){
  const args=["profile","reauth","picsi","demo"];
  const vault=env(true).AGENTIO_HOME+"/vault.enc",before=readFileSync(vault);
  const child=Bun.spawnSync([process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::signin_cli","--ignored","--nocapture"],{
@@ -221,8 +220,7 @@ async function browser(fromPath=false){
  assert.deepEqual(calls,[["/user/info","GET"]]);
  assert.equal((await run(["picsi","profile","remove","--profile","browser"],true)).status,0);
 }
-await browser();
-await browser(true);
+if(!https){await browser();await browser(true);}
 
 // Exiting the sign-in window must interrupt even a partially typed secret.
 async function closeWindow(){
@@ -245,7 +243,7 @@ sleep 0.3
  assert(profile.includes("/agentio-picsi-signin-")&&!existsSync(profile));
  assert.deepEqual(calls,[]);
 }
-await closeWindow();
+if(!https)await closeWindow();
 
 // Verify terminal state in the same PTY after both success and Ctrl-C.
 async function terminal(cancel:boolean){
@@ -288,8 +286,7 @@ async function terminal(cancel:boolean){
  assert.deepEqual(calls,cancel?[]:[["/user/info","GET"]]);
  if(!cancel)assert.equal((await run(["picsi","profile","remove","--profile","tty"],true)).status,0);
 }
-await terminal(true);
-await terminal(false);
+if(!https){await terminal(true);await terminal(false);}
 await compare(["profile","add","--token=true"],"literal",true,"literal");
 await compare(["profile","remove"],"",true,"literal");
 
@@ -313,7 +310,7 @@ assert.equal(denied.status,5);
 assert.equal(JSON.parse(denied.stdout).message,"Picsi: rejected [redacted]");
 assert.equal(denied.saved,null);
 await compare(swap);
-for(const framing of ["length","chunked"]){
+if(!https)for(const framing of ["length","chunked"]){
  await compare([...swap,"--json"],"broken-result-"+framing+"-large",false);
  for(const phase of ["info","token","image","result"]){
    await compare([...(phase==="info"?["account"]:swap),"--json"],"broken-"+phase+"-"+framing,false);

@@ -5,7 +5,7 @@ import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readdirSync,readFileSync} from "node:fs";
 import {generateKeyPairSync,verify} from "node:crypto";
 import {transaction,expense,cp,draft,link} from "./revolut-data";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/revolut-"),dir=home+"/receipts",pem=home+"/synthetic.pem";
 const {privateKey,publicKey}=generateKeyPairSync("rsa",{modulusLength:2048});
 writeFileSync(pem,privateKey.export({format:"pem",type:"pkcs8"}));
@@ -16,17 +16,25 @@ const accounts=[{id:"a",name:"Team",state:"active",balance:1.125,currency:"EUR"}
 let mode="",count=0,failures=0;
 const calls:any[]=[];
 let foreignCalls=0;
-const foreign=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const foreign=Bun.serve({...listener,port:0,async fetch(req){
  foreignCalls++;
  calls.push(["foreign",req.method,req.headers.get("authorization")!==null,await req.text()]);
  return new Response(new Uint8Array([0,5,255,1]),{headers:{"Content-Type":"application/pdf"}});
 }});
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
- const u=new URL(req.url),path=u.pathname.replace(/^\/(sandbox|production)\/api\/1\.0/,"");
+let downgraded=0;
+const downgrade=https?Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
+ downgraded++;
+ return new Response("unexpected");
+}}):undefined;
+const server=Bun.serve({...listener,async fetch(req){
+ const u=new URL(req.url);
+ if(https)assert(["sandbox-b2b.revolut.com","b2b.revolut.com"].includes(u.hostname));
+ const route=https?(u.hostname==="sandbox-b2b.revolut.com"?"/sandbox":"/production")+u.pathname:u.pathname;
+ const path=route.replace(/^\/(sandbox|production)\/api\/1\.0/,"");
  const raw=await req.text(),headers=req.headers;
- const call=[req.method,u.pathname+u.search,headers.get("accept"),headers.get("content-type")];
+ const call=[req.method,route+u.search,headers.get("accept"),headers.get("content-type")];
  const redirect=()=>new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});
- const other=()=>new Response(null,{status:307,headers:{location:foreign.url.origin.replace("127.0.0.1","localhost")+"/doc"}});
+ const other=()=>new Response(null,{status:307,headers:{location:(https?foreign.url.origin:foreign.url.origin.replace("127.0.0.1","localhost"))+"/doc"}});
  if(path==="/auth/token"){
    const form=Object.fromEntries(new URLSearchParams(raw));
    const [header,payload,signature]=form.client_assertion.split(".");
@@ -86,6 +94,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const rows=(...values:any[])=>mode==="empty"?[]:values;
  if(path.startsWith("/expenses/exp/receipts/")){
    if(mode==="signed")return other();
+   if(mode==="downgrade")return Response.redirect("http://127.0.0.1:"+downgrade!.port+"/doc",307);
    if(mode==="multiline")return new Response("Line 1\nLine 2",{status:403});
    if(mode==="partial"&&path.includes("/pdf/"))return new Response("no access",{status:403});
    if(mode==="receipt-auth")return new Response("expired",{status:401});
@@ -125,7 +134,7 @@ const broken=await interruptedProvider(async req=>{
  const status=Number(mode.split(":")[1]);
  return {status,data:status!==200?{error:"incomplete"}:path.endsWith("/token")?{access_token:token,refresh_token:refresh,expires_in:3600}:accounts,chunked:mode.endsWith(":chunked")};
 });
-const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic revolut fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",REVOLUT_FIXTURE:mode.startsWith("cut:")?broken.origin:server.url.origin});
+const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic revolut fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",REVOLUT_FIXTURE:https?undefined:mode.startsWith("cut:")?broken.origin:server.url.origin});
 for(const rust of [false,true]){
  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
  assert.equal(init.exitCode,0,init.stderr.toString());
@@ -143,11 +152,10 @@ async function run(args:string[],input:string,rust:boolean,remote:Record<string,
    else for(const prefix of ["","exp-"])for(const suffix of ["","-2","-3"])
      writeFileSync(dir+"/"+prefix+"Bill 1"+suffix+".pdf","prior",{mode:0o640});
  }
- const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","revolut::comparison::fixture","--ignored","--nocapture"]:
- ["bun","--preload","./tests/revolut-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...env(rust),...remote,REVOLUT_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+ const cmd=providerCli(rust,args,"revolut::comparison::fixture","revolut");
+ const child=Bun.spawn(cmd,{env:{...env(rust),...remote,REVOLUT_CASE:https?undefined:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
- const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ const out=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(out!==undefined&&![token,refresh,code,"BEGIN PRIVATE KEY"].some(s=>out.includes(s)||err.includes(s)),err);
  if(remote.AGENTIO_TOKEN)assert(!(out+err).includes(remote.AGENTIO_TOKEN));
  const names=existsSync(dir)?readdirSync(dir).sort():[];
@@ -181,7 +189,7 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  count++;
 }
 const setup=["profile","add","--environment","sandbox","--client-id","demo client","--private-key",pem,"--redirect-uri","https://example.test:8090/oauth/callback"];
-for(const scenario of ["cut:200","cut:400","cut:200:chunked"])
+if(!https)for(const scenario of ["cut:200","cut:400","cut:200:chunked"])
  await compare(setup,scenario,false,"cut",code+"\n");
 // Match the setup defaults and the first value of each OAuth callback parameter.
 for(const flag of [["--private-key","~"],["--private-key","~/binary.pem"],["--private-key",pem+"/nested"],
@@ -228,6 +236,16 @@ await compare(["links","cancel","link","--force"],"moved");
 for(const scenario of ["moved","signed","spaced","broken-name"])await compare(["receipt","exp","--output",dir],scenario);
 await compare(["expenses","--format","csv","--receipts",dir],"multiline");
 await compare(["receipt","exp","--output",dir+"/unused/.."],"space-id");
+if(downgrade){
+ mode="downgrade";
+ const result=await run(["revolut","receipt","exp","--output",dir,"--profile","demo"],"",true);
+ assert.equal(result.status,4);
+ assert.match(result.err,/NETWORK_ERROR/);
+ assert.equal(result.calls.length,2);
+ assert.equal(downgraded,0);
+ assert.deepEqual(result.saved,[]);
+ downgrade.stop(true);
+}
 const beforeGrant=foreignCalls;
 mode="grant-foreign";
 assert.notEqual((await run(["revolut",...setup,"--profile","blocked"],code+"\n",true)).status,0);
@@ -276,7 +294,7 @@ for(const rust of [false,true]){
  const edit=Bun.spawnSync(["bun","-e","import {updateVault} from '../src/vault/vault';await updateVault(v=>{v.credentials.revolut.demo.expiryDate=1})"],{env:env(rust)});
  assert.equal(edit.exitCode,0,edit.stderr.toString());
 }
-for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await compare(["accounts"],scenario,false);
+if(!https)for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await compare(["accounts"],scenario,false);
 await compare(["accounts","--format","json"]);
 assert.equal(calls.filter(c=>c[1].endsWith("/auth/token")).length,1);
 for(const rust of [false,true]){
@@ -307,7 +325,7 @@ for(const args of [["transactions","--count"],["expenses","--count"],["links","l
  for(const val of ["1.5","+12","3items"])await compare([...args,val]);
 }
 const receipt=["receipt","exp","--output",dir];
-for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await compare(receipt,scenario,false);
+if(!https)for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await compare(receipt,scenario,false);
 for(const scenario of ["","fallback","empty","partial","receipt-auth"])await compare(receipt,scenario,!["partial","receipt-auth"].includes(scenario));
 await compare([...receipt,"--receipt","image"]);
 await compare([...receipt,"--receipt","missing"],"",false);

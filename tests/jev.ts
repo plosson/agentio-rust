@@ -3,7 +3,7 @@ let remote:RemoteProfile|undefined,restricted=false;
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
-assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/jev-"),key="fixtureSecretJev12345";
 const calls:any[]=[];
 let mode="",count=0,failures=0;
@@ -21,9 +21,10 @@ const interrupted=await interruptedProvider(async req=>{
   }};
 });
 const nested=(depth:number)=>"[".repeat(depth)+'{"value":1e400,"note":"[1e400]"}'+"]".repeat(depth);
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...listener,async fetch(req){
+  if(https)assert(["/v1/systemone","/next"].includes(new URL(req.url).pathname));
   const payload=await capture(req);
-  if(mode.startsWith("redirect")&&new URL(req.url).pathname==="/")
+  if(mode.startsWith("redirect")&&new URL(req.url).pathname===(https?"/v1/systemone":"/"))
     return new Response(null,{status:Number(mode.slice(8)),headers:{location:"/next"}});
   if(mode==="bom-error")return new Response("\ufeff"+JSON.stringify({error:"\ufeff "+key+" rejected \ufeff"}),{status:422});
   if(mode==="whitespace")return Response.json({error:"\ufeff",message:"useful"},{status:500});
@@ -61,13 +62,12 @@ const owner=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side
 const env=(side:string)=>remote?{...process.env,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",...clientEnv(remote,side,restricted)}:owner(side);
 for(const side of ["rust","bun"])assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(side)}).exitCode,0);
 async function run(args:string[],input:string,rust:boolean){
-  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","jev::tests::fixture","--ignored","--nocapture"]:
-    ["bun","--preload","./tests/jev-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env(rust?"rust":"bun"),JEV_CASE:JSON.stringify(args),JEV_FIXTURE:mode==="offline"?"http://127.0.0.1:1":mode.startsWith("cut-")?interrupted.origin:server.url.origin},
+  const cmd=providerCli(rust,args,"jev::tests::fixture","jev");
+  const child=Bun.spawn(cmd,{env:https?env(rust?"rust":"bun"):{...env(rust?"rust":"bun"),JEV_CASE:JSON.stringify(args),JEV_FIXTURE:mode==="offline"?"http://127.0.0.1:1":mode.startsWith("cut-")?interrupted.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   if(remote)for(const token of [remote.token,remote.restricted])assert(!(text+err).includes(token));
-  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+  const out=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined && !out.includes(key)&&!err.includes(key),err);
   return {code,out,err,calls:calls.splice(0)};
 }
@@ -114,7 +114,7 @@ for(const command of [yes,choice,score]){
     for(const flags of [[],["--json"]])await compare([...command,...flags],scenario);
   }
 }
-for(const framing of ["length","chunked"])for(const status of [200,401,422,429,503]){
+if(!https)for(const framing of ["length","chunked"])for(const status of [200,401,422,429,503]){
   await compare([...yes,"--json"],"cut-"+framing+"-"+status);
 }
 interrupted.stop();
@@ -123,7 +123,7 @@ for(const flags of [[],["--json"]]){
   await compare([...yes,"--threshold",".125",...flags],"fallback","",0);
   await compare(["choice","Q","--option"," a = one=two ","--option","b=two","--model"," override ",...flags],"",' {"ok":true} ',0);
   await compare(["score","Q","--level"," low ","--level","high",...flags],"","[1,2]",0);
-  for(const scenario of ["wrong","plain","400","401","403","422","429","500","offline"])await compare([...yes,...flags],scenario);
+  for(const scenario of ["wrong","plain","400","401","403","422","429","500",...https?[]:["offline"]])await compare([...yes,...flags],scenario);
 }
 await compare(["yesno","\ufeff Q \ufeff"],"","\ufeff state \ufeff",1);
 for(const input of ["true","1","null","[invalid","  hello  "])await compare(["yesno","Q"],"",input,1);

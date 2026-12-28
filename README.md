@@ -2,7 +2,7 @@
 
 Rust 3.61.2 is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
-The [Docker coverage report](docs/service-coverage.md) lists the successful test paths for all 405 built-in service commands across 33 services with profiles and stateless RSS. It distinguishes CLI runs from provider fixtures and browser tests. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
+The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. The 405-command total combines several revisions and uses simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
 ## Install on Linux
 
@@ -615,6 +615,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 
 ### Known differences and verification limits
 
+- Rust rejects HTTPS redirects to plain HTTP. In the Revolut receipt fixture, Bun followed this downgrade. Use HTTPS for the entire download chain.
 - At the `vault reset` prompt, Rust requires exactly `y` or `yes` (case-insensitive) to confirm deletion. Bun also accepts longer answers beginning with `y`. Press Ctrl+C to cancel.
 - The dashboard and connection guide point to the Rust installer. Picsi requires manual token entry. Some interactive flows require explicit flags.
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.

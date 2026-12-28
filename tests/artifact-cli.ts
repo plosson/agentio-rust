@@ -5,7 +5,7 @@ import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
 import {mkdirSync,linkSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync,statSync} from "node:fs";
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+import {https,listener,providerCli} from "./provider-https";
 const home=mkdtempSync("/tmp/artifacts-"),outPath=home+"/download/out.html";
 const token="sk-ant-oat-artifact";
 const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic artifact fixture passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
@@ -22,6 +22,7 @@ const escapedHtml="<!doctype html>"+"<".repeat(7*1024*1024);
 const digest=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
 const summary=(data:object)=>({type:"text",text:JSON.stringify(data)});
 async function respond(req:Request){
+  if(https)assert.equal(req.url,"https://api.anthropic.com/api/artifacts/mcp");
   const raw=await req.text(),rpc=JSON.parse(raw);
   calls.push(raw);
   assert.equal(req.headers.get("authorization"),"Bearer "+token);
@@ -96,7 +97,7 @@ async function respond(req:Request){
     default:throw Error(name);
   }
 }
-const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:respond});
+const server=Bun.serve({...listener,fetch:respond});
 const interrupted=await interruptedProvider(async req=>{
   const data=await respond(req);
   const complete=calls.length<Number(mode.split(":")[1]);
@@ -113,13 +114,13 @@ async function run(args:string[],input:string,rust:boolean){
     rmSync(dest+".link",{force:true});
     linkSync(dest,dest+".link");
   }
-  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","claude::artifacts::fixture","--ignored","--nocapture"]:
-    ["bun","--preload","./tests/artifact-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env,...(remote?clientEnv(remote,rust?"rust":"bun",restricted):{}),ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:mode.startsWith("cut:")?interrupted.origin:server.url.origin},
+  const cmd=providerCli(rust,args,"claude::artifacts::fixture","artifact");
+  const client={...env,...(remote?clientEnv(remote,rust?"rust":"bun",restricted):{})};
+  const child=Bun.spawn(cmd,{env:https?client:{...client,ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:mode.startsWith("cut:")?interrupted.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   if(remote)for(const grant of [remote.token,remote.restricted])assert(!(text+err).includes(grant));
-  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+  const out=rust&&!https?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(token)&&!err.includes(token),err);
   if(mode==="replace")assert.equal(readFileSync(dest+".link","utf8"),body);
   return {code,out,err,calls:calls.splice(0),saved:existsSync(dest)?{digest:digest(readFileSync(dest)),mode:statSync(dest).mode&0o777}:null};
@@ -179,7 +180,7 @@ for(const flags of [[],["--json"]]){
   await compare([...create,...flags],body,"uncertain","ok",false);
 }
 for(const scenario of ["bad","size","offset","changed","exists"])await compare([...fetchArgs,"--json"],"",scenario,"ok",false);
-for(const suffix of ["",":chunked"]){
+if(!https)for(const suffix of ["",":chunked"]){
   for(const [args,data,step] of [[create,body,1],[[...update,"v1"],body,2],[edit,edits,2],[[...del,title],"",2],
       [["get","url"],"",2],[[...fetchArgs,"--force"],"",1],[[...fetchArgs,"--force"],"",2]] as [string[],string,number][]){
     await compare(args,data,"cut:"+step+suffix,"ok",false);
