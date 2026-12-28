@@ -71,7 +71,8 @@ await check(["comments","77"],"empty");
 await check(["get","77"]);
 await check(["get","77","--format","invalid"]);
 await check(["get","77","--format","atlas_doc_format"],"nested");
-for(const value of [...Object.values(documents),documents.marks+"!",{content:[]},true,123]){
+for(const value of [...Object.values(documents),documents.marks+"!",{content:[]},true,123,
+  ["not","json"],[documents.rich],{toString:null},JSON.stringify({content:[{type:"text",text:{toString:null}}]})]){
   await check(["get","77","--format","atlas_doc_format"],"raw:"+JSON.stringify({...page,
     body:{atlas_doc_format:{value},storage:{value:"<p>Wrong format</p>"}}}));
 }

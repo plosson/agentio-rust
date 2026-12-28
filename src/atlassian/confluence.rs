@@ -131,8 +131,11 @@ fn body(page: &Value, fmt: &str) -> String {
     if fmt == "atlas_doc_format" {
         // JSON.parse first coerces its argument to a string. Only a
         // missing or falsy ADF value selects the storage representation.
-        let raw = js_label(selected);
-        return adf::parse(&raw).unwrap_or(raw);
+        // A failed conversion or parse prints the original console value.
+        return can_interpolate(selected)
+            .then(|| js_label(selected))
+            .and_then(|raw| adf::parse(&raw))
+            .unwrap_or_else(|| inspect::console(selected));
     }
     plain(selected.as_str().unwrap_or_default())
 }

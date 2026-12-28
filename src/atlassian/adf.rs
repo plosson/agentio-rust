@@ -3,15 +3,18 @@ use super::*;
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 
-fn literal(kind: &str, value: &Value) -> Option<String> {
+fn literal(kind: &str, value: &Value) -> Result<Option<String>> {
     match kind {
-        "text" if js_truthy(value) => Some(js_label(value)),
-        "hardBreak" => Some("\n".into()),
-        _ => None,
+        "text" if js_truthy(value) => {
+            check_interpolation(value)?;
+            Ok(Some(js_label(value)))
+        }
+        "hardBreak" => Ok(Some("\n".into())),
+        _ => Ok(None),
     }
 }
 
-pub(super) fn render(doc: &Value) -> String {
+pub(super) fn render(doc: &Value) -> Result<String> {
     let mut out = String::new();
     let mut pending = Vec::new();
     for (i, block) in items(doc, "content").iter().enumerate() {
@@ -20,14 +23,14 @@ pub(super) fn render(doc: &Value) -> String {
         }
         pending.push(block);
         while let Some(node) = pending.pop() {
-            if let Some(s) = literal(text(node, "type"), &node["text"]) {
+            if let Some(s) = literal(text(node, "type"), &node["text"])? {
                 out.push_str(&s);
             } else {
                 pending.extend(items(node, "content").iter().rev());
             }
         }
     }
-    out
+    Ok(out)
 }
 
 type Object<'a> = HashMap<String, &'a RawValue>;
@@ -67,7 +70,12 @@ fn flatten(raw: &RawValue) -> Option<Value> {
                 (Some("text"), Some(v)) => parse_bounded(v.get().as_bytes()).ok()?,
                 _ => Value::Null,
             };
-            if let Some(s) = literal(kind.as_deref().unwrap_or_default(), &value) {
+            // Keep a non-convertible text node for the caller. Jira reports
+            // the conversion error and Confluence falls back to the original body.
+            let Ok(literal) = literal(kind.as_deref().unwrap_or_default(), &value) else {
+                return Some(json!({"content":[{"type":"text","text":value}]}));
+            };
+            if let Some(s) = literal {
                 out.push_str(&s);
             } else if let Some(children) =
                 fields.get("content").filter(|c| c.get().starts_with('['))
@@ -84,7 +92,7 @@ pub(super) fn parse(raw: &str) -> Option<String> {
     let doc = parse_bounded(raw.as_bytes())
         .ok()
         .or_else(|| flatten(serde_json::from_str(raw).ok()?))?;
-    Some(render(&doc))
+    render(&doc).ok()
 }
 
 // Replace only the document at a known Jira response path. Keep custom
@@ -140,7 +148,10 @@ fn nested_formatting_does_not_change_content_or_custom_fields() {
     let doc = r#"{"content":[{"attrs":{"text":"hidden","size":1e400},"type":"text","text":"visible"},null]}"#;
     let issue = format!(r#"{{"fields":{{"description":{doc},"custom":{{"body":1}}}}}}"#);
     let response = jira_response("/issue/ABC?fields=description,custom", &issue).unwrap();
-    assert_eq!(render(&response["fields"]["description"]), "visible\n\n");
+    assert_eq!(
+        render(&response["fields"]["description"]).unwrap(),
+        "visible\n\n"
+    );
     assert_eq!(response["fields"]["custom"], json!({"body":1}));
     assert!(jira_response("/issue/ABC", &issue.replace(":1}", ":1e400}")).is_err());
     assert!(jira_response("/issue/ABC", &format!("{issue}x")).is_err());
@@ -154,4 +165,14 @@ fn invalid_nested_content_retains_each_services_validation() {
     let issue = format!(r#"{{"fields":{{"description":{raw}}}}}"#);
     let data = jira_response("/issue/ABC", &issue).unwrap();
     assert_eq!(data["fields"]["description"]["content"], true);
+}
+
+#[test]
+fn nested_formatting_preserves_invalid_text_errors() {
+    let doc = r#"{"content":[{"type":"text","text":{"toString":null},"attrs":1e400}]}"#;
+    let issue = format!(r#"{{"fields":{{"description":{doc}}}}}"#);
+    let response = jira_response("/issue/ABC", &issue).unwrap();
+    let err = render(&response["fields"]["description"]).unwrap_err();
+    assert_eq!(err.1, "No default value");
+    assert!(parse(doc).is_none());
 }

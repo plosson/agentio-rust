@@ -362,8 +362,10 @@ console.log("Matched "+count+" Jira and Confluence setup, validation and token r
 
 function provider(url:URL,method:string){
   const user={accountId:"acct:1",displayName:"Éloïse",active:true};
+  const inactive={accountId:"acct:2",displayName:null,active:null};
   const issue={id:"100",key:"TEAM-1",fields:{summary:"Release",status:{name:"Open",statusCategory:{key:"new"}},
-    project:{key:"TEAM"},issuetype:{name:"Task"},assignee:user}};
+    project:{key:"TEAM"},issuetype:{name:"Task"},assignee:user,reporter:inactive,
+    updated:null,parent:{key:"TEAM-0",fields:{summary:null}},resolutiondate:null}};
   const space={id:"42",key:"TEAM",name:"Team",type:"global"};
   const page={id:"77",spaceId:"42",title:"Release",status:"current",version:{number:method==="PUT"?7:6},
     body:{storage:{value:"<p>Notes</p>"}},_links:{webui:"/spaces/TEAM/pages/77"}};
@@ -372,9 +374,11 @@ function provider(url:URL,method:string){
     case "/project/search":return Response.json({values:[space],isLast:true});
     case "/search/jql":return Response.json({issues:[issue],isLast:true});
     case "/user":return Response.json(user);
-    case "/user/search":return Response.json([user]);
+    case "/user/search":return Response.json([user,inactive]);
     case "/issue/TEAM-1":return Response.json(issue);
-    case "/issue/TEAM-1/changelog":return Response.json({values:[],isLast:true});
+    case "/issue/TEAM-1/changelog":return Response.json({values:[
+      {id:"previous",created:null,author:inactive,items:[{field:"Status",fromString:"Open",toString:"Done"}]}
+    ],isLast:true});
     case "/issue/TEAM-1/comment":return Response.json(method==="POST"?{id:"9"}:{comments:[],total:0});
     case "/issue/TEAM-1/transitions":return method==="POST"?new Response(null,{status:204}):
       Response.json({transitions:[{id:"12",name:"Close",to:{id:"3",name:"Done",statusCategory:{key:"done",name:"Done"}}}]});
@@ -487,6 +491,14 @@ async function compareHubs(){
         for(const request of result.requests){
           assert(request[1].startsWith("/ex/"+args[0]+"/a/"));
           assert.equal(request[2],"Bearer write-access");
+        }
+        if(args[0]==="jira"&&args[1]==="get"){
+          const issue=JSON.parse(result.out);
+          assert.equal(issue.updated,null);
+          assert.equal(issue.parent.summary,null);
+          assert(!("resolutionDate" in issue));
+          assert.deepEqual(issue.reporter,{accountId:"acct:2",displayName:"",active:null});
+          assert.deepEqual(issue.changelog[0].author,issue.reporter);
         }
         results.push({args,result});
         if(["transition","comment","create","update"].includes(args[1])){

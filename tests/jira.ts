@@ -150,10 +150,62 @@ for(const value of ["\ufeff","\u0085"]){
 }
 await check(["projects","--limit","1"+"0".repeat(25)]);
 await check(["search","--project",'a"b',"--assignee","a + ~ *"]);
+const raw=(value:unknown)=>"raw:"+JSON.stringify(value);
+// Distinguish a missing property from an explicit null. In particular,
+// an active flag can be false, null or omitted on a directory entry.
+for(const flags of [[],["--json"]]){
+  for(const person of [
+    {...user,displayName:null,active:null},
+    {accountId:72,displayName:42,active:0,emailAddress:123,accountType:["app"]},
+    {accountId:["team","alpha"],displayName:["Team","Alpha"],active:"yes"},
+    {accountId:"legacy",displayName:{name:"User"},active:false},
+    {accountId:0,displayName:"Hidden"}
+  ]){
+    await check(["users","get","abc",...flags],raw(person));
+    await check(["users","search","user",...flags],raw([anonymous,person]));
+    const row={...issue,fields:{...fields,assignee:person,reporter:anonymous}};
+    await check(["get","OPS-1","--changelog",...flags],raw({...row,isLast:true,
+      values:[{id:"event",created:"today",author:person,items:[{field:"Status",fromString:"Open",toString:"Done"}]}]}));
+    await check(["search",...flags],raw({issues:[row]}));
+  }
+  for(const row of [
+    {id:null,key:null,fields:{summary:null,status:{name:null,statusCategory:{key:null}},project:{key:null},
+      issuetype:{name:null},priority:{name:null},created:null,updated:null,resolution:{name:null},resolutiondate:null}},
+    {fields:{...fields,parent:{id:null,key:null,fields:{summary:null,issuetype:{name:null}}}}},
+    {fields:{...fields,parent:{},labels:null,components:null,fixVersions:null}},
+    {fields:{...fields,labels:["A",null,3],components:[{}, {name:"UI"}],fixVersions:[{name:null},{name:2}]}},
+    {fields:{...fields,priority:{name:4},resolution:{name:""},resolutiondate:"",parent:{key:42,fields:{summary:3}}}},
+    {fields:{...fields,labels:"pending"}},
+  ]){
+    await check(["get","OPS-1",...flags],raw(row));
+    await check(["search",...flags],raw({issues:[row]}));
+  }
+}
+// A conversion error in text output must leave prior lines intact.
+// JSON and search summaries don't format every field.
+for(const flags of [[],["--json"]]){
+  const bad={toString:null};
+  for(const person of [{...user,displayName:bad},{...user,accountId:[bad]},{...user,emailAddress:bad}]){
+    await check(["users","get","abc",...flags],raw(person));
+    await check(["users","search","user",...flags],raw([anonymous,person]));
+  }
+  for(const change of [{summary:bad},{assignee:{...user,displayName:bad}},{priority:{name:bad}},
+      {parent:{key:bad}},{parent:{fields:{summary:[bad]}}},{updated:bad},{labels:[bad]},
+      {components:[{name:bad}]},{resolution:{name:bad}},{resolutiondate:bad}]){
+    const row={...issue,fields:{...fields,...change}};
+    await check(["get","OPS-1",...flags],raw(row));
+    await check(["search",...flags],raw({issues:[minimal,row]}));
+  }
+  const doc={content:[{type:"paragraph",content:[{type:"text",text:[bad]}]}]};
+  const row={...issue,fields:{...fields,description:doc}};
+  assert.equal((await check(["get","OPS-1","--comments",...flags],raw(row))).length,1);
+  await check(["get","OPS-1","--comments",...flags],raw({...issue,comments:[{body:doc}]}));
+  for(const item of [{fromString:bad},{toString:[bad]},{field:bad}])
+    await check(["get","OPS-1","--changelog",...flags],raw({...issue,isLast:true,values:[{items:[item]}]}));
+}
 // Every transition must map successfully before a write, including
 // rows after the requested transition. Compare the full request trace.
 const validTransition={id:"12",name:"Close",to:{name:"Done",statusCategory:{key:"done"}}};
-const raw=(value:unknown)=>"raw:"+JSON.stringify(value);
 for(const data of [null,{}, {transitions:null},
   ...[null,{}, {to:null},{to:{}},{to:{statusCategory:null}}].map(row=>({transitions:[validTransition,row]}))]){
   for(const args of [["transitions","OPS-1"],["transition","OPS-1","12"]]){

@@ -3,6 +3,7 @@ import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync} from "node:fs";
 import {Command} from "commander";
+import {logThroughStdout} from "../../src/utils/output";
 assert(existsSync("/.dockerenv"));
 
 let stdin="",readOnly=false,remote=false;
@@ -58,14 +59,14 @@ export function commands(service:string,register:(cmd:Command)=>void,reply:(url:
     const args=[service,...argv];
     const program=new Command();
     register(program);
-    const log=console.log,error=console.error,write=process.stdout.write;
+    const log=console.log,info=console.info,error=console.error,write=process.stdout.write;
     let expected="",diagnostics="";
-    console.log=(s="")=>{expected+=s+"\n"};
+    logThroughStdout({write(text){expected+=text}});
     console.error=(s="")=>{diagnostics+=s+"\n"};
     process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
     try{await program.parseAsync(args,{from:"user"})}
     catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="reset-content")&&(e instanceof SyntaxError||e instanceof TypeError)))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
-    finally{console.log=log;console.error=error;process.stdout.write=write}
+    finally{console.log=log;console.info=info;console.error=error;process.stdout.write=write}
     const reference=calls.splice(0);
     const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::command_fixture","--ignored","--nocapture"],{
       env:{...process.env,ATL_ARGS:JSON.stringify(args),ATL_BASE:origin(),...(ro?{ATL_READ_ONLY:"1"}:{}),...(hub?{ATL_REMOTE:"1"}:{})},

@@ -1,27 +1,44 @@
 use super::*;
-fn name(v: &Value) -> &str {
-    v["displayName"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("(no name)")
+
+fn optional(v: &Value, key: &str, label: &str) -> Result<()> {
+    if js_truthy(&v[key]) {
+        println!("{label}: {}", interpolate_field(v, key)?);
+    }
+    Ok(())
 }
-fn who(v: &Value) -> String {
+
+fn who(v: &Value) -> Result<String> {
     if v.is_null() {
-        "unknown".into()
+        return Ok("unknown".into());
+    }
+    let name = if js_truthy(&v["displayName"]) {
+        interpolate_field(v, "displayName")?
     } else {
-        format!("{} ({})", name(v), text(v, "accountId"))
-    }
+        "(no name)".into()
+    };
+    Ok(format!("{name} ({})", interpolate_field(v, "accountId")?))
 }
-fn show_user(v: &Value) {
-    println!("{}\n    Account ID: {}", name(v), text(v, "accountId"));
-    opt(v, "emailAddress", "    Email");
-    if let Some(b) = v["active"].as_bool() {
-        println!("    Active: {}", if b { "yes" } else { "no" })
+
+fn show_user(v: &Value) -> Result<()> {
+    if js_truthy(&v["displayName"]) {
+        println!("{}", inspect::console(&v["displayName"]));
+    } else {
+        println!("(no name)");
     }
-    opt(v, "accountType", "    Account type");
-    println!()
+    println!("    Account ID: {}", interpolate_field(v, "accountId")?);
+    optional(v, "emailAddress", "    Email")?;
+    if let Some(active) = v.get("active") {
+        println!(
+            "    Active: {}",
+            if js_truthy(active) { "yes" } else { "no" }
+        )
+    }
+    optional(v, "accountType", "    Account type")?;
+    println!();
+    Ok(())
 }
-fn show(v: &Value, detail: bool) {
+
+fn show(v: &Value, detail: bool) -> Result<()> {
     let indent = if detail { "" } else { "    " };
     let parent = &v["parent"];
     if detail {
@@ -32,17 +49,18 @@ fn show(v: &Value, detail: bool) {
             ("issueType", "Type"),
             ("projectKey", "Project"),
         ] {
-            println!("{l}: {}", js_field(v, k))
+            println!("{l}: {}", interpolate_field(v, k)?)
         }
         if parent.is_object() {
             let info = ["issueType", "summary"]
                 .into_iter()
-                .filter_map(|k| parent[k].as_str().filter(|s| !s.is_empty()))
-                .collect::<Vec<_>>()
+                .filter(|k| js_truthy(&parent[*k]))
+                .map(|k| interpolate_field(parent, k))
+                .collect::<Result<Vec<_>>>()?
                 .join(": ");
             println!(
                 "Parent: {}{}",
-                text(parent, "key"),
+                interpolate_field(parent, "key")?,
                 if info.is_empty() {
                     String::new()
                 } else {
@@ -50,27 +68,28 @@ fn show(v: &Value, detail: bool) {
                 }
             )
         }
-        opt(v, "priority", "Priority");
+        optional(v, "priority", "Priority")?;
     } else {
         println!(
             "{} [{}] {}",
-            js_field(v, "key"),
-            js_field(v, "status"),
-            js_field(v, "summary")
+            interpolate_field(v, "key")?,
+            interpolate_field(v, "status")?,
+            interpolate_field(v, "summary")?
         );
         println!(
             "    Type: {} | Project: {}{}",
-            js_field(v, "issueType"),
-            js_field(v, "projectKey"),
-            parent["key"]
-                .as_str()
-                .map(|k| format!(" | Parent: {k}"))
-                .unwrap_or_default()
+            interpolate_field(v, "issueType")?,
+            interpolate_field(v, "projectKey")?,
+            if parent.is_object() {
+                format!(" | Parent: {}", interpolate_field(parent, "key")?)
+            } else {
+                String::new()
+            }
         );
     }
     for (k, l) in [("assignee", "Assignee"), ("reporter", "Reporter")] {
         if v[k].is_object() {
-            println!("{indent}{l}: {}", who(&v[k]))
+            println!("{indent}{l}: {}", who(&v[k])?)
         }
     }
     if detail {
@@ -79,38 +98,44 @@ fn show(v: &Value, detail: bool) {
             ("components", "Components"),
             ("fixVersions", "Fix versions"),
         ] {
-            let names = items(v, k)
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>();
-            if !names.is_empty() {
-                println!("{l}: {}", names.join(", "))
+            if let Some(names) = v[k].as_array() {
+                if !names.is_empty() {
+                    check_interpolation(&v[k])?;
+                    println!("{l}: {}", js_join(names, ", "));
+                }
+            } else if v[k].as_str().is_some_and(|s| !s.is_empty())
+                || provider_number(&v[k]["length"]) > 0.
+            {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    r#"issue.labels.join is not a function. (In 'issue.labels.join(", ")', 'issue.labels.join' is undefined)"#.into(),
+                ));
             }
         }
-        println!(
-            "Created: {}\nUpdated: {}",
-            js_field(v, "created"),
-            js_field(v, "updated")
-        );
+        println!("Created: {}", interpolate_field(v, "created")?);
+        println!("Updated: {}", interpolate_field(v, "updated")?);
         for (k, l) in [("resolution", "Resolution"), ("resolutionDate", "Resolved")] {
-            opt(v, k, l)
+            optional(v, k, l)?
         }
     } else {
-        opt(v, "priority", "    Priority");
+        optional(v, "priority", "    Priority")?;
         println!(
             "    Created: {} | Updated: {}",
-            js_field(v, "created"),
-            js_field(v, "updated")
+            interpolate_field(v, "created")?,
+            interpolate_field(v, "updated")?
         );
-        if v["resolution"].is_string() || v["resolutionDate"].is_string() {
-            println!(
-                "    Resolved: {}{}",
-                v["resolutionDate"].as_str().unwrap_or("-"),
-                v["resolution"]
-                    .as_str()
-                    .map(|s| format!(" ({s})"))
-                    .unwrap_or_default()
-            )
+        if js_truthy(&v["resolution"]) || js_truthy(&v["resolutionDate"]) {
+            let date = if v["resolutionDate"].is_null() {
+                "-".into()
+            } else {
+                interpolate_field(v, "resolutionDate")?
+            };
+            let suffix = if js_truthy(&v["resolution"]) {
+                format!(" ({})", interpolate_field(v, "resolution")?)
+            } else {
+                String::new()
+            };
+            println!("    Resolved: {date}{suffix}");
         }
     }
     if let Some(obj) = v["extraFields"].as_object() {
@@ -127,7 +152,7 @@ fn show(v: &Value, detail: bool) {
     }
     if !detail {
         println!();
-        return;
+        return Ok(());
     }
     if !text(v, "description").is_empty() {
         println!("---\n{}", text(v, "description"))
@@ -135,10 +160,12 @@ fn show(v: &Value, detail: bool) {
     if let Some(rows) = v["comments"].as_array() {
         println!("---\nComments ({})", rows.len());
         for c in rows {
+            println!();
+            check_interpolation(&c["authorAccountId"])?;
             println!(
-                "\n{} {}{}:\n{}",
-                js_field(c, "created"),
-                js_field(c, "author"),
+                "{} {}{}:\n{}",
+                interpolate_field(c, "created")?,
+                interpolate_field(c, "author")?,
                 c.get("authorAccountId")
                     .map(|s| format!(" ({})", js_label(s)))
                     .unwrap_or_default(),
@@ -149,33 +176,39 @@ fn show(v: &Value, detail: bool) {
     if let Some(rows) = v["changelog"].as_array() {
         println!("---\nChangelog ({})", rows.len());
         for c in rows {
+            let author = who(&c["author"])?;
             for x in items(c, "items") {
-                let value = |k: &str| {
+                let value = |k: &str| -> Result<String> {
                     // Match Bun's text rendering for a missing (not null) toString.
                     if k == "to" && x.get("toString").is_none() {
-                        return "function toString() { [native code] }".to_owned();
+                        return Ok("function toString() { [native code] }".to_owned());
                     }
-                    [&x[format!("{k}String")], &x[k]]
+                    let field = [&x[format!("{k}String")], &x[k]]
                         .into_iter()
-                        .find(|v| !v.is_null())
-                        .map(js_label)
-                        .unwrap_or_else(|| "(none)".into())
+                        .find(|v| !v.is_null());
+                    if let Some(field) = field {
+                        check_interpolation(field)?;
+                        Ok(js_label(field))
+                    } else {
+                        Ok("(none)".into())
+                    }
                 };
                 println!(
                     "{} {}: {}: {} → {}",
-                    js_field(c, "created"),
-                    who(&c["author"]),
-                    js_field(x, "field"),
-                    value("from"),
-                    value("to")
+                    interpolate_field(c, "created")?,
+                    author,
+                    interpolate_field(x, "field")?,
+                    value("from")?,
+                    value("to")?
                 )
             }
         }
     }
+    Ok(())
 }
-pub(super) fn print(op: &str, v: &Value) {
+pub(super) fn print(op: &str, v: &Value) -> Result<()> {
     match op {
-        "users get" => show_user(v),
+        "users get" => show_user(v)?,
         "users search" => {
             let rows = items(v, "users");
             if rows.is_empty() {
@@ -184,10 +217,10 @@ pub(super) fn print(op: &str, v: &Value) {
                 println!("Users ({})\n", rows.len())
             }
             for r in rows {
-                show_user(r)
+                show_user(r)?
             }
         }
-        "get" => show(v, true),
+        "get" => show(v, true)?,
         _ => {
             let rows = items(v, "issues");
             if rows.is_empty() {
@@ -204,8 +237,9 @@ pub(super) fn print(op: &str, v: &Value) {
                 )
             }
             for r in rows {
-                show(r, false)
+                show(r, false)?
             }
         }
     }
+    Ok(())
 }

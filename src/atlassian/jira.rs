@@ -30,25 +30,33 @@ fn document(value: &Value) -> Result<String> {
     if js_truthy(content) && !content.is_array() {
         return Err(map_error("doc.content", "(block) => extractText(block)"));
     }
-    Ok(adf::render(value))
+    adf::render(value)
 }
-fn compact(mut v: Value) -> Value {
-    if let Some(obj) = v.as_object_mut() {
-        obj.retain(|_, val| !val.is_null())
-    }
-    v
+// JSON.stringify omits undefined properties and retains explicit nulls.
+// Keep insertion order so issue details and search rows serialize identically.
+fn properties<const N: usize>(fields: [(&str, Option<Value>); N]) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+            .collect(),
+    )
 }
-fn user(v: &Value) -> Value {
-    if text(v, "accountId").is_empty() {
-        return Value::Null;
-    }
-    let mut u = json!({"accountId":v["accountId"],"displayName":text(v,"displayName")});
-    for k in ["emailAddress", "active", "accountType"] {
-        if (k == "active" && v[k].is_boolean()) || !text(v, k).is_empty() {
-            u[k] = v[k].clone()
-        }
-    }
-    compact(u)
+fn user(v: &Value) -> Option<Value> {
+    let present = |key| v.get(key).filter(|value| js_truthy(value)).cloned();
+    let account = present("accountId")?;
+    let name = v
+        .get("displayName")
+        .filter(|name| !name.is_null())
+        .cloned()
+        .unwrap_or(json!(""));
+    Some(properties([
+        ("accountId", Some(account)),
+        ("displayName", Some(name)),
+        ("emailAddress", present("emailAddress")),
+        ("active", v.get("active").cloned()),
+        ("accountType", present("accountType")),
+    ]))
 }
 fn issue(v: &Value, extras: &[&str]) -> Result<Value> {
     required(Some(v), "issue.fields")?;
@@ -76,22 +84,49 @@ fn issue(v: &Value, extras: &[&str]) -> Result<Value> {
     };
     let components = names("components", "c")?;
     let versions = names("fixVersions", "v")?;
-    let parent = f.get("parent").filter(|p| p.is_object()).map(|p| {
-        compact(json!({
-            "id":p["id"], "key":p["key"], "summary":p["fields"]["summary"],
-            "issueType":p["fields"]["issuetype"]["name"]
-        }))
+    let p = &f["parent"];
+    let parent = js_truthy(p).then(|| {
+        properties([
+            ("id", p.get("id").cloned()),
+            ("key", p.get("key").cloned()),
+            ("summary", p["fields"].get("summary").cloned()),
+            ("issueType", p["fields"]["issuetype"].get("name").cloned()),
+        ])
     });
-    let mut out = compact(json!({
-        "id":v["id"], "key":v["key"], "summary":f["summary"],
-        "status":f["status"]["name"], "statusCategoryKey":f["status"]["statusCategory"]["key"],
-        "priority":f["priority"]["name"], "assignee":user(&f["assignee"]), "reporter":user(&f["reporter"]),
-        "created":f["created"], "updated":f["updated"], "resolution":f["resolution"]["name"],
-        "resolutionDate":f["resolutiondate"], "projectKey":f["project"]["key"],
-        "issueType":f["issuetype"]["name"], "parent":parent, "labels":items(f,"labels"),
-        "components":components, "fixVersions":versions,
-        "description":document(&f["description"])?
-    }));
+    let labels = f
+        .get("labels")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or(json!([]));
+    let mut out = properties([
+        ("id", v.get("id").cloned()),
+        ("key", v.get("key").cloned()),
+        ("summary", f.get("summary").cloned()),
+        ("status", status.get("name").cloned()),
+        (
+            "statusCategoryKey",
+            status["statusCategory"].get("key").cloned(),
+        ),
+        ("priority", f["priority"].get("name").cloned()),
+        ("assignee", user(&f["assignee"])),
+        ("reporter", user(&f["reporter"])),
+        ("created", f.get("created").cloned()),
+        ("updated", f.get("updated").cloned()),
+        ("resolution", f["resolution"].get("name").cloned()),
+        (
+            "resolutionDate",
+            f.get("resolutiondate")
+                .filter(|date| !date.is_null())
+                .cloned(),
+        ),
+        ("projectKey", f["project"].get("key").cloned()),
+        ("issueType", f["issuetype"].get("name").cloned()),
+        ("parent", parent),
+        ("labels", Some(labels)),
+        ("components", Some(json!(components))),
+        ("fixVersions", Some(json!(versions))),
+        ("description", Some(document(&f["description"])?.into())),
+    ]);
     for &k in extras {
         out["extraFields"][k] = f[k].clone()
     }
@@ -146,8 +181,7 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
                     row["updated"] = updated.clone();
                 }
             } else {
-                let author = user(who);
-                if !author.is_null() {
+                if let Some(author) = user(who) {
                     row["author"] = author;
                 }
                 let changes = iterable(&r["items"])?
@@ -368,13 +402,12 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             out
         }
         "users get" => {
-            let u = user(&api.get(&query("/user", &[("accountId", key.to_owned())]))?);
-            if u.is_null() {
+            let Some(u) = user(&api.get(&query("/user", &[("accountId", key.to_owned())]))?) else {
                 return Err(Error(
                     "NOT_FOUND",
                     format!("No Jira user with accountId \"{key}\""),
                 ));
-            }
+            };
             u
         }
         "users search" => {
@@ -395,7 +428,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
                     ],
                 ))?;
                 let page = iterable(required(Some(&v), "raw of page")?)?;
-                rows.extend(page.iter().map(user).filter(|u| !u.is_null()));
+                rows.extend(page.iter().filter_map(user));
                 start += page.len();
                 if page.len() < want {
                     break;
@@ -479,7 +512,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
     if a.has("json") {
         println!("{}", js_json(&result, false))
     } else {
-        output::print(&op, &result)
+        output::print(&op, &result)?
     }
     if js_truthy(&result["nextPageToken"]) {
         let t = js_label(&result["nextPageToken"]);
