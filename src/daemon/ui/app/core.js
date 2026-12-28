@@ -11,6 +11,7 @@ const newDashboard = () => ({
   keys: [],
   pending: [],
   results: new Map(),
+  accessEdits: new Map(),
   loaded: false,
   revision: 0,
   refreshed: { profiles: 0, keys: 0, pending: 0 },

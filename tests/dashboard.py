@@ -291,6 +291,8 @@ try:
     owner = dict(env, AGENTIO_PASSPHRASE=password)
     subprocess.run([cli, "secrets", "profile", "add", "--profile", "later", "--read-only"],
                    env=owner, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([cli, "secrets", "profile", "add", "--profile", "backup", "--read-only"],
+                   env=owner, check=True, capture_output=True, timeout=10)
     changed = remote_status(client)
     assert [row["profile"] for row in changed["services"]["secrets"]] == ["demo"]
     assert changed["canManageProfiles"] and not changed["services"]["secrets"][0].get("readOnly", False)
@@ -343,8 +345,57 @@ try:
     assert profiles() == ["demo"]
     change_access("later", "Read")
     assert profiles() == ["demo", "later"]
-    change_access("demo", "None")
-    assert profiles() == ["later"]
+    change_access("backup", "Read")
+    assert profiles() == ["backup", "demo", "later"]
+    # Hold the reply after the hub commits the first removal. The next
+    # click must not send the old list and silently restore that access.
+    def overlap_removals(lose_reply):
+        browser.execute_script("""
+            const request = window.fetch, loseReply = arguments[0];
+            window.scopes = [];
+            window.fetch = async (...args) => {
+                if (!args[0].startsWith('/ui/api/keys/') || args[1]?.method !== 'PATCH')
+                    return request(...args);
+                window.scopes.push(JSON.parse(args[1].body).allowedProfiles);
+                const first = window.scopes.length === 1;
+                const response = await request(...args);
+                if (first) await new Promise(resolve => { window.finishRemoval = resolve; });
+                if (first && loseReply) {
+                    window.fetch = request;
+                    throw new TypeError("Simulated connection loss after commit");
+                }
+                if (!first) window.fetch = request;
+                return response;
+            };
+        """, lose_reply)
+        click(cell("demo"))
+        wait.until(lambda b: b.execute_script("return typeof window.finishRemoval === 'function'"))
+        assert profiles() == ["backup", "later"]
+        # Filtering redraws the table while the first change is pending.
+        visible("#profile-filter").send_keys("s")
+        click(cell("backup"))
+        for name in ("demo", "backup"):
+            assert not visible(cell(name)).is_enabled()
+        browser.execute_script("window.finishRemoval()")
+
+    overlap_removals(True)
+    wait.until(lambda b: "Remaining changes cancelled" in visible("#toasts").text)
+    assert profiles() == ["backup", "later"]
+    assert browser.execute_script("return window.scopes") == [["secrets/backup", "secrets/later"]]
+    browser.refresh()
+    assert visible(cell("demo")).text == "None"
+    change_access("demo", "Write")
+    assert profiles() == ["backup", "demo", "later"]
+    overlap_removals(False)
+    wait.until(lambda b: b.execute_script("return window.scopes.length === 2 && window.activeCalls === 0"))
+    assert profiles() == ["later"], "The second removal restored access to the first profile"
+    assert browser.execute_script("return window.scopes") == [["secrets/backup", "secrets/later"], ["secrets/later"]]
+    for name in ("demo", "backup"):
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, cell(name))))
+        assert visible(cell(name)).text == "None"
+    print("Chromium and paired CLI verified two overlapping access removals across a table redraw")
+    subprocess.run([cli, "secrets", "profile", "remove", "--profile", "backup"],
+                   env=owner, check=True, capture_output=True, timeout=10)
     click('th a[href="#profile=secrets%2Flater"]')
     # A writable machine still respects the profile restriction. Only the
     # owner runs the command shown in the dashboard, in the disposable vault.

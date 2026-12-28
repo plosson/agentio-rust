@@ -20,28 +20,58 @@ VIEWS.access = () => {
           <th scope="row"><a href="${routeHash({ view: 'profile', ref: refOf(r) })}">${profileLabel(r)}</a>${r.readOnly ? html` <span class="muted small">read-only</span>` : ''}</th>
           ${keys.map((k) => {
             const cell = accessCell(k, r);
+            const pending = state.accessEdits.get(k.id)?.has(refOf(r));
             const label = `${cell === 'None' ? 'Give' : 'Remove'} ${k.name} ${cell === 'None' ? 'access to' : 'from'} ${refOf(r)}`;
-            return html`<td class="cell ${cell.toLowerCase()}"><button data-action="toggle-cell" data-id="${k.id}" data-ref="${refOf(r)}" aria-label="${label}" title="${label}">${cell}</button></td>`;
+            return html`<td class="cell ${cell.toLowerCase()}"><button data-action="toggle-cell" data-id="${k.id}" data-ref="${refOf(r)}" aria-label="${label}" title="${label}" ${pending ? raw('disabled') : ''}>${cell}</button></td>`;
           })}
         </tr>`)}</tbody>
       </table></div>`}
     </div>`;
 };
 
+// A scope PATCH replaces the entire list. Process clicks for each machine
+// in order, deriving the next list from the last confirmed edit. Keep the
+// intended action so a background refresh cannot turn a removal into a grant.
 ACTIONS['toggle-cell'] = async (el) => {
-  const key = keyById(el.dataset.id);
+  const { id, ref } = el.dataset;
+  const key = keyById(id);
   if (!key) return;
-  const change = toggleScope(key, el.dataset.ref, allRefs());
-  if ('error' in change) {
-    toast(change.error, 'error', { href: routeHash({ view: 'machine', id: key.id }), label: 'Revoke instead' });
-    return;
-  }
+  const dashboard = state;
+  const edits = dashboard.accessEdits.get(id) ?? new Map();
+  if (edits.has(ref)) return;
+  edits.set(ref, !scopeIncludes(key, ref));
   el.disabled = true;
-  const res = await api(`/ui/api/keys/${encodeURIComponent(key.id)}`, { method: 'PATCH', body: JSON.stringify({ allowedProfiles: change.allowedProfiles }) });
-  if (res.lost) return;
-  if (!res.ok) { el.disabled = false; toast(res.error, 'error'); return; }
-  storeKey(res.body);
-  const now = res.body.allowedProfiles.includes(el.dataset.ref);
-  toast(now ? `${key.name} can use ${el.dataset.ref}` : `${key.name} can no longer use ${el.dataset.ref}`);
-  render();
+  if (dashboard.accessEdits.has(id)) return;
+  dashboard.accessEdits.set(id, edits);
+  try {
+    for (const [target, grant] of edits) {
+      if (state !== dashboard || !(await applyAccess(id, target, grant, edits))) break;
+      edits.delete(target);
+    }
+  } finally {
+    dashboard.accessEdits.delete(id);
+    if (state === dashboard && currentRoute().view === 'access') render();
+  }
 };
+
+async function applyAccess(id, ref, grant, edits) {
+  const key = keyById(id);
+  if (!key || !rowByRef(ref) || scopeIncludes(key, ref) === grant) return true;
+  const change = toggleScope(key, ref, allRefs());
+  if ('error' in change) {
+    toast(change.error, 'error', { href: routeHash({ view: 'machine', id }), label: 'Revoke instead' });
+    return true;
+  }
+  const res = await api(`/ui/api/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ allowedProfiles: change.allowedProfiles }) });
+  if (res.lost) return false;
+  if (!res.ok) {
+    // A lost reply can leave the actual scope unknown. Do not send a
+    // replacement list based on the last known state in that case.
+    toast(edits.size > 1 ? `${res.error} Remaining changes cancelled. Refresh and retry.` : res.error, 'error');
+    return false;
+  }
+  storeKey(res.body);
+  const now = res.body.allowedProfiles.includes(ref);
+  toast(now ? `${key.name} can use ${ref}` : `${key.name} can no longer use ${ref}`);
+  return true;
+}
