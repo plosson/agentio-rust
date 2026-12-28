@@ -26,6 +26,12 @@ function compare(keys:string[]){
   console.log(JSON.stringify(edits));
 }
 
+// Readline accepts the file and group separators as literal input.
+// They can be pasted alongside Unicode, moved over and restored by undo.
+for(const separator of ["\x1c","\x1d"]){
+  compare(["a","🌿",separator,"b","\x02","\x7f","\x1f","\x1e","\x1f","\x01","\x1bf","!"]);
+  compare(["a","\x1b[200~","a",separator,"b","\x1b[201~","\x15","\x19","\x1f","\x1e"]);
+}
 let seed=18;
 for(let trial=0;trial<128;trial++){
   const pool=trial<64?keys:cycleKeys;

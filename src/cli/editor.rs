@@ -336,7 +336,9 @@ impl Line {
             30 | 31 => self
                 .history
                 .restore(&mut self.value, &mut self.cursor, byte == 30),
-            b'\t' | 32..=126 | 128..=255 => {
+            // Readline inserts ASCII file and group separators literally.
+            // The adjacent record and unit separators are redo and undo.
+            b'\t' | 28 | 29 | 32..=126 | 128..=255 => {
                 let mut bytes = Zeroizing::new([0u8; 4]);
                 let s = input_character(byte, input, &mut bytes)?;
                 self.history

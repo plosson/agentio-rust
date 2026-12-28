@@ -105,7 +105,7 @@ fn compare_bun_readline() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cases = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(cases.lines().count(), 128 + 6 * 10 * 6 + 5 * 10 * 3);
+    assert_eq!(cases.lines().count(), 4 + 128 + 6 * 10 * 6 + 5 * 10 * 3);
     for (i, case) in cases.lines().enumerate() {
         let edits: Vec<(String, String, usize)> = serde_json::from_str(case).unwrap();
         let mut line = super::Line::default();
