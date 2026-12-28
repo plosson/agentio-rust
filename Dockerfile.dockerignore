@@ -7,5 +7,6 @@
 !catalog.json
 !session/Cargo.*
 !session/src/**
+!scripts/install.sh
 !scripts/release.sh
 !LICENSE
