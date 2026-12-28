@@ -400,7 +400,6 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
                 db.name(&id, name, "contact")?;
             }
         }
-        Event::ContactRemoved(update) => db.remove_contact(&update.jid.to_non_ad_string())?,
         _ => {}
     }
     Ok(())
@@ -559,8 +558,10 @@ async fn run() -> Result<std::process::ExitCode, Failure> {
                 EventKind::HistorySync,
                 EventKind::GroupUpdate,
                 EventKind::MarkChatAsReadUpdate,
+                // Baileys projects a removal as an update with no name.
+                // Retain the archived label until another name replaces
+                // it, so a namesake cannot silently become the sole match.
                 EventKind::ContactUpdate,
-                EventKind::ContactRemoved,
             ],
             move |event, client| {
                 let db = hist.clone();

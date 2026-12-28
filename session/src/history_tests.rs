@@ -491,6 +491,20 @@ async fn compare_bun_history() -> Result<(), Failure> {
                     }
                     continue;
                 }
+                "contact-removed" => {
+                    use whatsapp_rust::wacore::types::events::ContactRemoved;
+                    let removal = ContactRemoved::builder()
+                        .jid(s(payload, "id").parse()?)
+                        .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
+                        .from_full_sync(false)
+                        .build();
+                    store_event(
+                        &mut archive,
+                        &Event::ContactRemoved(removal),
+                        s(&recording, "me"),
+                    )?;
+                    continue;
+                }
                 "contact-action" => {
                     use whatsapp_rust::protobuf::Message as _;
                     use whatsapp_rust::wacore::types::events::ContactUpdate;
@@ -661,7 +675,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 159);
+    assert_eq!(checks, 168);
     Ok(())
 }
 

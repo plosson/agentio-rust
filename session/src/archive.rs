@@ -271,13 +271,6 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
             .execute(self.db.borrow_mut())?;
         Ok(())
     }
-    pub fn remove_contact(&mut self, jid: &str) -> Result<(), Failure> {
-        let id = self.canonical(jid)?;
-        sql_query("DELETE FROM labels WHERE jid=? AND source='contact'")
-            .bind::<Text, _>(id)
-            .execute(self.db.borrow_mut())?;
-        Ok(())
-    }
     pub fn add(
         &mut self,
         chat: &str,
@@ -678,8 +671,9 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
         identity::resolve_name("saved", &db.contacts()?),
         Err(RecipientError("INVALID_PARAMS", _))
     ));
-    db.remove_contact(lid)?;
-    assert_eq!(db.contacts()?.len(), 3);
+    db.name(lid, "", "contact")?;
+    assert_eq!(db.contacts()?.len(), 4);
+    assert_eq!(db.recipient_name(pn)?.as_deref(), Some("Saved"));
     Ok(())
 }
 

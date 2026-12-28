@@ -31,7 +31,7 @@ function msg(id:number,text="body "+id,chat=alice,fromMe=false){
 }
 // Feed both libraries the same protobuf. Baileys derives names and
 // address mappings before the plugin sees the history event.
-const {proto,processHistoryMessage,processSyncAction,WAMessageStubType}=await import("baileys");
+const {proto,processHistoryMessage,processSyncAction,chatModificationToAppPatch,WAMessageStubType}=await import("baileys");
 const types=proto.HistorySync.HistorySyncType;
 async function wire(data:Parameters<typeof proto.HistorySync.encode>[0]){
   const bytes=proto.HistorySync.encode(data).finish();
@@ -468,6 +468,30 @@ async function checkSeparateChats(){
   }
 }
 await checkSeparateChats();
+// The phone's removal patch carries no replacement name. Compare what
+// remains in the archive when two people share the same saved name.
+const editedPhone="33681111341@s.whatsapp.net",editedLid="8841@lid",namesake="33681111342@s.whatsapp.net";
+await emit("messages.upsert",{type:"notify",messages:[
+  {...msg(8300,"saved conversation",editedLid),pushName:"Morgan Personal"}
+]});
+await syncContact(editedPhone,{fullName:"Morgan Reed",lidJid:editedLid});
+await syncContact(namesake,{fullName:"Morgan Reed"});
+const removal=chatModificationToAppPatch({contact:null},editedPhone);
+assert.equal(removal.operation,proto.SyncdMutation.SyncdOperation.REMOVE);
+steps.push({event:"contact-removed",payload:{id:editedPhone}});
+processSyncAction({index:removal.index,syncAction:{value:removal.syncAction},operation:removal.operation} as any,
+  {emit:socket.emit.bind(socket)} as any,{id:me});
+await tick();
+async function checkArchivedNames(){
+  await send("Morgan Reed","ambiguous");
+  assert.equal(steps.at(-1).expected.code,"INVALID_PARAMS");
+  assert.deepEqual(steps.at(-1).sent,[]);
+  await check("contacts",{query:"Morgan Reed"});
+  assert.equal(steps.at(-1).expected.length,2);
+  await check("read",{chat:editedLid,receipts:false});
+  assert.equal(steps.at(-1).expected.chat.name,"Morgan Reed");
+}
+await checkArchivedNames();
 await session.stop();
 steps.push({event:"reopen"});
 const waitMs=20;
@@ -476,6 +500,13 @@ socket=api.last;
 socket.open();
 await tick();
 await checkSeparateChats();
+await checkArchivedNames();
+await syncContact(editedPhone,{fullName:"Morgan West",lidJid:editedLid});
+await check("contacts",{query:"Morgan"});
+await resolve("Morgan Reed");
+assert.equal(steps.at(-1).expected.jid,namesake);
+await check("read",{chat:"Morgan West",receipts:false});
+assert.equal(steps.at(-1).expected.messages[0].id,"8300");
 // Unlike the named fields above, the primary group participant may
 // be the phone or the hidden ID. The primary also receives the receipt.
 const alternateGroup="12101@g.us";
