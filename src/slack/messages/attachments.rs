@@ -97,10 +97,7 @@ fn store_response(
     mut response: ureq::http::Response<ureq::Body>,
 ) -> Result<u64> {
     let name = text(full, "name");
-    if response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
+    if crate::services::response_header(response.headers(), "content-type")
         .is_some_and(|s| s.starts_with("text/html"))
         && full["mimetype"] != "text/html"
     {

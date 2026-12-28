@@ -39,6 +39,7 @@ async function respond(req:Request):Promise<Response>{
        new Response(Bun.gzipSync(data),{headers:{"Content-Type":"image/jpeg","Content-Encoding":"gzip"}});
    }
    if(mode.startsWith("broken-result-")&&mode.endsWith("-large"))return new Response(resultBytes(2*1024*1024),{headers:{"Content-Type":"image/png"}});
+   if(mode==="image-parameter")return new Response(bytes,{headers:{"Content-Type":'image/png; name="café.png"'}});
    if(mode==="gone")return new Response("denied",{status:404});
    if(mode==="race-download")writeFileSync(out,"existing");
    return new Response(mode==="empty"?new Uint8Array():bytes,{headers:{"Content-Type":mode==="html"?"text/html":"IMAGE/PNG; charset=binary"}});
@@ -182,7 +183,7 @@ if(!https){
  assert(before.equals(readFileSync(vault)));
 }
 const swap=["swap","--source",source,"--target",target,"-o",out];
-for(const scenario of ["large","compressed","embedded"])await compare([...swap,"--json"],scenario);
+for(const scenario of ["image-parameter","large","compressed","embedded"])await compare([...swap,"--json"],scenario);
 
 await compare(["profile","add","--token","\ufeff"+token+"\ufeff"],"",true,"trimmed");
 await compare(["profile","remove"],"",true,"trimmed");

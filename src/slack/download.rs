@@ -50,10 +50,7 @@ impl Api<'_> {
                 ));
             }
         }
-        if !r
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
+        if !crate::services::response_header(r.headers(), "content-type")
             .is_some_and(|s| s.contains("text/html"))
         {
             return Err(Error(

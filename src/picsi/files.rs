@@ -174,10 +174,8 @@ impl Client<'_> {
                     "Could not download the swapped image (HTTP {status}){RECOVER}"
                 )));
             }
-            if !r
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
+            if !crate::services::response_header(r.headers(), "content-type")
+                .as_deref()
                 .and_then(|s| s.split(';').next())
                 .is_some_and(image_type)
             {

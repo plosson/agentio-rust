@@ -123,6 +123,7 @@ const server=await falcoProvider(()=>mode,async req=>{
  }
  if(p==="/api.billing/billing-documents/period/org")return json({BillingDocuments:[bill,{...bill,Id:"b2",Type:"CreditNote"},{...bill,Id:"b3",Type:"Estimate",CustomerName:"Other"}]});
  if(mode==="partial"&&p.endsWith("2"))return fail(404);
+ if(mode==="html-parameter")return new Response("<html>Unavailable</html>",{headers:{"Content-Type":'text/HTML; name="facturé.html"'}});
  if(mode==="html")return new Response("<html>",{headers:{"Content-Type":"text/HTML"}});
  if(p.startsWith("/api.billing/billing-documents/src/"))return new Response("%PDF-"+p.slice(-2),{headers:{"Content-Type":"application/pdf"}});
  if(p.startsWith("/peppol/document/")){
@@ -231,6 +232,10 @@ async function sequence(steps:Step[],seed=""){
 }
 const check=(...args:Step)=>sequence([args]);
 const p="peppol",fmt=["--format","json"],list=[p,"list"],get=[p,"get","p1","--output"],sync=[p,"sync","--output",out],extract=[...sync,"--extract-pdf"],billing=["invoices","sync","--output",out],mark=[p,"mark-paid","p1"],imp=[p,"import","p1"];
+// An HTML error returned with HTTP 200 must leave any previous invoice intact.
+await sequence([[[...get,root+"/custom.XML"],"html-parameter",false]],"overwrite");
+assert.equal(failures,0);
+assert.equal(readFileSync(root+"/custom.XML","utf8"),"previous content");
 await falcoProfiles("documents",[
  [...list,...fmt],[...get,root,"--extract-pdf"],extract,billing,[...imp,"--dry-run",...fmt]
 ],[[...mark,...fmt],[...imp,...fmt]],async(args,rust,remote)=>{

@@ -55,9 +55,7 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<tempfile::SpooledTempFil
     let bytes = crate::attachment::stage_download(r.body_mut().as_reader())?;
     // Only the Peppol UBL endpoint treats a 200 HTML response as an error.
     if !billing
-        && r.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
+        && crate::services::response_header(r.headers(), "content-type")
             .is_some_and(|s| s.to_ascii_lowercase().contains("html"))
     {
         return Err(Error(

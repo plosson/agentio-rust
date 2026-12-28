@@ -113,6 +113,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,tls,async fetch(re
     }
     if(mode==="redirect"&&method!=="/storage/final")return new Response(null,{status:302,headers:{location:"final"}});
     if(mode==="html"||mode==="html-file"||mode==="unused-file:files.info:size:deep")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
+    if(mode==="html-parameter")return new Response("<div class=quip-canvas-content><p>Résumé</p></div>",
+      {headers:{"content-type":'text/html; name="résumé.html"'}});
     if(mode==="signin")return new Response("<html>sign in</html>",{headers:{"content-type":"text/html"}});
     if(Number(mode))return new Response("denied",{status:Number(mode)});
     return new Response(new Uint8Array([0,2,4,255,1]),{headers:{"content-type":"application/octet-stream"}});
@@ -383,7 +385,7 @@ async function run(args:string[],input:string,rust:boolean,channel?:string,env=p
     writeFileSync(folder+"/manifest.csv","old",{mode:0o640});
   }
   if(mode==="manifest-dir")mkdirSync(folder+"/manifest.json");
-  if(mode==="signin"||mode==="scope-list")writeFileSync(folder+"/report.bin","keep this file");
+  if(mode==="signin"||mode==="scope-list"||mode==="html-parameter")writeFileSync(folder+"/report.bin","keep this file");
   if(mode==="blocked")writeFileSync(folder+"/file","original");
   const output=folder+"/custom.bin";
   const prior=mode==="overwrite"?(()=>{
@@ -445,6 +447,18 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+// A non-ASCII parameter must not hide an HTML sign-in response.
+// Canvas downloads, on the other hand, require this media type.
+await compare(["canvases","get","F000002","--json"],"html-parameter");
+for(const target of [folder,folder+"/report.bin"]){
+  await compare(["download","F000001","--out",target],"html-parameter",false);
+  assert.equal(readFileSync(folder+"/report.bin","utf8"),"keep this file");
+}
+await compare(["attachments","--since","2024-01-01","--until","2024-01-02","--out",folder,"--json"],"html-parameter",false);
+const rejectedHtml=JSON.parse(readFileSync(folder+"/manifest.json","utf8")).find(row=>row.fileId==="F000001");
+assert.equal(rejectedHtml.status,"failed");
+assert.match(rejectedHtml.error,/sign-in page/);
+assert(!existsSync(rejectedHtml.savedPath));
 if(process.argv.includes("--hubs")){
   const {compareSlackHubs}=await import("./slack-hubs");
   try{
