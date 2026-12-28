@@ -2,7 +2,7 @@ use crate::{
     cli::*,
     google::{items, text},
     profiles,
-    remote::Hub,
+    remote::{Hub, HubFailure, HubResult},
     services::{encode_component as enc, fields::Shape},
     vault,
 };
@@ -203,11 +203,11 @@ impl Client {
             remote: false,
         })
     }
-    fn error(&self, e: Error) -> Error {
+    fn error(&self, e: HubFailure) -> HubFailure {
         if self.remote {
             return e;
         }
-        match e.0 {
+        match e.code {
             "NETWORK_ERROR" => Error(
                 "NETWORK_ERROR",
                 format!("The agentio daemon is not running at {}\nSuggestion: Run: agentio daemon start", self.base),
@@ -216,19 +216,19 @@ impl Client {
                 "AUTH_FAILED",
                 "The daemon did not accept its own local token\nSuggestion: Restart it: agentio daemon start".into(),
             ),
-            "CONFIG_ERROR" if e.1.starts_with("The vault is locked") => Error(
+            "CONFIG_ERROR" if e.detail.starts_with("The vault is locked") => Error(
                 "VAULT_LOCKED",
                 format!("The daemon's vault is locked\nSuggestion: Unlock it at {}/ui", self.base),
             ),
-            _ => e,
-        }
+            _ => return e,
+        }.into()
     }
     fn request(
         &self,
         method: &str,
         path: &str,
         b: Value,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> HubResult<ureq::http::Response<ureq::Body>> {
         let timeout = Duration::from_secs(if path.ends_with("/media") { 255 } else { 15 });
         crate::remote::HubHttp {
             agent: &crate::services::http_agent(timeout),
@@ -238,12 +238,12 @@ impl Client {
         .fetch(method, path, Some(&b), None, timeout)
         .map_err(|e| self.error(e))
     }
-    fn status(&self, path: &str) -> Result<Value> {
+    fn status(&self, path: &str) -> HubResult<Value> {
         self.call("GET", path, Value::Null, reply_shape("status"))
     }
-    fn call(&self, method: &str, path: &str, b: Value, shape: Shape) -> Result<Value> {
+    fn call(&self, method: &str, path: &str, b: Value, shape: Shape) -> HubResult<Value> {
         let mut response = self.request(method, path, b)?;
-        crate::remote::hub_fields(response.body_mut(), shape)
+        Ok(crate::remote::hub_fields(response.body_mut(), shape)?)
     }
     fn pair(&self, a: &Args, number: Option<String>, id: &str) -> Result<()> {
         let p = format!("/v1/sessions/whatsapp/{}/pair", enc(id));
@@ -268,7 +268,8 @@ impl Client {
             }
         }
         let _guard = Guard(registration);
-        self.call("POST", &p, b, Shape::Acknowledgement)?;
+        self.call("POST", &p, b, Shape::Acknowledgement)
+            .map_err(|e| e.command_error(a))?;
         if !a.has("json") {
             if number.is_some() {
                 eprintln!(
@@ -299,21 +300,23 @@ impl Client {
                 use std::sync::mpsc::{RecvTimeoutError, channel};
                 let (send, receive) = channel();
                 let path = &p;
-                std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _ = send.send(self.call("GET", path, Value::Null, reply_shape("pair")));
-                })?;
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _ = send.send(self.call("GET", path, Value::Null, reply_shape("pair")));
+                    })
+                    .map_err(Error::from)?;
                 loop {
                     match receive.recv_timeout(Duration::from_millis(50)) {
                         Ok(result) => return result,
                         Err(RecvTimeoutError::Timeout) => check_interrupt(),
                         Err(RecvTimeoutError::Disconnected) => {
-                            return Err(config("Pairing poll stopped"));
+                            return Err(config("Pairing poll stopped").into());
                         }
                     }
                 }
             });
             check_interrupt();
-            let v = v?;
+            let v = v.map_err(|e| e.command_error(a))?;
             if v.is_null() {
                 return Err(js_missing_object(Some(&v), "state.state"));
             }
@@ -424,11 +427,11 @@ pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
     // login must not redirect this local edit to a different vault.
     let client = Client::target(home, None)?;
     let path = format!("/v1/profiles/whatsapp/{}", enc(id));
-    let failure = |e: Error| {
-        if e.0 == "PROFILE_NOT_FOUND" {
+    let failure = |e: HubFailure| {
+        if e.code == "PROFILE_NOT_FOUND" {
             profiles::missing("whatsapp", id)
         } else {
-            e
+            e.into()
         }
     };
     if let Some(to) = to {
@@ -582,7 +585,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
     let v = client.call("POST", &format!("{p}/{op}"), b, reply_shape(op))?;
     output::render(&client, &p, op, a, &v)
 }
-pub fn health(home: &Path, id: &str, hub: Option<&Hub>) -> Result<Value> {
+pub fn health(home: &Path, id: &str, hub: Option<&Hub>) -> HubResult<Value> {
     let path = format!("/v1/sessions/whatsapp/{}", enc(id));
     // Stay on the target selected for this report, even if a concurrent
     // login or logout changes the token file after profile discovery.

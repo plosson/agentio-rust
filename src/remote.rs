@@ -133,7 +133,7 @@ pub struct Hub {
 pub(crate) fn check_command(
     path: &[String],
     hub: std::result::Result<Option<&Hub>, &Error>,
-) -> Result<()> {
+) -> HubResult<()> {
     let Some(leaf) = path.last().map(String::as_str) else {
         return Ok(());
     };
@@ -160,7 +160,9 @@ pub(crate) fn check_command(
     if managed {
         hub.require_management()
     } else {
-        Err(hub.local_only(&path[path.len().saturating_sub(2)..].join(" ")))
+        Err(hub
+            .local_only(&path[path.len().saturating_sub(2)..].join(" "))
+            .into())
     }
 }
 
@@ -207,7 +209,7 @@ impl Hub {
     fn listing_report(&self) -> HubResult<&Value> {
         self.listing
             .get_or_init(|| {
-                self.fields_report(
+                self.get_fields(
                     "/v1/profiles",
                     Object(&[
                         (
@@ -258,16 +260,16 @@ impl Hub {
             .as_ref()
             .map_err(|e| Error(e.0, e.1.clone()))
     }
-    pub(crate) fn require_management(&self) -> Result<()> {
-        let listing = self.listing()?;
+    pub(crate) fn require_management(&self) -> HubResult<()> {
+        let listing = self.listing_report()?;
         if listing.is_null() {
-            return Err(js_missing_object(Some(listing), "l.canManageProfiles"));
+            return Err(js_missing_object(Some(listing), "l.canManageProfiles").into());
         }
         if listing.get("canManageProfiles").is_none() {
             return Err(config(format!(
                 "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
                 self.url
-            )));
+            )).into());
         }
         if listing["canManageProfiles"] != true {
             return Err(Error(
@@ -276,7 +278,7 @@ impl Hub {
                     "This token may not manage profiles on the vault hub at {}\nSuggestion: Ask the hub owner to allow this key to manage profiles",
                     self.url
                 ),
-            ));
+            ).into());
         }
         Ok(())
     }
@@ -286,13 +288,8 @@ impl Hub {
             .fetch(method, path, Some(&body), None, HUB_TIMEOUT)?;
         hub_json(res.body_mut())
     }
-    pub(crate) fn get_fields(&self, path: &str, shape: Shape) -> Result<Value> {
-        Ok(self.fields_report(path, shape)?)
-    }
-    fn fields_report(&self, path: &str, shape: Shape) -> HubResult<Value> {
-        let mut res = self
-            .http()
-            .fetch_report("GET", path, None, None, HUB_TIMEOUT)?;
+    pub(crate) fn get_fields(&self, path: &str, shape: Shape) -> HubResult<Value> {
+        let mut res = self.http().fetch("GET", path, None, None, HUB_TIMEOUT)?;
         Ok(hub_fields(res.body_mut(), shape)?)
     }
     fn http(&self) -> HubHttp<'_> {
@@ -309,8 +306,7 @@ impl Hub {
         path: &str,
         a: &Args,
     ) -> HubResult<ureq::http::Response<ureq::Body>> {
-        self.http()
-            .fetch_report("POST", path, None, Some(a), HUB_TIMEOUT)
+        self.http().fetch("POST", path, None, Some(a), HUB_TIMEOUT)
     }
     fn request_credentials(&self, path: &str, a: &Args) -> HubResult<Value> {
         let mut res = self.credential_response(path, a)?;
@@ -752,16 +748,6 @@ impl HubHttp<'_> {
         body: Option<&Value>,
         usage: Option<&Args>,
         timeout: Duration,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
-        Ok(self.fetch_report(method, path, body, usage, timeout)?)
-    }
-    fn fetch_report(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-        usage: Option<&Args>,
-        timeout: Duration,
     ) -> HubResult<ureq::http::Response<ureq::Body>> {
         let base = self.base;
         let offline = |reason: &str| {
@@ -843,7 +829,7 @@ impl HubHttp<'_> {
 
 // A device login can poll for ten minutes. Keep one connection pool for
 // the whole exchange, separate from the authenticated discovery client.
-pub(crate) fn device_requests(base: &str) -> impl Fn(&str, &Value) -> Result<Value> + '_ {
+pub(crate) fn device_requests(base: &str) -> impl Fn(&str, &Value) -> HubResult<Value> + '_ {
     let agent = hub_agent();
     move |suffix, body| {
         let http = HubHttp {
@@ -855,7 +841,7 @@ pub(crate) fn device_requests(base: &str) -> impl Fn(&str, &Value) -> Result<Val
     }
 }
 
-fn device_request(http: &HubHttp<'_>, suffix: &str, body: &Value) -> Result<Value> {
+fn device_request(http: &HubHttp<'_>, suffix: &str, body: &Value) -> HubResult<Value> {
     let path = format!("/v1/device{suffix}");
     let mut res = http.fetch("POST", &path, Some(body), None, HUB_TIMEOUT)?;
     let fields = if suffix.is_empty() {
@@ -883,7 +869,7 @@ fn device_request(http: &HubHttp<'_>, suffix: &str, body: &Value) -> Result<Valu
             ),
         ])
     };
-    hub_fields(res.body_mut(), fields)
+    Ok(hub_fields(res.body_mut(), fields)?)
 }
 // Keep credential JSON intact for the SDK, including individual escaped
 // UTF-16 units. Like JavaScript property access, only null or invalid JSON

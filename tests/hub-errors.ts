@@ -22,6 +22,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({error:"Rejected "+value,suggestion:"Remove "+encodeURIComponent(value)},{status:code});
   }
   if(path==="/v1/device")return Response.json({deviceCode,userCode:"TEST",interval:0.01,expiresIn:10});
+  if(route==="POST /v1/sessions/whatsapp/new/pair")return Response.json({state:"waiting"},{status:202});
   if(path==="/v1/profiles")return Response.json({profiles:["secrets","whatsapp","slack"].map(service=>({
     service,name:"demo",readOnly:false,hasCredentials:true})),canManageProfiles:true});
   if(path.endsWith("/credentials"))return Response.json({credentials:{values:{}},readOnly:false});
@@ -60,6 +61,25 @@ try{
   const row='"service":"secrets","name":"demo","readOnly":false,"hasCredentials":true';
   const grant='"credentials":{"values":{"sample":"synthetic"}},"readOnly":false';
   const detail='"code":"PERMISSION_DENIED","error":"Restricted","suggestion":"Request access"';
+  const signIn=["login",base,"--no-browser","--name","test"];
+  const pair=["whatsapp","profile","add","--profile","new"];
+  for(const [command,routes] of [
+    [signIn,["POST /v1/device","POST /v1/device/token"]],
+    [pair,["GET /v1/profiles","POST /v1/sessions/whatsapp/new/pair","GET /v1/sessions/whatsapp/new/pair"]],
+  ]){
+    for(target of routes){
+      for(reply of [
+        {code:"PERMISSION_DENIED",error:"Busy\nSuggestion: from proxy",suggestion:"Retry"},
+        {error:"Offline",suggestion:["wait","retry"]},
+      ]){
+        for(const flags of [[],["--json"]]){
+          await compareReply([...command,...flags],false);
+          const discovery=command===signIn?["GET /v1/profiles"]:[];
+          assert.deepEqual(calls,[...discovery,...routes.slice(0,routes.indexOf(target)+1)]);
+        }
+      }
+    }
+  }
   target="POST /v1/profiles/slack/demo/credentials";
   reply={code:"PERMISSION_DENIED",error:"Busy\nSuggestion: from proxy",suggestion:"Retry"};
   await compareReply(["slack","profile","list"],true);

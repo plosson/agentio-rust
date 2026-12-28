@@ -46,6 +46,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const json=Response.json;
  if(path==="/v1/profiles")return json({profiles:profiles.map(p=>({...p,service:"whatsapp"})),canManageProfiles:true,services:[]});
  if(mode in failuresByCode)return json({error:"session failure",code:mode,suggestion:"fixture hint"},{status:failuresByCode[mode]});
+ if(mode==="poll-diagnostic"&&method==="GET")return json({
+  code:"PERMISSION_DENIED",error:"Busy\nSuggestion: from proxy",suggestion:["wait","retry"]
+ },{status:403});
  if(mode==="malformed-json"&&!(path.endsWith("/pair")&&method==="POST"))return new Response("{");
  if(mode==="plain")return new Response("outage",{status:503});
  if(path.startsWith("/v1/profiles/"))return json({ok:true});
@@ -255,7 +258,7 @@ for(const hub of [false,true]){
                        {state:"error"},{state:"error",message:null}]){
   for(const flags of [[],["--json"]])await check([...pair,...flags],"outcome:"+JSON.stringify(outcome),outcome.state==="paired",hub);
  }
- for(const s of ["expired","error","AUTH_FAILED","VAULT_LOCKED",""])await check([...pair,"--json"],s,!s,hub);
+ for(const s of ["expired","error","AUTH_FAILED","VAULT_LOCKED","poll-diagnostic",""])await check([...pair,"--json"],s,!s,hub);
  await check([...pair,"--read-only"],"",true,hub,"");
  await check([...pair,"--phone","+1 (234) 567-890","--json"],"",true,hub,"");
 }

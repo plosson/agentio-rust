@@ -190,7 +190,7 @@ impl Plugin {
 pub struct Session {
     pub id: &'static str,
     pub run: fn(&Path, &Args, Option<Hub>) -> Result<()>,
-    pub health: fn(&Path, &str, Option<&Hub>) -> Result<Value>,
+    pub health: fn(&Path, &str, Option<&Hub>) -> crate::remote::HubResult<Value>,
     pub edit: fn(&Path, &str, Option<&str>) -> Result<()>,
 }
 

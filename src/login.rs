@@ -90,8 +90,8 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Token>) -> Resul
         ))
     };
     let start = match post("", &body) {
-        Err(Error("NOT_FOUND" | "AUTH_FAILED", _)) => return Err(unsupported()),
-        res => res?,
+        Err(e) if matches!(e.code, "NOT_FOUND" | "AUTH_FAILED") => return Err(unsupported()),
+        res => res.map_err(|e| e.command_error(a))?,
     };
     if !start["userCode"].is_string() || !start["deviceCode"].is_string() {
         return Err(unsupported());
@@ -141,12 +141,12 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Token>) -> Resul
         // would poll earlier than the hub requested, especially after a 429.
         thread::sleep(crate::services::timer_delay(interval_ms));
         let reply = match post("/token", &poll) {
-            Err(Error("NOT_FOUND", _)) => break,
-            Err(Error("RATE_LIMITED", _)) => {
+            Err(e) if e.code == "NOT_FOUND" => break,
+            Err(e) if e.code == "RATE_LIMITED" => {
                 interval_ms *= 2.0;
                 continue;
             }
-            res => res?,
+            res => res.map_err(|e| e.command_error(a))?,
         };
         match reply["status"].as_str() {
             Some("denied") => {

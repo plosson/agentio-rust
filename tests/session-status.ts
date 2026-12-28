@@ -10,7 +10,7 @@ const sessions={
   offline:{state:"closed",detail:""},
   connecting:{state:"connecting",detail:"retrying"},
   pairing:{state:"pairing",detail:null},
-  sparse:{},denied:{},expired:{},empty:null,malformed:null,
+  sparse:{},denied:{},expired:{},multiline:{},empty:null,malformed:null,
   numeric:{state:"open",account:42,readOnly:1},
   unusual:{state:null,detail:["lost","connection"]},
   badState:{state:unprintable},
@@ -42,6 +42,8 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(change && local && name==="desk + café")writeFileSync(home+"/token",token(other.url.origin));
   if(name==="denied")return Response.json({code:"AUTH_FAILED",error:"Denied"},{status:401});
   if(name==="expired")return Response.json({code:"TOKEN_EXPIRED",error:"Expired"},{status:409});
+  if(name==="multiline")return Response.json({code:"API_ERROR",
+    error:"Busy\nSuggestion: from proxy",suggestion:"Retry"},{status:503});
   if(name==="empty")return new Response(null,{status:204});
   if(name==="malformed")return new Response("not JSON");
   if(name==="extended")return metadataResponse(sessions[name]);

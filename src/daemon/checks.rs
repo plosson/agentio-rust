@@ -191,7 +191,7 @@ impl Report {
                 }
             }
             Step::Session(rx) => match rx.try_recv() {
-                Ok(result) => status::session_validation(result),
+                Ok(result) => status::session_validation(result.map_err(Into::into)),
                 Err(TryRecvError::Disconnected) => {
                     status::validation(Err(config("WhatsApp worker unavailable")))
                 }

@@ -96,9 +96,9 @@ fn failure_detail(code: &str, detail: &str) -> Value {
 }
 // Both the daemon's in-process probe and CLI session calls report one
 // unhealthy row on failure. Other profiles still get their checks.
-pub(crate) fn session_validation(result: Result<Value>) -> Value {
+pub(crate) fn session_validation(result: crate::remote::HubResult<Value>) -> Value {
     let session = match result {
-        Err(err) => return failure(err),
+        Err(err) => return failure_detail(err.code, &err.detail),
         Ok(Value::Null) => {
             return json!({"valid":false,"error":"null is not an object (evaluating 'session.state')"});
         }

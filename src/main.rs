@@ -276,7 +276,8 @@ fn run(
     let mut a = Args::parse(cat, args)?;
     // A replacement process must inherit the original, unread stdin.
     update::maybe(&a.path);
-    remote::check_command(&a.path, hub.as_ref().map(Option::as_ref))?;
+    remote::check_command(&a.path, hub.as_ref().map(Option::as_ref))
+        .map_err(|e| e.command_error(&a))?;
     if !configured
         && !a.path.iter().rev().take(2).any(|s| {
             matches!(
