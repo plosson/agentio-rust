@@ -35,7 +35,7 @@ pub fn run(
             streams::check_output()?;
         }
         let snapshot = Store::open(home.clone(), a)?.detach();
-        let report = local(&home, &snapshot, a, cat)?;
+        let report = local(&home, &snapshot, a, cat, None)?;
         if !human {
             println!("{}", js_json(&report, true));
         }
@@ -60,9 +60,25 @@ enum Source<'a> {
     Remote(&'a crate::remote::Hub, &'a Value),
 }
 
-fn local(home: &Path, snapshot: &Snapshot, a: &Args, cat: &Value) -> Result<Value> {
+// Keep the checked grant separate from the printable status report.
+struct PendingRenewal {
+    service: String,
+    name: String,
+    selected: Option<Value>,
+    reason: String,
+    credentials: Value,
+    definition: Value,
+}
+
+fn local(
+    home: &Path,
+    snapshot: &Snapshot,
+    a: &Args,
+    cat: &Value,
+    pending: Option<&mut Vec<PendingRenewal>>,
+) -> Result<Value> {
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"configDir":home,"services":{}});
-    collect(report, home, a, cat, Source::Local(snapshot))
+    collect(report, home, a, cat, Source::Local(snapshot), pending)
 }
 pub fn remote(
     hub: &crate::remote::Hub,
@@ -77,7 +93,7 @@ pub fn remote(
         report["canManageProfiles"] = flag.clone();
     }
     report["services"] = json!({});
-    let report = collect(report, home, a, cat, Source::Remote(hub, data))?;
+    let report = collect(report, home, a, cat, Source::Remote(hub, data), None)?;
     if a.has("json") {
         println!("{}", js_json(&report, true));
     }
@@ -143,6 +159,7 @@ fn check_profile(
     a: &Args,
     cat: &Value,
     source: Source<'_>,
+    credentials: &mut Value,
 ) -> Result<Value> {
     use crate::lifecycle::{Refresh, ensure_selected, update_selected};
     let plugin = crate::plugins::lookup(id);
@@ -180,10 +197,9 @@ fn check_profile(
         }
         Source::Local(snapshot) => snapshot,
     };
-    let mut credentials = snapshot.data["credentials"][id][name].clone();
     let definition = &snapshot.data["config"]["mcp"][id];
     if !crate::lifecycle::supported(id, &snapshot.data, cat) {
-        return validate(&credentials, true);
+        return validate(credentials, true);
     }
     let refresh = |policy, credentials: &mut Value| -> Result<bool> {
         let mut current = snapshot.reopen()?;
@@ -194,10 +210,10 @@ fn check_profile(
         *credentials = current.data["credentials"][id][name].clone();
         Ok(true)
     };
-    refresh(Refresh::Local, &mut credentials)?;
-    let result = validate(&credentials, true)?;
-    if retry(&result) && refresh(Refresh::Forced, &mut credentials)? {
-        return validate(&credentials, false);
+    refresh(Refresh::Local, credentials)?;
+    let result = validate(credentials, true)?;
+    if retry(&result) && refresh(Refresh::Forced, credentials)? {
+        return validate(credentials, false);
     }
     Ok(result)
 }
@@ -208,6 +224,7 @@ fn collect(
     a: &Args,
     cat: &Value,
     source: Source<'_>,
+    mut pending: Option<&mut Vec<PendingRenewal>>,
 ) -> Result<Value> {
     let data = match source {
         Source::Local(st) => &st.data,
@@ -256,6 +273,7 @@ fn collect(
                 }
                 other => other,
             };
+            let mut credentials = Value::Null;
             let missing = match source {
                 Source::Remote(..) => !stored
                     .as_ref()
@@ -264,6 +282,9 @@ fn collect(
                 Source::Local(st) => {
                     let stored = &st.data["credentials"][id][name];
                     crate::usage::local_read(&st.path, id, name, a, stored);
+                    if !a.has("no-test") {
+                        credentials = stored.clone();
+                    }
                     !vault::has_stored(&st.data, id, name)
                 }
             };
@@ -279,9 +300,36 @@ fn collect(
                     };
                     session_validation((session.health)(home, name, hub))
                 } else {
-                    checked(check_profile(id, name, row.get("profile"), a, cat, source))?
+                    checked(check_profile(
+                        id,
+                        name,
+                        row.get("profile"),
+                        a,
+                        cat,
+                        source,
+                        &mut credentials,
+                    ))?
                 };
                 apply(&mut row, &result);
+            }
+            if let Some(queue) = pending.as_deref_mut()
+                && let Source::Local(st) = source
+                && matches!(row["status"].as_str(), Some("invalid" | "no-creds"))
+            {
+                // A refresh during validation can rotate the grant. Remember
+                // the one actually checked, including an empty profile.
+                queue.push(PendingRenewal {
+                    service: id.to_owned(),
+                    name: name.to_owned(),
+                    selected: row.get("profile").cloned(),
+                    reason: row["error"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("no credentials")
+                        .to_owned(),
+                    credentials,
+                    definition: st.data["config"]["mcp"][id].clone(),
+                });
             }
             drop(progress);
             if let Some(output) = &output {
@@ -442,19 +490,8 @@ impl TextOutput {
 pub fn reauth(home: std::path::PathBuf, command: &Args, cat: &Value) -> Result<()> {
     // Keep the checked vault identity across the selection prompt and every hook.
     let snapshot = Store::open(home.clone(), command)?.detach();
-    let report = local(&home, &snapshot, command, cat)?;
     let mut invalid = Vec::new();
-    for (svc, rows) in report["services"].as_object().unwrap() {
-        for row in rows.as_array().unwrap() {
-            if matches!(row["status"].as_str(), Some("invalid" | "no-creds")) {
-                let reason = row["error"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("no credentials");
-                invalid.push((svc, js_field(row, "profile"), row.get("profile"), reason));
-            }
-        }
-    }
+    local(&home, &snapshot, command, cat, Some(&mut invalid))?;
     if invalid.is_empty() {
         println!("All profiles are valid.");
         return Ok(());
@@ -464,21 +501,29 @@ pub fn reauth(home: std::path::PathBuf, command: &Args, cat: &Value) -> Result<(
     } else {
         let options = invalid
             .iter()
-            .map(|(svc, name, _, reason)| format!("{svc} / {name} ({reason})"))
+            .map(|p| format!("{} / {} ({})", p.service, p.name, p.reason))
             .collect::<Vec<_>>();
         checkbox("Select profiles to re-authenticate:", &options, true)?
     };
     for index in selected {
-        let (svc, ref name, selected, _) = invalid[index];
+        let pending = &invalid[index];
+        let svc = &pending.service;
+        let name = &pending.name;
         let args = Args {
             path: command.path.clone(),
             reads: command.reads.clone(),
             pos: vec![svc.to_owned(), name.to_owned()],
             ..Args::default()
         };
-        let result = snapshot
-            .reopen()
-            .and_then(|store| crate::profiles::renew_selected(store, &args, cat, selected));
+        let result = snapshot.reopen().and_then(|store| {
+            crate::profiles::renew_selected(
+                store,
+                &args,
+                cat,
+                pending.selected.as_ref(),
+                Some((&pending.credentials, &pending.definition)),
+            )
+        });
         if let Err(e) = result {
             if e.0 == "PROMPT_CLOSED" {
                 return Err(e);

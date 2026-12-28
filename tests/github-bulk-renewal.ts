@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {mkdtempSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {networkInterfaces} from "node:os";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {withDashboard} from "./with-dashboard";
@@ -42,10 +42,11 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:"",AGENTIO_P
   AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 const bun=["bun","--preload",https?"./tests/github-registration.ts":"./tests/github-signin-preload.ts","../src/index.ts"];
 const rust=https?["./target/release/agentio"]:[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"];
-async function run(native:boolean,args:string[],keys?:string){
+async function run(native:boolean,args:string[],keys?:string,repair=false){
   calls.length=0;
   redirects.clear();
   writeFileSync(vault,seed,{mode:0o600});
+  const expectedProfiles=structuredClone(profiles);
   const cmd=native&&!https?rust:[...(native?rust:bun),...args];
   const terminal=["script","-qec",[
     "before=$(stty -g)",cmd.join(" "),"code=$?",
@@ -70,6 +71,20 @@ async function run(native:boolean,args:string[],keys?:string){
       start=err.length;
       const name=pending.match(/Re-authenticating github \/ (\w+)\.\.\./)![1];
       assert(!redirects.has(name));
+      if(repair&&name==="declined"){
+        // While the first sign-in is open another writer repairs both a
+        // rejected grant and an empty profile, and edits only metadata on a third.
+        const data=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),phrase));
+        for(const target of ["broken","missing"]){
+          data.credentials.github[target]={accessToken:"repaired-"+target,username:target};
+        }
+        const profile=expectedProfiles.github.find(p=>p.name==="expired")!;
+        profile.description="New label";
+        profile.readOnly=false;
+        data.config.profiles=expectedProfiles;
+        writeFileSync(vault+".new",await encryptVault(JSON.stringify(data),phrase),{mode:0o600});
+        renameSync(vault+".new",vault);
+      }
       const auth=new URL(pending.match(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/)![0]);
       const redirect=auth.searchParams.get("redirect_uri")!;
       redirects.set(name,redirect);
@@ -118,7 +133,7 @@ async function run(native:boolean,args:string[],keys?:string){
   }
   err=err.replace(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/g,"<authorize>");
   const data=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),phrase));
-  assert.deepEqual(data.config.profiles,profiles);
+  assert.deepEqual(data.config.profiles,expectedProfiles);
   return {prompts:[...redirects.keys()],calls:calls.slice(),out,err,grants:data.credentials.github};
 }
 async function dashboard(native:boolean,snapshot=seed){
@@ -145,6 +160,17 @@ async function dashboard(native:boolean,snapshot=seed){
   },env);
 }
 try{
+  const concurrent=await run(true,["reauth","--all"],undefined,true);
+  assert.deepEqual(concurrent.prompts,["declined","expired"]);
+  for(const name of ["broken","missing"]){
+    assert.equal(concurrent.grants[name].accessToken,"repaired-"+name);
+    assert(concurrent.err.includes("Failed to reauth github / "+name+": Profile changed since validation"));
+    assert(!concurrent.err.includes("repaired-"+name));
+  }
+  assert.equal(concurrent.grants.expired.accessToken,"new-expired");
+  assert.deepEqual(concurrent.calls,["check old-healthy","check old-declined","check old-broken","check old-expired",
+    "exchange expired","check new-expired"]);
+  console.log("Bulk renewal preserved concurrently repaired grants and retained metadata-only edits");
   for(const args of [["reauth","--all"],["reauth"]]){
     const expected=await run(false,args);
     assert.deepEqual(expected.prompts,["declined","broken","expired","missing"]);

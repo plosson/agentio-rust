@@ -787,7 +787,7 @@ pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let selected = renewal_name(&store.data, a)?.cloned();
-    renew_selected(store, a, cat, selected.as_ref())
+    renew_selected(store, a, cat, selected.as_ref(), None)
 }
 
 // A bulk selection is already resolved. Never interpret an imported empty
@@ -797,6 +797,7 @@ pub(crate) fn renew_selected(
     a: &Args,
     cat: &Value,
     selected: Option<&Value>,
+    checked: Option<(&Value, &Value)>,
 ) -> Result<()> {
     // The label is also the credential map key, but it does not identify
     // a profile uniquely. A legacy numeric name can coexist with its text.
@@ -816,6 +817,14 @@ pub(crate) fn renew_selected(
     };
     if !present(&store.data) {
         return Err(gone(svc, id));
+    }
+    // A previous prompt can stay open while someone else repairs this
+    // profile. Check under the vault lock before starting another sign-in.
+    if let Some((credentials, definition)) = checked
+        && (store.data["credentials"][svc][id] != *credentials
+            || store.data["config"]["mcp"][svc] != *definition)
+    {
+        return Err(config("Profile changed since validation"));
     }
     crate::usage::local(&store, svc, id, a);
     let snapshot = store.detach();
