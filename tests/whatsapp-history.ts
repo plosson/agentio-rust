@@ -87,6 +87,8 @@ await emit("contacts.upsert",[
   {id:"33611111116@s.whatsapp.net",name:"Élodie_Marie"},
   {id:"33611111117@s.whatsapp.net",name:"Zulu"},
   {id:"33611111118@s.whatsapp.net",name:"Åke"},
+  {id:"33611111119@s.whatsapp.net",name:"世"},
+  {id:"33611111120@s.whatsapp.net",name:"丗"},
 ]);
 await check("contacts");
 await check("contacts",{query:"  ÉLO  "});

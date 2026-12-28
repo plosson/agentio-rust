@@ -38,6 +38,7 @@ RUN cargo build --release --locked
 # Separate binary to keep the worker’s SQLCipher features out of the SQLite CLI.
 FROM rust:1-slim-bookworm AS session
 WORKDIR /work/session
+COPY vendor/agentio-collation /work/vendor/agentio-collation
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 COPY session/Cargo.* ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release -j 4 && cargo clean -p agentio-session --release && rm src/main.rs

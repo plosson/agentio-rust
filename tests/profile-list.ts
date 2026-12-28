@@ -4,7 +4,7 @@ import {Database} from "bun:sqlite";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/listings-");
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
-const names=["Zulu","école","_first","Alpha","alpha","École","eclair","alpha-1","alpha_2","ßeta","Åke","Zoë"];
+const names=["Zulu","école","_first","Alpha","alpha","École","eclair","alpha-1","alpha_2","ßeta","Åke","Zoë","世","丗","千","卄","丽","丼","中","⺦"];
 const nameOnly=new Set(["chatgpt","claude","elastic","higgsfield","jev","metube","pagerio","picsi","secrets","whatsapp"]);
 const services:string[]=require("../catalog.json").docs.commands.map(c=>c.command)
   .filter(c=>/^agentio [^ ]+ profile list$/.test(c)).map(c=>c.split(" ")[1]);
@@ -86,7 +86,7 @@ async function compare(args:string[],remote:boolean){
 try{
  const init=Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env});
  assert.equal(init.exitCode,0,init.stderr.toString());
- const seed=Bun.spawnSync(["bun","-e",`
+ const seed=Bun.spawnSync(["bun","-"],{env,stdin:Buffer.from(`
    import {updateVault} from "../src/vault/vault";
    const credentials=${JSON.stringify(Object.fromEntries(services.map(service=>[service,
      Object.fromEntries(names.map(name=>[name,grant(service,name)]))])))};
@@ -96,7 +96,7 @@ try{
        if(hasCredentials)(v.credentials[service]??={})[entry.name]=credentials[service][entry.name];
      }
    });
- `],{env});
+ `)});
  assert.equal(seed.exitCode,0,seed.stderr.toString());
  for(const remote of [false,true]){
    await compare(["profile","list","github"],remote);

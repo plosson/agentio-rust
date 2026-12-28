@@ -139,14 +139,7 @@ pub(crate) fn js_missing_object(value: Option<&Value>, expression: &str) -> Erro
 
 // Bun uses localeCompare for human-facing names. Keep protocol keys and
 // identifiers on their existing bytewise ordering.
-pub(crate) fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
-    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
-        std::sync::LazyLock::new(|| {
-            icu_collator::Collator::try_new(Default::default(), Default::default())
-                .expect("compiled ICU collation data")
-        });
-    COLLATOR.compare(left, right)
-}
+pub(crate) use agentio_collation::compare as compare_names;
 
 #[derive(Debug)]
 pub struct Error(pub &'static str, pub String);

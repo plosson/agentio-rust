@@ -1,0 +1,10 @@
+[package]
+name = "agentio-collation"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+icu_collator = { version = "=2.4.1", default-features = false, features = ["serde"] }
+icu_provider = { version = "=2.4.0", features = ["sync"] }
+icu_provider_blob = "=2.4.0"

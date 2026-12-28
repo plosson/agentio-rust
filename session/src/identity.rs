@@ -24,14 +24,7 @@ pub fn fold(name: &str) -> String {
 }
 /// Search ignores case, accents and spacing. Display order instead uses
 /// locale collation on the original labels and then on the JIDs.
-pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
-    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
-        std::sync::LazyLock::new(|| {
-            icu_collator::Collator::try_new(Default::default(), Default::default())
-                .expect("compiled ICU collation data")
-        });
-    COLLATOR.compare(a, b)
-}
+pub use agentio_collation::compare;
 pub fn contacts(mut rows: Vec<Value>, query: &str) -> Vec<Value> {
     let needle = fold(query);
     if !needle.is_empty() {

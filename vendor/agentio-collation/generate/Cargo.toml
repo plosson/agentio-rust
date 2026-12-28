@@ -1,0 +1,12 @@
+[package]
+name = "agentio-collation-data"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+icu_provider_source = "=2.4.1"
+icu_provider_blob = { version = "=2.4.0", features = ["export"] }
+icu_provider = { version = "=2.4.0", features = ["export"] }
+icu_collator = { version = "=2.4.1", default-features = false, features = ["serde"] }
+icu_normalizer = "=2.4.0"
