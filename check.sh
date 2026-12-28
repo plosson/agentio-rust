@@ -177,6 +177,14 @@ docker run --network none --rm "$image_prefix:ui-test" /work/browser-tests --ign
 build_test_image ui-handoff
 docker run --network none --rm -e RUST_TEST_BIN=/work/browser-tests "$image_prefix:ui-handoff" bun /work/rust/tests/gmail-pdf.ts
 docker run --network none --rm -w /work/rust -e RUST_TEST_BIN=/work/browser-tests "$image_prefix:ui-handoff" bun tests/gmail-profiles.ts
+(
+  set -- --network none --rm -w /work/rust
+  for host in www chat people gmail tasks docs sheets slides script; do
+    set -- "$@" --add-host "$host.googleapis.com:127.0.0.1"
+  done
+  docker run "$@" "$image_prefix:ui-handoff" sh tests/private-ca.sh \
+    google-organizer google-editors drive-profiles chat-profiles gmail-profiles
+)
 docker run --network none --rm "$image_prefix:ui-handoff"
 drop_test_image ui-handoff
 drop_test_image ui-test

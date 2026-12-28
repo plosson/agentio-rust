@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
-import {compareGoogleProfiles} from "./google-profiles";
+import {compareGoogleProfiles,googleListener} from "./google-profiles";
 
 const home=mkdtempSync("/tmp/gmail-profiles-"),pdf=home+"/invoice.pdf",dir=home+"/downloads",input=home+"/receipt.bin";
 const data=Buffer.from([1,0,254,13,10,255]);
@@ -24,7 +24,7 @@ const writes=[
   ["filters","delete","rule"],["label","abc","--apply","urgent"]
 ];
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...googleListener,async fetch(req){
   const u=new URL(req.url),path=u.pathname.replace(/^\/gmail\/v1\/users\/me/,"");
   const raw=await req.text(),body=raw?JSON.parse(raw):null;
   const envelope=body?.message??body;
@@ -33,7 +33,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     for(const [,token] of mime.matchAll(/multipart\/mixed; boundary="([^"]+)"/g))mime=mime.replaceAll(token,"boundary");
     envelope.raw=mime;
   }
-  calls.push({path:u.pathname,method:req.method,query:[...u.searchParams].sort(),body,auth:req.headers.get("authorization")});
+  calls.push({host:u.hostname,path:u.pathname,method:req.method,query:[...u.searchParams].sort(),body,auth:req.headers.get("authorization")});
   if(req.method==="DELETE"||path==="/messages/batchModify")return new Response(null,{status:204});
   switch(path){
     case "/messages":return Response.json(u.searchParams.has("pageToken")?

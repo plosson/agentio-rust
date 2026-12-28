@@ -4,7 +4,12 @@ import {encryptVault} from "../../src/vault/crypto";
 import {withDashboard} from "./with-dashboard";
 import catalog from "../catalog.json";
 
-assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const https=process.argv.includes("--https");
+assert(existsSync("/.dockerenv")&&(https||process.env.RUST_TEST_BIN));
+export const googleListener=https?{
+  hostname:"127.0.0.1",port:443,
+  tls:{key:Bun.file(process.env.HOME+"/server.key"),cert:Bun.file(process.env.HOME+"/server.pem")}
+}:{hostname:"127.0.0.1",port:0};
 type Suite={
   home:string,services:string[],reads:string[][],writes:string[][],missing:string[][],
   previews?:string[][],limitedWrites?:string[][],partial?:string[][],
@@ -32,7 +37,8 @@ export async function compareGoogleProfiles(suite:Suite){
     writeFileSync(vault,seed,{mode:0o600});
     writeFileSync(dir+"/vault.path",vault);
     const owner={...process.env,HOME:dir,AGENTIO_HOME:dir,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
-      AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",GOOGLE_FIXTURE:origin,
+      AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",
+      ...(https?{}:{GOOGLE_FIXTURE:origin}),
       NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",TZ:"UTC"};
     async function run(base=""){
       let token="",restricted="";
@@ -56,11 +62,13 @@ export async function compareGoogleProfiles(suite:Suite){
         const input=suite.input?.(step);
         async function invoke(native:boolean){
           suite.before?.(step);
-          const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","google::comparison::renewal_cli","--ignored","--nocapture"]:
+          const direct=native?["./target/release/agentio"]:["bun","../src/index.ts"];
+          const cmd=https?[...direct,...args]:
+            native?[process.env.RUST_TEST_BIN!,"--exact","google::comparison::renewal_cli","--ignored","--nocapture"]:
             ["bun","--preload","./tests/google-dashboard-preload.ts","../src/index.ts",...args];
-          const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:key,GOOGLE_ARGS:JSON.stringify(args)},stdin:input??"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
+          const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:key,...(https?{}:{GOOGLE_ARGS:JSON.stringify(args)})},stdin:input??"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
           const [code,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-          const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+          const out=native&&!https?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
           assert(!/fixture-g[a-z]+-|test-secret/.test(stdout+err)&&!(key&&(stdout+err).includes(key)));
           assert.equal(code===0,expect==="ok",cmd[0]+" "+args.join(" ")+" "+out+err);
           const requests=calls.splice(0);
@@ -104,7 +112,7 @@ export async function compareGoogleProfiles(suite:Suite){
           return {code,out,err,requests,snapshot};
         }
         const reference=await invoke(false);
-        assert.deepEqual(await invoke(true),reference);
+        assert.deepEqual(await invoke(true),reference,args.join(" "));
       }
       const readable=[...reads,...(suite.previews??[])];
       for(const step of readable)await check(step,"reader","ok");

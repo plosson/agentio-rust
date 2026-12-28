@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {mkdtempSync,readFileSync,rmSync,statSync,writeFileSync} from "node:fs";
-import {compareGoogleProfiles} from "./google-profiles";
+import {compareGoogleProfiles,googleListener} from "./google-profiles";
 import {driveBody} from "./drive-wire";
 
 const home=mkdtempSync("/tmp/chat-profiles-"),dir=home+"/export",output=home+"/file",input=home+"/agenda.bin";
@@ -24,11 +24,11 @@ const reads=[
 ];
 const writes=[["gchat","send","--space","Équipe","--thread","t","--attachment",input]];
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...googleListener,async fetch(req){
   const u=new URL(req.url),path=decodeURIComponent(u.pathname);
   const bytes=Buffer.from(await req.arrayBuffer());
   const body=driveBody(bytes,(req.headers.get("content-type")||"").replaceAll('"',""));
-  calls.push({path:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  calls.push({host:u.hostname,path:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   switch(path){
     case "/v1/people:listDirectoryPeople":return Response.json(u.searchParams.has("pageToken")?
       {people:[{resourceName:"people/2",names:[{displayName:"Jay"}]}],nextSyncToken:"stored"}:

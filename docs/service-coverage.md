@@ -59,7 +59,11 @@ This measures whether each command completed at least once with test data. It do
 
 ## Packaged CLI over HTTPS
 
-The [private CA suite](../tests/private-ca.sh) extends the historical table above. All 42 Spotify commands also passed through the packaged Linux ARM64 executable. This brings cumulative standalone command coverage to 197 of 405 across the two runs. The HTTPS fixture uses a temporary certificate authority and loopback addresses inside a Docker container with external networking disabled. Both CLIs use their normal service URLs without a test endpoint override. The suite matched 236 comparisons locally and through both vault hubs and checked 42 read-only key denials. It also checked that RSS and hub connections reject untrusted issuers and mismatched hostnames.
+The [private CA suite](../tests/private-ca.sh) extends the historical table above. The packaged Linux ARM64 executable passed all 42 Spotify commands and all 98 commands from the nine Google services. Combined with the original 155 commands, this brings cumulative standalone coverage to **295 of 405**. The remaining 110 have successful fixture coverage.
+
+The HTTPS fixture uses a temporary certificate authority and loopback addresses inside Docker with external networking disabled. Both CLIs use their normal service URLs without a test endpoint override. Spotify matched 236 comparisons locally and through both vault hubs, with 42 additional read-only key denials. RSS and hub connections rejected untrusted issuers and mismatched hostnames.
+
+The [Google suite](../tests/google-profiles.ts) compares request hostnames, paths, methods, query parameters, bodies and profile selection, alongside CLI output and exit codes. The packaged run used Rust [4cef546](https://github.com/PLOSSON/agentio-rust/commit/4cef546) with local vaults and both hub implementations. It covered Calendar and Tasks (21 commands), Docs, Sheets, Slides and Apps Script (34), Drive (15), Chat (9) and Gmail (19). Chromium printed synthetic messages and the suite compared the extracted PDF text. The routine Docker run uses the standalone CLI built by the `ui-handoff` stage.
 
 ## Live RSS verification
 

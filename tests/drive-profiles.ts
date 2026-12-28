@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
-import {compareGoogleProfiles} from "./google-profiles";
+import {compareGoogleProfiles,googleListener} from "./google-profiles";
 import {batchParts,driveBody} from "./drive-wire";
 
 const home=mkdtempSync("/tmp/drive-profiles-"),input=home+"/input.bin",output=home+"/output.bin";
@@ -10,10 +10,10 @@ const entry={id:"doc",name:"Budget",mimeType:"application/octet-stream",size:Str
 const folder={id:"dest",name:"Finance",mimeType:"application/vnd.google-apps.folder",capabilities:{canAddChildren:true}};
 const permission={id:"perm",type:"user",role:"commenter",emailAddress:"reviewer@example.org"};
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...googleListener,async fetch(req){
   const u=new URL(req.url),path=u.pathname,type=req.headers.get("content-type")||"";
   const bytes=Buffer.from(await req.arrayBuffer());
-  const info={path,method:req.method,query:Object.fromEntries(u.searchParams),auth:req.headers.get("authorization")};
+  const info={host:u.hostname,path,method:req.method,query:Object.fromEntries(u.searchParams),auth:req.headers.get("authorization")};
   if(path==="/batch/drive/v3"){
     const parts=batchParts(bytes.toString(),type,u);
     calls.push({...info,parts});

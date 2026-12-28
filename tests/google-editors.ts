@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {mkdtempSync,readFileSync,rmSync} from "node:fs";
-import {compareGoogleProfiles} from "./google-profiles";
+import {compareGoogleProfiles,googleListener} from "./google-profiles";
 
 const home=mkdtempSync("/tmp/google-editors-"),project=home+"/project",output=home+"/report.pdf";
 const services=["gdocs","gsheets","gslides","gscript"];
@@ -30,7 +30,7 @@ const writes=[
   ["gscript","push",project],["gscript","delete","work","--force"]
 ];
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...googleListener,async fetch(req){
   const u=new URL(req.url),path=decodeURIComponent(u.pathname);
   const raw=await req.text(),type=req.headers.get("content-type")||"";
   let body;
@@ -40,7 +40,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body={meta:JSON.parse(parts[0]),markdown:parts[1]};
   }else if(type.startsWith("text/markdown"))body={markdown:raw};
   else body=raw?JSON.parse(raw):null;
-  calls.push({path:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  calls.push({host:u.hostname,path:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.includes("/missing"))return Response.json({error:{code:404,message:"Not found"}},{status:404});
   if(req.method==="DELETE")return new Response(null,{status:204});
   if(path.startsWith("/upload/"))return Response.json({id:"work",name:"Review"});

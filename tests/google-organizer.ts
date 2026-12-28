@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {mkdtempSync,rmSync} from "node:fs";
-import {compareGoogleProfiles} from "./google-profiles";
+import {compareGoogleProfiles,googleListener} from "./google-profiles";
 
 const start="2026-03-26T14:30:00+01:00",end="2026-03-26T15:00:00+01:00";
 const range=["--from",start,"--to",end];
@@ -24,10 +24,10 @@ const writes=[
 const services=["gtasks","gcal"];
 const home=mkdtempSync("/tmp/google-organizer-");
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=Bun.serve({...googleListener,async fetch(req){
   const u=new URL(req.url),path=decodeURIComponent(u.pathname);
   const text=await req.text(),body=text?JSON.parse(text):null;
-  calls.push({path:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  calls.push({host:u.hostname,path:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.endsWith("/missing"))return Response.json({error:{code:404,message:"Not found"}},{status:404});
   if(req.method==="DELETE"||path.endsWith("/clear"))return new Response(null,{status:204});
   if(path.startsWith("/tasks/v1/")){
