@@ -366,6 +366,9 @@ fn lines(
             let rows = items(v, "items");
             let total = &v["total"];
             if kind == "entry" {
+                if !uris {
+                    check_interpolation(total)?;
+                }
                 let p = &v["playlist"];
                 emit(
                     format!(
@@ -425,6 +428,10 @@ fn lines(
                     ),
                 }
             }
+            if uris {
+                return Ok(());
+            }
+            check_interpolation(total)?;
             let remaining = provider_number(total) - offset - rows.len() as f64;
             if remaining > 0. {
                 let shown = decimal_string(offset + rows.len() as f64);

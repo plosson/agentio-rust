@@ -157,10 +157,20 @@ fn pages(
                 capped = true;
                 break;
             }
+            // Bun converts the cursor only when building the next request.
+            if rows.len() >= limit {
+                break;
+            }
+            check_interpolation(cursor)?;
             let raw = js_label(cursor);
             after = Some(doc.display(&raw))
-        } else if entries.len() < n || (js_truthy(&total) && offset >= provider_number(&total)) {
+        } else if entries.len() < n || rows.len() >= limit {
             break;
+        } else if js_truthy(&total) {
+            check_interpolation(&total)?;
+            if offset >= provider_number(&total) {
+                break;
+            }
         }
     }
     if capped || ((all || a.has("all")) && rows.len() >= ALL_ITEMS_CAP) {

@@ -205,6 +205,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req,listener){
     const items=Array.from({length:first?10:1},()=>({...track,name:first?"A\0d800":"B\ud800"}));
     return Response.json({tracks:{items}});
   }
+  if(mode.startsWith("payload:") && path==="/playlists/pagefixture")return Response.json({...playlist,id:"pagefixture"});
   if(mode.startsWith("payload:"))return Response.json(JSON.parse(mode.slice(8)));
   if(mode.startsWith("move-")){
     calls.at(-1).mime=req.headers.get("content-type");
@@ -563,6 +564,22 @@ async function checkValidation(){
   }
 }
 try{
+  // Only coerce a cursor or total when the client needs another page.
+  // Text output also uses the total for the remaining-item hint.
+  for(const bad of [{toString:null},["nested",{toString:false}]]){
+    for(const flags of [[],["--json"],["--uris-only"]]){
+      for(const limit of ["1","2"]){
+        await check(["library","list","--type","artists","--limit",limit,...flags],
+          "payload:"+JSON.stringify({artists:{items:[catalog.artist],cursors:{after:bad}}}));
+        await check(["top","tracks","--limit",limit,...flags],
+          "payload:"+JSON.stringify({items:[track],total:bad}));
+      }
+      await check(["top","tracks","--limit","51",...flags],
+        "payload:"+JSON.stringify({items:Array(50).fill(track),total:bad}));
+      await check(["playlist","items","spotify:playlist:pagefixture",...flags],
+        "payload:"+JSON.stringify({items:[{track}],total:bad}));
+    }
+  }
   // Ownership checks need only the account ID, even when /me also returns links.
   for(const field of ["uri","external_urls","display_name"]){
     await check(["playlist","list","--owned","--json"],"identity:"+field);

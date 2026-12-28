@@ -140,6 +140,8 @@ Jev covers all three question types, model selection, threshold exits and a prov
 
 [Spotify CLI validation](../tests/spotify-cli.ts) compares exit codes, stdout and stderr with Bun for malformed input, missing options, empty pipes, unknown profiles and read-only operations. It checks which error takes priority when several arguments are invalid and which profile wins when both `player queue` and `add` receive a profile flag. These checks use a disposable vault without a Spotify connection.
 
+[Spotify pagination checks](../tests/spotify-commands.ts) compare 36 cases with malformed artist cursors and item totals. The clients stop before requesting another page if they cannot convert the continuation value. A completed page needs no cursor. Text output uses the total for the playlist heading or the remaining-item hint, while JSON preserves the original value and URI-only output skips it.
+
 [Spotify playlist cleanup](../tests/spotify-commands.ts) tracks the connections used to read playlist metadata, fetch two pages and remove a duplicate. Both clients reuse one connection when the server keeps it open. When the server closes it after the first page, both reconnect once and send the deletion exactly once.
 
 [Spotify profile checks](../tests/spotify-profiles.ts) compare all 42 commands in the Bun and Rust CLIs, locally and through each vault daemon. A simulated provider records the authenticated requests, including queue order, playlist changes, cover uploads and library edits. The suite compares stdout, stderr and exit status. It separately checks the Rust client's enforcement of read-only hub keys on writable profiles, including all 21 write operations. The pinned Bun client relies on the Spotify credential's read-only flag for these operations.
