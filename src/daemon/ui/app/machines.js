@@ -167,7 +167,7 @@ ACTIONS['cancel-scope'] = () => { state.ui.editScope = null; render(); };
 
 /** Replaces a key in `state.keys` with the daemon's answer. */
 function storeKey(key) {
-  state.keys = state.keys.map((k) => (k.id === key.id ? key : k));
+  storeKeys(state.keys.map((k) => (k.id === key.id ? key : k)));
 }
 
 async function patchKey(id, body) {
@@ -252,7 +252,7 @@ ACTIONS['revoke-machine'] = async (el) => {
   const res = await api(`/ui/api/keys/${encodeURIComponent(k.id)}`, { method: 'DELETE' });
   if (res.lost) return;
   if (!res.ok) { toast(res.error, 'error'); return; }
-  state.keys = state.keys.filter((x) => x.id !== k.id);
+  storeKeys(state.keys.filter((x) => x.id !== k.id));
   state.ui.revoked = { id: k.id, name: k.name, refs };
   render();
 };

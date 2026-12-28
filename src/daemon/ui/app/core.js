@@ -12,6 +12,8 @@ const newDashboard = () => ({
   pending: [],
   results: new Map(),
   loaded: false,
+  revision: 0,
+  refreshed: { profiles: 0, keys: 0, pending: 0 },
   // entrance: the next view drawn may animate in (set on every move).
   ui: { listScroll: {}, entrance: true },
 });
@@ -304,10 +306,28 @@ async function passkeyCeremony(kind, options) {
   }
 }
 
+// A refresh can finish after a later edit or poll. Order reads by when
+// they started and local edits by when the hub confirmed the change.
+// Waiting sign-ins and machines can refresh independently of profiles.
+function storeKeys(keys, revision = ++state.revision) {
+  if (revision < state.refreshed.keys) return false;
+  state.refreshed.keys = revision;
+  state.keys = keys;
+  return true;
+}
+
+function storePending(requests, revision) {
+  if (revision < state.refreshed.pending) return;
+  state.refreshed.pending = revision;
+  state.pending = requests;
+}
+
 /** Profiles (without testing them), machines and waiting sign-ins. */
 async function loadAll() {
+  const revision = ++state.revision;
   const [status, keys, pending, services] = await Promise.all([api('/ui/api/status?test=false'), api('/ui/api/keys'), api('/ui/api/authorize'), api('/ui/api/services')]);
   if (status.lost || keys.lost || pending.lost || services.lost) return false;
+  if (revision < state.refreshed.profiles) return false;
   if (!state.loaded && status.status === 0) { showUnreachable(); return false; }
   for (const res of [status, keys, pending]) if (!res.ok) toast(res.error, 'error');
   // Quietly kept as it was on failure: a hub older than the route answers 404, and the page still works without it.
@@ -317,16 +337,18 @@ async function loadAll() {
     state.rows = Object.entries(status.body.services).flatMap(([service, list]) =>
       list.map((p) => ({ service, profile: p.profile, readOnly: Boolean(p.readOnly), description: p.description, status: p.status, info: p.info, error: p.error, account: p.account, url: p.url, serviceUrl: p.serviceUrl })));
   }
-  if (keys.ok) state.keys = keys.body.keys;
-  if (pending.ok) state.pending = pending.body.requests;
+  state.refreshed.profiles = revision;
+  if (keys.ok) storeKeys(keys.body.keys, revision);
+  if (pending.ok) storePending(pending.body.requests, revision);
   state.loaded = true;
   state.loadedAt = Date.now();
   return true;
 }
 
 async function loadPending() {
+  const revision = ++state.revision;
   const res = await api('/ui/api/authorize');
-  if (res.ok) state.pending = res.body.requests;
+  if (res.ok) storePending(res.body.requests, revision);
 }
 
 /** No answer from the hub before anything loaded: a system page, not a blank screen. */

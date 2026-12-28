@@ -123,7 +123,7 @@ SUBMITS['auth-approve'] = async (form) => {
   // The Overview greets it once: the new machine slides into its list.
   state.ui.justConnected = res.body.key.id;
   // The replaced key is gone on the hub; drop it here too.
-  state.keys = [...state.keys.filter((k) => k.id !== res.body.replaced), res.body.key];
+  storeKeys([...state.keys.filter((k) => k.id !== res.body.replaced && k.id !== res.body.key.id), res.body.key]);
   await loadPending();
   render();
 };

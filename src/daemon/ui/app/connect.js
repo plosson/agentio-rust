@@ -122,9 +122,9 @@ async function pollWaiting() {
   await loadPending();
   if (state.pending.map((r) => r.userCode).join(' ') === before) return;
   if (before) {
+    const revision = ++state.revision;
     const keys = await api('/ui/api/keys');
-    if (keys.ok) {
-      state.keys = keys.body.keys;
+    if (keys.ok && storeKeys(keys.body.keys, revision)) {
       greetNewMachine(state.keys.find((k) => !known.has(k.id)));
     }
   }
@@ -181,7 +181,7 @@ SUBMITS['create-key'] = async (form) => {
   const res = await api('/ui/api/keys', { method: 'POST', body: JSON.stringify({ ...input, url: location.origin }) });
   if (res.lost) return;
   if (!res.ok) { button.disabled = false; button.textContent = 'Create key'; toast(res.error, 'error'); return; }
-  state.keys = [...state.keys, res.body.key];
+  storeKeys([...state.keys.filter((k) => k.id !== res.body.key.id), res.body.key]);
   state.ui.byHand = false;
   showKey(res.body.key, res.body.token, 'created');
 };

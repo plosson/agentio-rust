@@ -138,27 +138,35 @@ try:
     wait.until(lambda b: "Working" in visible("#main").text)
     assert "1 secret" in visible("#main").text
     assert "PRIVATE_" not in browser.page_source
+    def hold_refresh(path="/ui/api/status?test=false"):
+        # Delay one real response until a newer action has completed.
+        browser.execute_script("""
+            const request = window.fetch, path = arguments[0];
+            window.fetch = async (...args) => {
+                const response = await request(...args);
+                if (args[0] === path) {
+                    window.fetch = request;
+                    await new Promise(resolve => { window.finishRefresh = resolve; });
+                }
+                return response;
+            };
+            document.dispatchEvent(new Event('visibilitychange'));
+        """, path)
+        wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function' && window.activeCalls === 0"))
+
+    def release_refresh():
+        browser.execute_async_script("""
+            const done = arguments[0];
+            window.finishRefresh();
+            delete window.finishRefresh;
+            requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+        """)
+
     # Complete a background refresh after the owner has left the dashboard.
-    browser.execute_script("""
-        const request = window.fetch;
-        window.fetch = async (...args) => {
-            const response = await request(...args);
-            if (args[0] === '/ui/api/status?test=false') {
-                window.fetch = request;
-                await new Promise(resolve => { window.finishRefresh = resolve; });
-            }
-            return response;
-        };
-        document.dispatchEvent(new Event('visibilitychange'));
-    """)
-    wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function'"))
+    hold_refresh()
     click('.sign-out')
     visible("#passphrase")
-    browser.execute_async_script("""
-        const done = arguments[0];
-        window.finishRefresh();
-        requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
-    """)
+    release_refresh()
     assert "Sign in to continue" in visible("#main").text
     # A new sign-in must start with an untested profile even in the same tab.
     visible("#passphrase").send_keys(password)
@@ -169,6 +177,7 @@ try:
     click('[data-action="test-one"]')
     wait.until(lambda b: "1 secret" in visible("#main").text)
     print("Chromium verified fresh profile checks and delayed refresh handling across sign-out")
+    hold_refresh()
     click('[data-focus="description-input"]')
     label = "Finance <b>example</b>"
     field = visible("#description-input")
@@ -189,6 +198,8 @@ try:
                 .catch(() => done(null));
         """) == "Shared inbox"
     wait.until(lambda b: label in visible("#main").text)
+    release_refresh()
+    assert label in visible("#main").text, "A delayed refresh reverted the saved description"
     browser.refresh()
     wait.until(lambda b: label in visible("#main").text)
     client = dict(env, AGENTIO_HOME=home + "/client")
@@ -200,6 +211,8 @@ try:
     visible('form[data-submit="auth-approve"]')
     assert code["userCode"] in visible("#main").text
     assert socket.gethostname() in visible("#main").text
+    # Hold a snapshot with the old waiting request and no paired machines.
+    hold_refresh("/ui/api/authorize")
     # A CLI still polling during approval must not block other dashboard
     # calls or see its key before the vault write succeeds.
     with open(home + "/vault/rust.lock", "a") as lock:
@@ -226,6 +239,12 @@ try:
         visible('[data-tab="' + tab + '"].on')
         wait.until(lambda b: tab in b.execute_script("return document.querySelector('#main').innerText + document.querySelector('#list').innerText").lower())
         wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+        if tab == "machines":
+            visible('#list a[href^="#machine="]')
+            release_refresh()
+            assert len(browser.find_elements(By.CSS_SELECTOR, '#list a[href^="#machine="]')) == 1
+            assert code["userCode"] not in visible("#main").text
+            print("Chromium verified a delayed refresh cannot undo pairing or restore the waiting request")
         if tab == "usage":
             stats = " ".join(visible(".usage-stats").text.split())
             assert "1 of 7" in stats and "7 machines" in stats, stats
@@ -275,6 +294,7 @@ try:
     changed = remote_status(client)
     assert [row["profile"] for row in changed["services"]["secrets"]] == ["demo"]
     assert changed["canManageProfiles"] and not changed["services"]["secrets"][0].get("readOnly", False)
+    hold_refresh("/ui/api/keys")
     click('[data-action="edit-rate"]')
     field = visible("#rate-input")
     field.clear()
@@ -286,6 +306,9 @@ try:
     field.send_keys("41")
     click('form[data-submit="save-rate"] .primary')
     wait.until(lambda b: "41/min" in visible("#main").text)
+    release_refresh()
+    assert "41/min" in visible("#main").text, "A delayed refresh reverted the machine limit"
+    print("Chromium verified saved descriptions and machine limits survive older dashboard responses")
     browser.refresh()
     wait.until(lambda b: "41/min" in visible("#main").text)
     assert "Client <office>" in visible("#main h1").text

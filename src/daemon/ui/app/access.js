@@ -40,7 +40,7 @@ ACTIONS['toggle-cell'] = async (el) => {
   const res = await api(`/ui/api/keys/${encodeURIComponent(key.id)}`, { method: 'PATCH', body: JSON.stringify({ allowedProfiles: change.allowedProfiles }) });
   if (res.lost) return;
   if (!res.ok) { el.disabled = false; toast(res.error, 'error'); return; }
-  state.keys = state.keys.map((k) => (k.id === key.id ? res.body : k));
+  storeKey(res.body);
   const now = res.body.allowedProfiles.includes(el.dataset.ref);
   toast(now ? `${key.name} can use ${el.dataset.ref}` : `${key.name} can no longer use ${el.dataset.ref}`);
   render();
