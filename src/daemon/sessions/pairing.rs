@@ -60,7 +60,7 @@ enum Phase {
     },
     // The phone has finished. Discard its code and scan deadline while
     // the daemon waits for the writer, keeping the account private.
-    Saving(Value),
+    Saving(Option<Instant>),
     RollingBack {
         status: Value,
         deadline: Instant,
@@ -128,25 +128,39 @@ impl Pending {
         };
     }
 
-    fn advance(&mut self) -> Result<Option<Value>> {
-        let (started, waiting, next_probe) = match &mut self.phase {
-            Phase::Saving(status) => return Ok(Some(status.clone())),
+    fn advance(&mut self, home: &Path) -> Result<Option<Value>> {
+        match &mut self.phase {
             Phase::RollingBack { .. } => return Ok(None),
-            Phase::Linking {
-                started,
-                waiting,
-                next_probe,
-            } => (started, waiting, next_probe),
-        };
-        if started.elapsed() >= Duration::from_secs(180) {
-            return Ok(Some(json!({"state":"expired"})));
-        }
-        if let Some(next) = *next_probe {
-            if Instant::now() >= next {
+            Phase::Saving(None) => {
+                self.check_worker()?;
+                // The phone may have logged out without killing the worker.
+                // Never hold the writer while waiting for a fresh reply.
+                if crate::store::try_writer_lock(home)?.is_none() {
+                    return Ok(None);
+                }
                 self.worker.start("status", &Value::Null, true)?;
-                *next_probe = None;
+                self.phase = Phase::Saving(Some(Instant::now() + Duration::from_secs(2)));
+                return Ok(None);
             }
-            return Ok(None);
+            Phase::Saving(Some(deadline)) => {
+                if Instant::now() >= *deadline {
+                    return Err(down());
+                }
+            }
+            Phase::Linking {
+                started, next_probe, ..
+            } => {
+                if started.elapsed() >= Duration::from_secs(180) {
+                    return Ok(Some(json!({"state":"expired"})));
+                }
+                if let Some(next) = *next_probe {
+                    if Instant::now() >= next {
+                        self.worker.start("status", &Value::Null, true)?;
+                        *next_probe = None;
+                    }
+                    return Ok(None);
+                }
+            }
         }
         let v = match self.worker.answers.try_recv() {
             Ok(reply) => reply?.0,
@@ -159,7 +173,6 @@ impl Pending {
                 if let Some(account) = v.get("account") {
                     status["account"] = account.clone();
                 }
-                self.phase = Phase::Saving(status.clone());
                 Ok(Some(status))
             }
             "needs_pairing" | "closed" | "replaced" => {
@@ -171,6 +184,12 @@ impl Pending {
             "expired" => Ok(Some(json!({"state":"expired"}))),
             "error" => Ok(Some(json!({"state":"error","message":v["message"]}))),
             _ => {
+                let Phase::Linking {
+                    waiting, next_probe, ..
+                } = &mut self.phase
+                else {
+                    return Err(down());
+                };
                 *waiting = json!({"state":"waiting"});
                 for field in ["qr", "code"] {
                     if let Some(value) = v[field].as_str() {
@@ -196,6 +215,7 @@ impl Pending {
         // vault. Abandon a dead worker even if the lock is still busy.
         self.check_worker()?;
         let Some(mut store) = vault.try_open(pw)? else {
+            self.phase = Phase::Saving(None);
             return Ok(None);
         };
         if !self.permitted(id, &store.data) {
@@ -364,7 +384,7 @@ impl Sessions {
                 continue;
             }
             let result = if p.permitted(id, data) {
-                p.advance()
+                p.advance(home)
             } else {
                 Err(denied())
             };

@@ -25,17 +25,27 @@ writeFileSync(home+"/vault.enc",await encryptVault(JSON.stringify({
 writeFileSync(cli+"-session",`#!/usr/local/bin/bun
 import {appendFileSync,existsSync,writeSync} from "node:fs";
 import {createInterface} from "node:readline";
-let pairing=false;
+let pairing=false,lost=false;
 for await(const line of createInterface({input:process.stdin})){
   const {op,params,pairing:link}=JSON.parse(line);
   if(!op){pairing=link;continue}
   if(pairing&&op==="status"){
     const file=import.meta.dir+"/pair-"+process.cwd().split("/").pop();
+    if(lost){
+      console.log(JSON.stringify({result:{state:"needs_pairing",detail:"the phone logged this device out"}}));
+      continue;
+    }
     writeSync(1,JSON.stringify({result:{state:"connected",account:"+12345678"}})+"\\n");
     appendFileSync(file,process.pid+"\\n");
     while(!existsSync(file+".release"))await Bun.sleep(5);
+    if(existsSync(file+".unlink")){
+      lost=true;
+      appendFileSync(file+".unlinked","ready");
+      continue;
+    }
     process.exit(1);
   }
+  if(lost&&op==="logout"){console.log(JSON.stringify({result:null}));break}
   if(op==="status"){console.log(JSON.stringify({result:{state:"connected"}}));continue}
   if(op!=="send")process.exit(2);
   const name=params.text, file=import.meta.dir+"/"+name;
@@ -58,18 +68,18 @@ try{
   assert.equal(JSON.parse(new TextDecoder().decode(first.value)).event,"listening");
   const {url,token}=await Bun.file(home+"/daemon.json").json();
   const headers={authorization:"Bearer "+token};
-  // The new worker can die while a different writer holds the vault lock.
+  // The worker can exit or stay alive and lose its link while the writer is busy.
   // Never publish that link or discard the old archive on replacement.
   const root=home+"/sessions/whatsapp";
   const original=readdirSync(root).sort();
-  for(const name of ["new","kept"]){
+  for(const unlink of [false,true])for(const name of ["new","kept"]){
     const urlPair=url+"/v1/sessions/whatsapp/"+name+"/pair";
     const poll=async()=>{
       const response=await fetch(urlPair,{headers,signal:AbortSignal.timeout(1500)});
       assert.equal(response.status,200);
       return response.json();
     };
-    const failed={state:"error",message:"WhatsApp worker unavailable"};
+    const failed={state:"error",message:unlink?"the phone logged this device out":"WhatsApp worker unavailable"};
     await holdWriter(home,async()=>{
       const start=await fetch(urlPair,{method:"POST",headers,body:'{"readOnly":true}'});
       assert.equal(start.status,202);
@@ -79,12 +89,19 @@ try{
       await until(()=>existsSync(file)&&readFileSync(file,"utf8").includes("\n"));
       await Bun.sleep(200);
       assert.deepEqual(await poll(),{state:"waiting"});
+      if(unlink)writeFileSync(file+".unlink","yes");
       writeFileSync(file+".release","ok");
+      if(unlink){
+        await until(()=>existsSync(file+".unlinked"));
+        return;
+      }
       // Cleanup must finish even while the vault writer remains blocked.
       await until(()=>!existsSync(root+"/"+folder));
       assert.deepEqual(await poll(),failed);
     });
-    assert.deepEqual(await poll(),failed);
+    let result=await poll();
+    for(let i=0;i<60&&result.state==="waiting";i++){await Bun.sleep(50);result=await poll()}
+    assert.deepEqual(result,failed);
     assert.deepEqual(readdirSync(root).sort(),original);
     const vault=JSON.parse(await decryptVault(readFileSync(home+"/vault.enc","utf8"),phrase));
     assert.deepEqual(vault.credentials.whatsapp,whatsapp);
@@ -93,7 +110,7 @@ try{
     const prior=await fetch(url+"/v1/sessions/whatsapp/kept",{headers});
     assert.equal((await prior.json()).state,"open");
   }
-  console.log("Worker exit while saving abandoned new links and preserved the old profile and archive");
+  console.log("Worker exit and phone logout during delayed saves preserved the old profile and archive");
   for(const name of cases){
     const file=home+"/"+name,endpoint=url+"/v1/sessions/whatsapp/"+name;
     const send=(text:string)=>fetch(endpoint+"/send",{method:"POST",headers,
