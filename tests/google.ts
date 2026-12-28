@@ -85,7 +85,7 @@ export function redirect(url:string,resources:any[]){
 
 export async function compareGoogle(
   register:(program:Command)=>void, argv:string[], base:string, calls:unknown[],
-  options:{accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string|Uint8Array, invalid?:boolean, resetFiles?:()=>void,
+  options:{omitResetUrl?:boolean,accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string|Uint8Array, invalid?:boolean, resetFiles?:()=>void,
     renderedOutput?:{path:string,read:()=>string}}={}
 ){
   const program=new Command();
@@ -123,7 +123,9 @@ export async function compareGoogle(
         (["gmail","gchat","gdocs","gcal","gtasks","gdrive","gscript","gsheets","gslides"].includes(argv[0]) && e instanceof TypeError) ||
         (argv[0]==="gscript" && e instanceof SyntaxError);
       if(!e.code && !native)throw e;
-      const code=native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code;
+      // handleError only exposes codes from CliError, even if an SDK
+      // exception carries a numeric HTTP status or a socket error code.
+      const code=e instanceof errors.CliError?e.code:"UNKNOWN_ERROR";
       expected+=code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
     }
   }
@@ -183,6 +185,12 @@ export async function compareGoogle(
   }
   const timing=(s:string)=>argv[0]==="gchat" && argv[1]==="attachments"?s.split("\n").sort().join("\n"):argv[0]==="gmail"?s.replace(/(\] chunk .*? in )\d+ms/g,"$1<duration>ms"):s;
   const timestamp=(s:string)=>argv[0]==="gchat" && argv[1]==="directory"?s.replace(/Fetched at: \d{4}-.*Z/,"Fetched at: <time>"):s;
+  // Rust deliberately excludes request URLs from network diagnostics.
+  // Strip only the loopback Gaxios prefix from the Bun error on disconnect.
+  if(options.omitResetUrl){
+    expected=expected.replace(/request to http:\/\/127\.0\.0\.1:\d+\/\S* failed, reason: (?=ECONNRESET:)/,"");
+    assert(!actual.includes(new URL(base).origin));
+  }
   try {assert.deepEqual(ordered(calls),ordered(reference)); assert.equal(timestamp(actual),timestamp(expected));assert.equal(timing(err),timing(expectedErr));}
   catch(e){console.error(argv);throw e;}
 }

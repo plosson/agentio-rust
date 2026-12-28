@@ -12,7 +12,7 @@ export const googleListener=https?{
 }:{hostname:"127.0.0.1",port:0};
 type Suite={
   home:string,services:string[],reads:string[][],writes:string[][],missing:string[][],
-  previews?:string[][],limitedWrites?:string[][],partial?:string[][],
+  previews?:string[][],limitedWrites?:string[][],partial?:string[][],failedLookup?:string[][],
   calls:any[],origin:string,input?:(step:string[])=>Buffer|undefined,
   snapshot?:(step:string[],out:string,profile:string)=>unknown,
   before?:(step:string[])=>void,verify?:(step:string[],requests:any[],input?:Buffer)=>void
@@ -57,7 +57,7 @@ export async function compareGoogleProfiles(suite:Suite){
         restricted=grant("restricted","--read-only");
       }
       const env=daemon?{...owner,HOME:dir+"/client",AGENTIO_HOME:dir+"/client",AGENTIO_TOKEN:token,AGENTIO_PASSPHRASE:""}:owner;
-      async function check(step:string[],profile:string,expect:"ok"|"denied"|"missing"|"partial",key=token){
+      async function check(step:string[],profile:string,expect:"ok"|"denied"|"missing"|"partial"|"failedLookup",key=token){
         const args=[...step,"--profile",profile];
         const input=suite.input?.(step);
         async function invoke(native:boolean){
@@ -76,8 +76,12 @@ export async function compareGoogleProfiles(suite:Suite){
             assert.match(err,/read-only/);
             assert.deepEqual(requests,[]);
           }else{
-            assert(requests.length>0);
+            assert(requests.length>0,args.join(" ")+" made no provider request");
             for(const r of requests)assert.equal(r.auth,"Bearer fixture-"+step[0]+"-"+profile);
+            if(expect==="failedLookup"){
+              assert.deepEqual(requests.map(r=>r.method),["GET"]);
+              suite.verify?.(step,requests,input);
+            }
             if(expect==="missing")assert.match(err,/not found/i);
             if(writes.includes(step)){
               if(step.slice(0,3).join(" ")==="gmail filters create"){
@@ -125,6 +129,7 @@ export async function compareGoogleProfiles(suite:Suite){
         for(const step of readable)await check(step,"writer","ok",restricted);
         for(const step of writes)await check(step,"writer","denied",restricted);
       }
+      for(const step of suite.failedLookup??[])await check(step,"writer","failedLookup");
       for(const step of suite.partial??[])await check(step,"writer","partial");
       for(const step of missing)await check(step,"reader","missing");
       assert(!existsSync(dir+"/client/vault.path"));

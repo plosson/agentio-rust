@@ -296,13 +296,22 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             }
         }
     }
-    let profile = client.get_fields("/profile", &["emailAddress"])?;
-    let from = clean(
-        profile["emailAddress"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("me"),
-    )?;
+    // Bun fetches the sender before entering the send/draft API error
+    // handler. A failed lookup must stop composition before any write.
+    let profile = client
+        .get_fields("/profile", &["emailAddress"])
+        .map_err(|error| match error {
+            Error("NETWORK_ERROR" | "API_ERROR" | "NOT_FOUND", message) => {
+                Error("UNKNOWN_ERROR", message)
+            }
+            other => other,
+        })?;
+    if profile.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'profile.data.emailAddress')".into(),
+        ));
+    }
     if reply {
         let t = View::Reply.get(client, &format!("/threads/{}", enc(&thread)))?;
         let last = reply_message(&t, &thread)?;
@@ -330,6 +339,12 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             extra.push(format!("References: {}", threading_value(&references)?));
         }
     }
+    let sender = if js_truthy(&profile["emailAddress"]) {
+        interpolate_field(&profile, "emailAddress")?
+    } else {
+        "me".into()
+    };
+    let from = clean(&sender)?;
     let mut headers = vec![format!("From: {from}")];
     for (name, list) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
         if !list.is_empty() {

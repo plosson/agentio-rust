@@ -23,6 +23,7 @@ const writes=[
   ["labels","rename","Urgent","Later"],["filters","create","--query","is:starred","--apply","Urgent","--remove","inbox"],
   ["filters","delete","rule"],["label","abc","--apply","urgent"]
 ];
+let lookup="";
 const calls:any[]=[];
 const server=Bun.serve({...googleListener,async fetch(req){
   const u=new URL(req.url),path=u.pathname.replace(/^\/gmail\/v1\/users\/me/,"");
@@ -42,7 +43,10 @@ const server=Bun.serve({...googleListener,async fetch(req){
     case "/messages/abc":case "/messages/abc/modify":return Response.json(mail);
     case "/messages/abc/attachments/part":return Response.json({data:data.toString("base64url")});
     case "/threads/feed":return Response.json({messages:[mail,{labelIds:["DRAFT"]}]});
-    case "/profile":return Response.json({emailAddress:"owner@example.org"});
+    case "/profile":
+      if(lookup==="Denied")return Response.json({error:{code:403,message:"Profile denied"}},{status:403});
+      if(lookup==="Null")return Response.json(null);
+      return Response.json({emailAddress:"owner@example.org"});
     case "/messages/send":return Response.json({id:"sent",threadId:"feed"});
     case "/drafts":return Response.json({id:"r-demo",message:{id:"saved",threadId:"beef"}});
     case "/labels":if(!body)return Response.json({labels:[{id:"L1",name:"Urgent",type:"user"},{id:"INBOX",name:"INBOX",type:"system"}]});
@@ -57,13 +61,21 @@ try{
   writeFileSync(input,data);
   const gmail=(args:string[])=>["gmail",...args];
   await compareGoogleProfiles({home,services:["gmail"],reads:reads.map(gmail),writes:writes.map(gmail),
+    failedLookup:["send","draft"].flatMap(op=>["Denied","Null"].map(subject=>
+      gmail([op,"--to","ada@example.org","--subject",subject,"--body","Hello"]))),
     missing:[["gmail","get","missing"]],calls,origin:server.url.origin,
     input:([,op])=>op==="send"?Buffer.from("Review invoice\n"):undefined,
-    before([,op]){
+    before(step){
+      const [,op]=step;
+      lookup=step.includes("--subject")?step[step.indexOf("--subject")+1]:"";
       if(op==="attachment")rmSync(dir,{recursive:true,force:true});
       if(op==="export")rmSync(pdf,{force:true});
     },
     verify([,op],requests){
+      if(lookup==="Denied"||lookup==="Null"){
+        assert.equal(requests[0].path,"/gmail/v1/users/me/profile");
+        return;
+      }
       if(op==="attachment")assert.deepEqual(readFileSync(dir+"/receipt.bin"),data);
       if(op==="search")assert.equal(new Map(requests[1].query).get("pageToken"),"more +/");
       if(op==="send"){

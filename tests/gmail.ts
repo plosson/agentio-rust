@@ -44,6 +44,7 @@ async function pairReads(){
 const encoded=(s:string)=>Buffer.from(s).toString("base64url");
 // Simulate provider metadata outside serde_json's number range at any depth.
 let extraProfile=false;
+let senderReply:Response|undefined;
 const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc:"Bob,   Pat",Subject:"First",Date:"Today"}).map(([name,value])=>({name,value}));
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});
@@ -157,7 +158,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/no-data"))return Response.json({});
     return Response.json({data:Buffer.from([0,255,1,path.charCodeAt(path.length-1)]).toString("base64url")});
   }
-  if(path.endsWith("/profile"))return withMetadata({emailAddress:"demo+agent@example.org",extra:extraProfile?"@extra@":undefined});
+  if(path.endsWith("/profile"))return senderReply?.clone()??withMetadata({emailAddress:"demo+agent@example.org",extra:extraProfile?"@extra@":undefined});
   if(message?.raw?.includes("Subject: Receipt")){
     const receipt={id:"sent",threadId:"abcd",extra:"@extra@"};
     return withMetadata(path.endsWith("/messages/send")?receipt:{id:"r-demo",message:receipt});
@@ -304,6 +305,18 @@ try{
   await check(["draft","metadata","--to","ada@example.org","--subject","Update","--body","Here"]);
   for(const op of ["send","draft"])await check([op,"--reply-to","abcd01","--body","Reply"]);
   await check(["label","abcd01","--thread","--apply","urgent"]);
+  for(const reply of [
+    Response.json(null),Response.json({error:{code:403,message:"Profile denied"}},{status:403}),
+    Response.json({error:{code:404,message:"Missing mailbox"}},{status:404}),
+    Response.json({emailAddress:{toString:"unusable"}}),Response.json({emailAddress:["user@example.org"]}),
+    Response.json({emailAddress:42}),Response.json({emailAddress:false}),
+  ]){
+    senderReply=reply;
+    for(const args of [["send"],["draft"],["draft","r-demo"]]){
+      await check([...args,"--to","ada@example.org","--subject","Receipt","--body","Here"]);
+    }
+  }
+  senderReply=undefined;
   extraProfile=true;
   for(const args of [["send"],["draft"],["draft","r-demo"]])
     await check([...args,"--to","ada@example.org","--subject","Receipt","--body","Here"]);
