@@ -300,6 +300,8 @@ try {
   else process.env.TZ=originalTZ;
 }
 for(const time of ["Saturday, March 14, 2026 9:17 AM","Sat Mar 14 09:17:12 2026","03/14/2026, 9:17:12\u202fAM",
+ "2026-03-14 09:17:12:5 UTC","2026-03-14 09:17:12.5 UTC","2026-03-14 09:17:12:999+02:00",
+ "2026-03-14 09: 17: 12: 9","14 Mar 2026 09::12","03/14/2026 09:17:",
  "9:17 AM 14 Mar 2026","09:17:12+0100 2026-03-14","02:15 2026-03-29","03/14/2026Z",
  "2026/03","1/2","4 Sept 2026","Sept. 4, 2026","2026,03,04",
  "2026-Mar-14","March 2026","02/29/2026","03/14/2026 24:00","14 Mar 2026 09:17:12 GMT+5:30",
@@ -310,7 +312,8 @@ for(const time of ["Saturday, March 14, 2026 9:17 AM","Sat Mar 14 09:17:12 2026"
  "2026-03-14T00:00:00z","2026-03-29T02:30","2026-10-25T02:30","03/14/2026","2026/03/14","March 14, 2026","14 March 2026",
  "March 14, 2026 10:34:12 GMT","2026-03-14 10:34:56 UTC","Sat Mar 14 2026 11:34:12 GMT+0100 (Central European Standard Time)"])
   await compare([...add,"--time",time,"--text","meeting"]);
-for(const time of [" 2026-03-14T00:00:00Z ","2026-03-14T24:01Z","2026-03-14T23:59:60Z","2026-00-01","2026-03-32","2026--01"])
+for(const time of ["2026-03-14T09:17:12:005Z","2026-03-14 09:17:59:1000","2026-03-14 24:00:00:1",
+ " 2026-03-14T00:00:00Z ","2026-03-14T24:01Z","2026-03-14T23:59:60Z","2026-00-01","2026-03-32","2026--01"])
   await compare([...add,"--time",time,"--text","invalid"],"","",false);
 await compare(["add","--ref","\ufeffa b\ufeff","--name","\ufeffName\ufeff","--url","\ufeffhttps://example.org/\ufeff","--text","ok",...main]);
 await compare(["episodes","--ref","\ufeffdoc 1\ufeff","--scan","\ufeff3\ufeff","--limit","\ufeff1\ufeff",...main],"spaces");

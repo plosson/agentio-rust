@@ -5,6 +5,14 @@ assert(existsSync("/.dockerenv"));
 // Exercise strict ISO, locale, mail, asctime and legacy inputs against the
 // runtime used by the reference CLI. Invalid dates serialize as null.
 const inputs = [
+  // A fourth legacy clock field is a millisecond count. The ISO parser
+  // only accepts decimal fractions, even with a valid offset.
+  ...["2026-03-04 ","04 Mar 2026 ","03/04/2026 ","2026-03-04T"].flatMap(date =>
+    ["10:20:30:5","10:20:30:05","10:20:30:005","10:20:30:0123","10:20:30:999",
+      "10:20:30:1000","10:20:30.5","10:20:30:","10:20:", "10:","10::30",
+      "10::30.123","10: 20: 30: 9","10:20:30:5 PM","10:20:30.5:9",
+      "24:00:00:0","24:00:00:1","10:20::","10:60:01:2","10:20:60:5"]
+      .flatMap(clock=>["","Z","+01:30"," GMT"].map(zone=>date+clock+zone))),
   // A T separator uses strict clock fields. Midnight only permits zeroes,
   // including fractional digits beyond Rust's nanosecond precision.
   ...["2026-03-01T","2026-10-25t"].flatMap(date =>

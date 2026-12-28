@@ -89,8 +89,7 @@ fn without_comments(input: &str) -> Option<std::borrow::Cow<'_, str>> {
                     // Whole minutes and seconds need a delimiter before
                     // the comment. A zone offset such as +02:00 does not.
                     let token = result.rsplit(super::js_space).next()?;
-                    if token.contains(':')
-                        && token.bytes().all(|b| b.is_ascii_digit() || b == b':')
+                    if token.contains(':') && token.bytes().all(|b| b.is_ascii_digit() || b == b':')
                     {
                         return None;
                     }
@@ -110,32 +109,35 @@ fn legacy_time(raw: &str) -> Option<i64> {
     let input = without_comments(raw.trim_matches(super::js_space))?;
     // Locale timestamps can use a narrow no-break space before AM/PM.
     let mut normalized = String::new();
-    for field in input.split(super::js_space).filter(|s| !s.is_empty()) {
-        if !normalized.is_empty() {
+    for mut field in input.split(super::js_space).filter(|s| !s.is_empty()) {
+        // A space after a legacy clock separator can precede its digits.
+        let continuation =
+            normalized.ends_with(':') && field.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        if !normalized.is_empty() && !continuation {
             normalized.push(' ');
         }
         // Bun treats the end of fractional seconds as a token boundary
         // in legacy clocks (10:30:15.5PM or 10:30:15.5GMT+2). Whole
         // seconds still need a space before a word, and ISO stays strict.
         if let Some((clock, tail)) = field.split_once('.')
-            && clock.split_once(':').is_some_and(|(h, _)| decimal(h, 2).is_some())
+            && clock
+                .split_once(':')
+                .is_some_and(|(h, _)| decimal(h, 2).is_some())
         {
             let suffix = tail.trim_start_matches(|c: char| c.is_ascii_digit());
             if suffix.len() < tail.len() && suffix.starts_with(|c: char| c.is_ascii_alphabetic()) {
                 normalized.push_str(&field[..field.len() - suffix.len()]);
                 normalized.push(' ');
-                if let Some((marker, offset)) = suffix.split_at_checked(2)
-                    && (marker.eq_ignore_ascii_case("am") || marker.eq_ignore_ascii_case("pm"))
-                    && offset.starts_with(['+', '-'])
-                {
-                    normalized.push_str(marker);
-                    normalized.push(' ');
-                    normalized.push_str(offset);
-                } else {
-                    normalized.push_str(suffix);
-                }
-                continue;
+                field = suffix;
             }
+        }
+        if let Some((marker, offset)) = field.split_at_checked(2)
+            && (marker.eq_ignore_ascii_case("am") || marker.eq_ignore_ascii_case("pm"))
+            && offset.starts_with(['+', '-'])
+        {
+            normalized.push_str(marker);
+            normalized.push(' ');
+            field = offset;
         }
         normalized.push_str(field);
     }
@@ -215,22 +217,12 @@ fn legacy_time(raw: &str) -> Option<i64> {
         hour = hour % 12 + if pm { 12 } else { 0 };
     }
     let (minutes, seconds) = rest.split_once(':').unwrap_or((rest, "0"));
-    let minute = decimal(minutes, 2)?;
-    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
-    let mut second = decimal(seconds, 2)?;
-    // Bun ignores an out-of-range seconds field in a named-month date.
-    // Numeric dates and ISO timestamps reject it.
-    if named && second >= 60 {
-        second = 0;
-    }
-    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let millis = fraction
-        .bytes()
-        .chain(std::iter::repeat(b'0'))
-        .take(3)
-        .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+    let minute = if minutes.is_empty() {
+        0
+    } else {
+        decimal(minutes, 2)?
+    };
+    let (second, millis) = legacy_seconds(seconds, named)?;
     if hour == 24 && minute == 0 && second == 0 && millis == 0 {
         date = date.succ_opt()?;
         hour = 0;
@@ -241,6 +233,50 @@ fn legacy_time(raw: &str) -> Option<i64> {
     } else {
         local_datetime(dt)?.timestamp_millis()
     })
+}
+
+// A fourth colon-delimited field is a millisecond count. For example,
+// 10:20:30:5 and 10:20:30.5 add 5 and 500 milliseconds respectively.
+// Only legacy clocks reach this parser. ISO clocks require a decimal point.
+fn legacy_seconds(input: &str, named: bool) -> Option<(u32, u32)> {
+    if input.is_empty() {
+        return Some((0, 0));
+    }
+    let (seconds, fourth) = match input.split_once(':') {
+        Some((s, "")) => (s, Some(0)),
+        Some((s, ms)) => (s, Some(decimal(ms, usize::MAX)?)),
+        None => (input, None),
+    };
+    let (seconds, fraction) = match seconds.split_once('.') {
+        Some((s, digits)) => (s, Some(digits)),
+        None => (seconds, None),
+    };
+    let mut second = decimal(seconds, 2)?;
+    // Bun ignores an out-of-range final field on named-month dates.
+    if named && second >= 60 && fourth.is_none() {
+        second = 0;
+    }
+    let millis = match fraction {
+        Some(digits) => {
+            if digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || (fourth.is_some() && !named)
+            {
+                return None;
+            }
+            digits
+                .bytes()
+                .chain(std::iter::repeat(b'0'))
+                .take(3)
+                .fold(0, |n, b| n * 10 + u32::from(b - b'0'))
+        }
+        None => match fourth.unwrap_or(0) {
+            n @ 0..=999 => n,
+            _ if named => 0,
+            _ => return None,
+        },
+    };
+    Some((second, millis))
 }
 
 fn decimal(s: &str, width: usize) -> Option<u32> {
