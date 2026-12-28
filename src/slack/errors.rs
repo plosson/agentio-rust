@@ -1,4 +1,12 @@
 use super::*;
+
+pub(super) fn offline(method: &str) -> Error {
+    Error(
+        "NETWORK_ERROR",
+        format!("Cannot reach Slack ({method})\nSuggestion: Check your network connection"),
+    )
+}
+
 pub(super) fn response(method: &str, data: &Value) -> Error {
     let raw = data["error"].as_str().unwrap_or("unknown_error");
     let mut error=match raw{

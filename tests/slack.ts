@@ -226,6 +226,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="linked")Object.assign(root.files[0],{url_private_download:"https://files.slack.com/path"});
   if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
+  if(mode==="reverse-replies" && method==="conversations.replies"){
+    // The parent and its reply arrive on separate pages, newest first.
+    const parent={ts:"1704067203.000001",text:"Shared update",user:"U01"};
+    const child={...reply,ts:"1704067204.000001",thread_ts:parent.ts,
+      files:[{id:"F000003",name:"thread-only.bin",mode:"external"}]};
+    if(p.limit==="1")return fail("missing_scope");
+    return p.cursor?ok({messages:[parent]}):ok({messages:[child],response_metadata:{next_cursor:"next"}});
+  }
   if(mode.startsWith("date:")){
     const created=JSON.parse(mode.slice(5));
     const file={id:"F000002",filetype:"quip",name:"Draft",created,updated:"1704000000.125"};
@@ -477,6 +485,16 @@ for(const codec of ["deflate","raw","br","gzip","zstd"]){
 }
 expectedToken=token;
 const exportRange=["--since","2024-01-01","--until","2024-01-02","--channel","C01"];
+for(const args of [["messages",...exportRange,"--json"],["messages",...exportRange],
+  ["attachments",...exportRange,"--out",folder,"--json"]]){
+  await compare(args,"reverse-replies");
+  assert.equal(calls.filter(c=>c[0]==="conversations.replies").length,2);
+  for(const thread_ts of [1704000000,true,["1704000000.123456"],{}, {toString:null},false,0]){
+    const scenario="history:"+JSON.stringify({thread_ts,reply_count:0});
+    await compare(args,scenario,!thread_ts);
+    if(thread_ts)assert(!calls.some(c=>c[0]==="files.info"||c[0].startsWith("/storage/")));
+  }
+}
 // Mention collection precedes the directory read even for raw output.
 // Do not fetch a file after receiving malformed message text.
 for(const text of [42,{},[],false,null]){

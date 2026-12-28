@@ -167,12 +167,7 @@ impl<'a> Api<'a> {
         }
         let body = form.finish();
         let url = format!("{}/{method}", self.base);
-        let offline = || {
-            Error(
-                "NETWORK_ERROR",
-                format!("Cannot reach Slack ({method})\nSuggestion: Check your network connection"),
-            )
-        };
+        let offline = || errors::offline(method);
         for attempt in 0..=3 {
             let mut r = crate::services::follow_redirects(
                 "POST",

@@ -99,6 +99,8 @@ The service suites below cover the 33 built-in services that use profiles. The c
 
 [Gmail profile checks](../tests/gmail-profiles.ts) run all 19 commands with simulated mailboxes locally and through both vault hubs. The two clients must produce matching requests, CLI output, decoded MIME replies, downloaded attachment bytes and PDF text extracted after Chromium export. The suite also checks that read-only profiles and read-only hub keys reject writes before any Gmail request.
 
+[Slack thread checks](../tests/slack.ts) return replies before their parent on separate pages. Both clients assemble the thread without another parent lookup, which would fail for a token with limited permissions. The tests compare text, JSON and attachment manifests. They also verify that malformed thread timestamps stop file downloads when Slack provides a workspace URL for permalinks.
+
 [Slack hub checks](../tests/slack-hubs.ts) run all 24 Slack commands with both clients against each vault daemon. The [simulated workspace](../tests/slack.ts) records API calls and serves file downloads. Each client must keep the Slack token off the storage redirect, preserve existing files on a scope denial, and produce matching attachment manifests even when a file fails. All 14 write commands are checked with a writable profile, a read-only profile and a read-only key.
 
 [GitHub vault commands](../tests/github-vault.ts) run through both daemons with writable and read-only keys. Remote installation must fail before contacting the simulated GitHub repository. Uninstall sends two deletion requests with a writable key and none with a read-only key.

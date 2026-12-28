@@ -30,8 +30,8 @@ fn message(m: &Value, source: &str) -> Result<Value> {
         if let Some(ts) = thread_from_link(text(m, "permalink")) {
             out["threadTs"] = ts.into()
         }
-    } else if let Some(ts) = m["thread_ts"].as_str().filter(|s| !s.is_empty()) {
-        out["threadTs"] = ts.into()
+    } else if js_truthy(&m["thread_ts"]) {
+        out["threadTs"] = m["thread_ts"].clone()
     }
     out["replyCount"] = match &m["reply_count"] {
         Value::Null => 0.into(),
@@ -50,30 +50,30 @@ fn message(m: &Value, source: &str) -> Result<Value> {
     Ok(out)
 }
 fn reply(m: &Value) -> bool {
-    m["threadTs"].is_string() && m["threadTs"] != m["ts"]
+    js_truthy(&m["threadTs"]) && m["threadTs"] != m["ts"]
 }
 
 #[derive(Default)]
 struct ThreadSet {
     seen: HashSet<String>,
-    roots: HashMap<String, usize>,
+    roots: HashMap<Value, usize>,
     messages: Vec<Value>,
 }
 impl ThreadSet {
     fn place(&mut self, mut m: Value) {
         let ts = js_field(&m, "ts");
-        if !self.seen.insert(ts.clone()) {
+        if !self.seen.insert(ts) {
             return;
         }
         if reply(&m) {
-            let t = text(&m, "threadTs");
+            let t = &m["threadTs"];
             if let Some(&i) = self.roots.get(t) {
                 self.messages[i]["replies"].as_array_mut().unwrap().push(m);
                 return;
             }
             m["parent"] = json!({"ts":t});
         } else {
-            self.roots.insert(ts, self.messages.len());
+            self.roots.insert(m["ts"].clone(), self.messages.len());
         }
         self.messages.push(m)
     }
@@ -87,17 +87,20 @@ impl ThreadSet {
             if !m["parent"].is_object() {
                 continue;
             }
-            let ts = text(&m["parent"], "ts").to_owned();
-            if parents.contains_key(&ts) {
+            let ts = &m["parent"]["ts"];
+            if parents.contains_key(ts) {
                 continue;
             }
+            // Only the form body coerces a timestamp to text. Matching the
+            // parent and constructing its permalink use the original value.
+            check_interpolation(ts).map_err(|_| errors::offline("conversations.replies"))?;
             let mut parent = json!({"ts":ts});
             match api.call(
                 "conversations.replies",
-                json!({"channel":id,"ts":ts,"limit":1}),
+                json!({"channel":id,"ts":js_label(ts),"limit":1}),
             ) {
                 Ok(data) => {
-                    if let Some(row) = items(&data, "messages").first().filter(|r| r["ts"] == ts) {
+                    if let Some(row) = items(&data, "messages").first().filter(|r| &r["ts"] == ts) {
                         let found = message(row, "history")?;
                         if let Some(user) = found.get("user") {
                             parent["user"] = user.clone();
@@ -114,19 +117,19 @@ impl ThreadSet {
                 Err(e) if skippable(&e, true) => (),
                 Err(e) => return Err(e),
             }
-            parents.insert(ts, parent);
+            parents.insert(ts.clone(), parent);
         }
         self.messages.sort_by(|a, b| {
-            text(&a["parent"], "ts")
-                .cmp(text(&b["parent"], "ts"))
+            a["parent"]
+                .is_object()
+                .cmp(&b["parent"].is_object())
+                .then_with(|| text(&a["parent"], "ts").cmp(text(&b["parent"], "ts")))
                 .then_with(|| text(a, "ts").cmp(text(b, "ts")))
         });
         // The first reply can come from search, even if a later broadcast
         // arrived first. Keep its parent once, after sorting into threads.
         for m in &mut self.messages {
-            if let Some(ts) = m["parent"]["ts"].as_str()
-                && let Some(parent) = parents.remove(ts)
-            {
+            if let Some(parent) = parents.remove(&m["parent"]["ts"]) {
                 m["parent"] = parent;
             }
         }
@@ -186,7 +189,10 @@ fn history(api: &Api, row: &Value, start: i64, end: i64, label: &str) -> Result<
             json!({"channel":id,"ts":ts}),
             |data, rows| message_page(data, rows, Some(&ts)),
         ) {
-            Ok(replies) => {
+            Ok(mut replies) => {
+                // A reply may refer to a parent on a later page. Place
+                // parents first so they don't need a second Slack lookup.
+                replies.sort_by(|a, b| text(a, "ts").cmp(text(b, "ts")));
                 for r in replies.into_iter().filter(|m| inside(m, start, end)) {
                     threads.place(r)
                 }
