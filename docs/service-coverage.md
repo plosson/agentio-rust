@@ -145,6 +145,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 [Terminal profile setup](../tests/terminal-profiles.ts) runs both `<service> profile add` and `profile add <service>` without setup flags for Discourse, Memory, MeTube and Notes. Each CLI creates a disposable encrypted vault. Both clients read each vault and check the profiles against loopback servers. The test compares stored settings, credentials, provider requests and status reports. It also checks that Ctrl+C at a masked prompt leaves existing vault bytes unchanged and makes no provider request.
 
+[GitHub sign-in and renewal](../tests/github-signin.ts) matched Bun in 87 local HTTPS cases and 103 cases with an injected transport, including interrupted responses. Both runs checked a long paste split inside an encoded character, a carriage return, and a browser callback after an unfinished pipe closed. Denied, incomplete, blank and malformed redirects made no token request and left the encrypted vault byte-for-byte unchanged. These Docker tests use synthetic accounts.
+
 ### Client and hub comparisons
 
 The service suites below cover the 33 built-in services that use profiles. The catalog contains 402 commands for these services. The other three commands read RSS feeds directly. These suites use different fixtures and run independently. Some commands intentionally fail on a hub, including GitHub installation, which needs a local vault.

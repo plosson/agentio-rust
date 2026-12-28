@@ -6,6 +6,10 @@ import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {https,listener} from "./provider-https";
 const home=mkdtempSync("/tmp/github-signin-"),phrase="temporary GitHub fixture passphrase";
 const code="fixture+code/123",access="synthetic-access";
+const callbackSuccess=["pasted","paste-first","browser-first","ipv6","partial","closed-input",
+  "unterminated","split-paste","cr-paste"];
+const callbackFailure=["paste-denied","browser-denied","paste-missing","browser-missing",
+  "blank-paste","malformed-paste"];
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_GITHUB_CLIENT_ID:"demo-id",AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",
   AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
@@ -90,7 +94,7 @@ try{
     const cmd=!native?["bun","--preload","./tests/"+preload+".ts","../src/index.ts",...args]:
       https?["./target/release/agentio",...args]:
       [process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"];
-    const pasted=["pasted","paste-first","browser-first","ipv6","partial","closed-input"].includes(scenario);
+    const pasted=callbackSuccess.includes(scenario)||callbackFailure.includes(scenario);
     const child=Bun.spawn(cmd,{env:https?env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
       stdout:"pipe",stderr:"pipe",stdin:pasted?"pipe":Buffer.from(code+"\n"),timeout:10000});
     async function readPrompts(){
@@ -101,9 +105,43 @@ try{
         if(pasted&&!answered&&log.includes("Redirect URL (or code)")){
           const auth=new URL(log.match(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/)![0]);
           const reply=new URL(auth.searchParams.get("redirect_uri")!);
+          const paste=(line:string)=>{
+            child.stdin.write(line);
+            child.stdin.end();
+          };
           reply.searchParams.set("state",auth.searchParams.get("state")!);
           reply.searchParams.set("code",code);
-          if(scenario==="paste-first"){
+          if(scenario==="blank-paste"){
+            paste(" \t\r\n");
+          }else if(scenario==="malformed-paste"){
+            paste("http://[\n");
+          }else if(callbackFailure.includes(scenario)){
+            reply.searchParams.delete("code");
+            const denied=scenario.endsWith("-denied");
+            if(denied){
+              reply.searchParams.set("error","access_denied");
+              reply.searchParams.set("error_description","Accès refusé");
+            }
+            if(scenario.startsWith("paste-")){
+              paste(reply.href+"\r\n");
+            }else{
+              reply.hostname="127.0.0.1";
+              const result=await fetch(reply);
+              assert.equal(result.status,denied?200:400);
+              assert.match(await result.text(),denied?/Authorization Failed/:/Missing Authorization Code/);
+            }
+          }else if(scenario==="split-paste"){
+            // Split the encoded authorization code and span several stdin reads.
+            const prefix=reply.href.replace("?","?extra="+"x".repeat(12000)+"&");
+            const split=prefix.indexOf("%2B")+2;
+            assert(split>12000);
+            child.stdin.write(prefix.slice(0,split));
+            await child.stdin.flush();
+            await Bun.sleep(20);
+            paste(prefix.slice(split)+"\r\n");
+          }else if(scenario==="cr-paste"){
+            paste(reply.href+"\r");
+          }else if(scenario==="paste-first"){
             // Send a complete answer while the callback listener is idle.
             // A later denial must not override an already submitted grant.
             await Bun.sleep(10);
@@ -116,7 +154,11 @@ try{
             late.searchParams.set("error","late_denial");
             await fetch(late,{signal:AbortSignal.timeout(1000)}).catch(()=>{});
           }else if(scenario!=="pasted"){
-            if(scenario==="closed-input"){
+            if(scenario==="closed-input"||scenario==="unterminated"){
+              if(scenario==="unterminated"){
+                child.stdin.write("unfinished");
+                await child.stdin.flush();
+              }
               child.stdin.end();
               await Bun.sleep(30);
             }else if(scenario==="partial"){
@@ -129,8 +171,7 @@ try{
             assert.equal(result.status,200);
             assert.match(await result.text(),/Authorization Successful/);
           }else{
-            child.stdin.write(reply.href+"\n");
-            child.stdin.end();
+            paste(reply.href+"\n");
           }
           answered=true;
         }
@@ -150,6 +191,11 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,access,"demo-secret","old-access"].some(s=>(out+err).includes(s)));
     const after=readFileSync(vault,"utf8");
+    if(callbackFailure.includes(scenario)){
+      assert.notEqual(status,0);
+      assert.deepEqual(calls,[]);
+      if(scenario.endsWith("-denied"))assert.match(err,/access_denied - Accès refusé/);
+    }
     if(status!==0){
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
@@ -162,7 +208,7 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","ipv6","partial","closed-input","absent","moved","denied-after-move","extra-denial-data","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","extra-token-data","extra-user-data","nested","success",...callbackSuccess,...callbackFailure,"absent","moved","denied-after-move","extra-denial-data","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     // Socket failures need a raw HTTP server and the injected test transport.
     if(https&&(scenario.startsWith("cut:")||["refused","reset"].includes(scenario)))continue;
     const expected=await run(false,renew);
@@ -170,7 +216,7 @@ try{
       assert.match(expected.err,/ECONNRESET/);
       assert.equal(expected.calls.length,scenario.includes(":user")?2:1);
     }
-    assert.equal(expected.status===0,["extra-token-data","extra-user-data","nested","success","pasted","paste-first","browser-first","ipv6","partial","closed-input","absent","moved"].includes(scenario));
+    assert.equal(expected.status===0,["extra-token-data","extra-user-data","nested","success",...callbackSuccess,"absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
   }
