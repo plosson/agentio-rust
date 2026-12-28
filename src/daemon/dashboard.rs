@@ -1,13 +1,14 @@
 use super::*;
 use crate::store::Store;
 
-// Shared by the initial page and the services endpoint. Do not include
-// endpoints, tools or profile data in the inline script.
-pub(super) fn metadata(definitions: &Value, extensions: &Value) -> Value {
-    let cat = crate::catalog::load();
+// Project the startup catalog once. MCP definitions and profile details
+// still come from the current vault on each request.
+pub(super) fn builtins(cat: &Value) -> Value {
+    let mut brands = json!({});
     let mut out = json!({});
     for service in crate::plugins::REGISTRY {
         let id = service.id();
+        brands[id] = cat["plugins"][id]["brandUrl"].clone();
         let mut metadata = cat["plugins"][id]["admin"].clone();
         metadata["addable"] = service.addable().into();
         metadata["session"] = matches!(service, crate::plugins::Service::Session(_)).into();
@@ -16,6 +17,13 @@ pub(super) fn metadata(definitions: &Value, extensions: &Value) -> Value {
                 .into();
         out[id] = metadata;
     }
+    json!({"admin": out, "brands": brands})
+}
+
+// Shared by the initial page and the services endpoint. Do not include
+// endpoints, tools or profile data in the inline script.
+pub(super) fn metadata(definitions: &Value, extensions: &Value) -> Value {
+    let mut out = extensions["builtins"]["admin"].clone();
     for (id, plugin) in extensions["external"].as_object().into_iter().flatten() {
         let spec = &plugin["spec"];
         out[id] = json!({"displayName":spec["displayName"],"addable":spec["profile"].is_object(),"session":false,"reauth":spec["profile"]["reauth"]==true});
@@ -302,9 +310,8 @@ fn details(id: &str, c: &Value, brand: &str) -> Value {
 }
 
 pub(super) fn describe(report: &mut Value, data: &Value, extensions: &Value) {
-    let cat = crate::catalog::load();
     for (id, rows) in report["services"].as_object_mut().unwrap() {
-        let brand = cat["plugins"][id]["brandUrl"]
+        let brand = extensions["builtins"]["brands"][id]
             .as_str()
             .or_else(|| extensions["external"][id]["spec"]["brand"]["url"].as_str())
             .unwrap_or_default();

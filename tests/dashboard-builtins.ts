@@ -63,6 +63,9 @@ async function exercise(daemon:string[]){
         return value;
       }
       async function verify(name?:string,edited=false){
+        const manifest=await request("services");
+        // RSS appears in the manifest but has no stored profiles.
+        assert.deepEqual(Object.keys(manifest.services).sort(),[...services,"rss"].sort());
         const listing=await request("profiles");
         const report=await request("status?test=false");
         const vault=JSON.parse(await decryptVault(readFileSync(file,"utf8"),phrase));

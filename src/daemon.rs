@@ -603,7 +603,11 @@ pub fn run(
     log(json, &format!("Admin UI at {url}/ui"));
     let mut state = State {
         json,
-        extensions: json!({"services":cat["services"],"external":cat["external"]}),
+        extensions: json!({
+            "services": cat["services"],
+            "external": cat["external"],
+            "builtins": dashboard::builtins(cat),
+        }),
         started: Instant::now(),
         data,
         admin: admin::Admin::new(password, json, crate::external::Runtime::registered()?),
