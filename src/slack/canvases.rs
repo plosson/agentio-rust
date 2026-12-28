@@ -121,6 +121,12 @@ fn canvas(raw: &Value) -> Result<Value> {
     }
     Ok(v)
 }
+fn print_link(canvas: &Value) -> Result<()> {
+    if js_truthy(&canvas["link"]) {
+        println!("  {}", interpolate_field(canvas, "link")?);
+    }
+    Ok(())
+}
 fn enrich(api: &Api, rows: &mut [Value]) -> Result<()> {
     use std::collections::{HashMap, HashSet};
     let mut seen = HashSet::new();
@@ -213,16 +219,12 @@ fn list(api: &Api, a: &Args) -> Result<()> {
     } else {
         println!("Canvases ({})\n", rows.len());
         for v in rows {
-            let title = text(&v, "title");
-            println!(
-                "{}  {}",
-                text(&v, "id"),
-                if title.is_empty() {
-                    "(untitled)"
-                } else {
-                    title
-                }
-            );
+            let id = interpolate_field(&v, "id")?;
+            if js_truthy(&v["title"]) {
+                println!("{id}  {}", interpolate_field(&v, "title")?);
+            } else {
+                println!("{id}  (untitled)");
+            }
             let mut facts = vec![];
             if let Some(owner) = v["ownerName"].as_str() {
                 facts.push(format!("owner: {owner}"))
@@ -230,15 +232,13 @@ fn list(api: &Api, a: &Args) -> Result<()> {
             if let Some(date) = v["updated"].as_str().and_then(|v| v.get(..16)) {
                 facts.push(format!("edited: {} UTC", date.replace('T', " ")))
             }
-            if let Some(id) = v["channelId"].as_str() {
-                facts.push(format!("channel: {id}"))
+            if js_truthy(&v["channelId"]) {
+                facts.push(format!("channel: {}", interpolate_field(&v, "channelId")?))
             }
             if !facts.is_empty() {
                 println!("  {}", facts.join(", "))
             }
-            if let Some(url) = v["link"].as_str() {
-                println!("  {url}")
-            }
+            print_link(&v)?;
         }
     }
     Ok(())
@@ -448,11 +448,12 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         "delete" => {
             let target = canvas(&info(api, &id, false)?)?;
             if !a.has("yes") {
-                let name = if js_truthy(&target["title"]) {
-                    js_field(&target, "title")
+                let key = if js_truthy(&target["title"]) {
+                    "title"
                 } else {
-                    js_field(&target, "id")
+                    "id"
                 };
+                let name = interpolate_field(&target, key)?;
                 if !crate::cli::confirm(&format!(
                     "Delete canvas \"{name}\"? This cannot be undone"
                 ))? {
@@ -473,15 +474,13 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     if a.has("json") {
         println!("{:#}", json!({"canvas":v}))
     } else {
-        let title = text(&v, "title");
-        if title.is_empty() {
-            println!("{verb} {id}")
+        let id = interpolate_field(&v, "id")?;
+        if js_truthy(&v["title"]) {
+            println!("{verb} {id} \"{}\"", interpolate_field(&v, "title")?)
         } else {
-            println!("{verb} {id} \"{title}\"")
+            println!("{verb} {id}")
         }
-        if let Some(url) = v["link"].as_str() {
-            println!("  {url}")
-        }
+        print_link(&v)?;
     }
     Ok(())
 }

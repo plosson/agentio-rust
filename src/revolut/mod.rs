@@ -127,7 +127,10 @@ impl<'a> Api<'a> {
         match self.call(op, method, path, body)? {
             None => Err(missing("undefined", field)),
             Some(Value::Null) => Err(missing("null", field)),
-            Some(value) => Ok(value),
+            Some(value) => {
+                validate_record(op, &value)?;
+                Ok(value)
+            }
         }
     }
     // A 204 resolves to undefined in Bun. Preserve the distinction from a
@@ -169,6 +172,52 @@ fn missing(value: &str, field: &str) -> Error {
         "UNKNOWN_ERROR",
         format!("{value} is not an object (evaluating '{field}')"),
     )
+}
+// The provider maps these collections before returning a record, including
+// when the caller only wants a name for a confirmation prompt.
+fn validate_record(op: &str, record: &Value) -> Result<()> {
+    let (key, mapper, field) = match op {
+        "counterparties list"
+        | "counterparties get"
+        | "counterparties add"
+        | "counterparties delete" => (
+            "accounts",
+            "(account) => ({
+      id: account.id,
+      name: account.name,
+      bankCountry: account.bank_country,
+      currency: account.currency,
+      type: account.type,
+      accountNo: account.account_no,
+      iban: account.iban,
+      sortCode: account.sort_code,
+      routingNumber: account.routing_number,
+      bic: account.bic,
+      recipientCharges: account.recipient_charges
+    })",
+            "account.id",
+        ),
+        "drafts get" | "drafts delete" => {
+            ("payments", "mapDraftPayment", "raw.current_charge_options")
+        }
+        _ => return Ok(()),
+    };
+    if !record[key].is_null() {
+        let rows = mapped_array(&record[key], &format!("(raw.{key} ?? [])"), mapper)?;
+        if rows.iter().any(Value::is_null) {
+            return Err(missing("null", field));
+        }
+    }
+    Ok(())
+}
+fn mapped_array<'a>(value: &'a Value, expression: &str, mapper: &str) -> Result<&'a [Value]> {
+    value.as_array().map(Vec::as_slice).ok_or_else(|| {
+        let detail = format!(
+            "{expression}.map is not a function. \
+             (In '{expression}.map({mapper})', '{expression}.map' is undefined)"
+        );
+        Error("UNKNOWN_ERROR", detail)
+    })
 }
 // Two list endpoints also accept a missing array in an envelope.
 // A malformed array must not be reported as a successful empty export.
@@ -249,15 +298,12 @@ fn list_rows<'a>(op: &str, response: Option<&'a Value>) -> Result<&'a [Value]> {
     if rows.is_null() {
         return Err(absent(&format!("{expression}.map")));
     }
-    let rows = rows.as_array().ok_or_else(|| {
-        let detail = format!(
-            "{expression}.map is not a function. \
-             (In '{expression}.map({mapper})', '{expression}.map' is undefined)"
-        );
-        Error("UNKNOWN_ERROR", detail)
-    })?;
-    if rows.iter().any(Value::is_null) {
-        return Err(absent(first_field));
+    let rows = mapped_array(rows, expression, mapper)?;
+    for row in rows {
+        if row.is_null() {
+            return Err(absent(first_field));
+        }
+        validate_record(op, row)?;
     }
     Ok(rows)
 }

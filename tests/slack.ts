@@ -394,7 +394,15 @@ async function run(args:string[],input:string,rust:boolean,channel?:string,env=p
   })():undefined;
   const cmd=https?[...(rust?["./target/release/agentio"]:["bun","../src/index.ts"]),...args]:rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:https?env:{...env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
+  // Canvas deletion requires terminal input. Keep stdout and stderr separate
+  // so the comparison also checks the prompt, cancellation and receipt.
+  const prompt=input&&args[1]==="canvases"&&args[2]==="delete";
+  const terminal=()=>{
+    assert(cmd.every(arg=>/^[\w.\/:=-]+$/.test(arg)));
+    for(const stream of ["out","err"])rmSync(home+"/"+stream,{force:true});
+    return ["script","-qec","exec "+cmd.join(" ")+" >"+home+"/out 2>"+home+"/err","/dev/null"];
+  };
+  const child=Bun.spawn(prompt?terminal():cmd,{env:https?env:{...env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
     SLACK_FILES_FIXTURE:mode==="cut-canvas"?"http://127.0.0.1:"+interrupted.port:undefined,
     SLACK_CDN_FIXTURE:mode==="cut"?"http://127.0.0.1:"+interrupted.port:cdn.url.origin},
     stdin:channel!==undefined?"pipe":input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
@@ -414,7 +422,9 @@ async function run(args:string[],input:string,rust:boolean,channel?:string,env=p
     assert(sent,output);
     return output;
   }
-  const [code,text,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),diagnostics()]);
+  const [code,stdout,diagnostic]=await Promise.all([child.exited,new Response(child.stdout).text(),diagnostics()]);
+  const text=prompt?readFileSync(home+"/out","utf8"):stdout;
+  const stderr=prompt?readFileSync(home+"/err","utf8"):diagnostic;
   if(prior){
     assert.equal(statSync(output).ino,prior.ino,"existing file replaced by "+(rust?"Rust":"Bun"));
     assert.equal(statSync(output).mode,prior.mode);
@@ -447,6 +457,18 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+const canvasInfo={filetype:"quip",id:"F000002",title:"Report"};
+const canvasReply=(fields:object)=>"reply:"+JSON.stringify(["files.info",{file:{...canvasInfo,...fields}}]);
+for(const answer of ["yes\n","no\n"]){
+  await compare(["canvases","delete",canvasInfo.id],canvasReply({}),true,"demo",answer);
+  assert.deepEqual(calls.map(c=>c[0]),answer==="yes\n"?["files.info","canvases.delete"]:["files.info"]);
+}
+for(const bad of [{toString:null},["a",{toString:false}]]){
+  for(const field of [{title:bad},{title:"",id:bad},{name:bad,title:null}]){
+    await compare(["canvases","delete",canvasInfo.id],canvasReply(field),false,"demo","yes\n");
+    assert.deepEqual(calls.map(c=>c[0]),["files.info"]);
+  }
+}
 // A non-ASCII parameter must not hide an HTML sign-in response.
 // Canvas downloads, on the other hand, require this media type.
 await compare(["canvases","get","F000002","--json"],"html-parameter");
@@ -474,6 +496,28 @@ if(process.argv.includes("--hubs")){
     rmSync(home,{recursive:true,force:true});
   }
   process.exit(0);
+}
+// A change receipt uses the returned canvas ID. An unprintable receipt
+// must not repeat a change, and JSON never needs to format the title.
+const badCanvasField={toString:null};
+for(const [field,listOk,receiptOk] of [
+  [{id:"F000099",title:"Returned"},true,true],
+  [{title:null,name:"Fallback",linked_channel_id:42,permalink:["link"]},true,true],
+  [{id:15,title:123,permalink:456},true,true],
+  [{title:badCanvasField},false,false],
+  [{id:[badCanvasField]},false,false],
+  [{permalink:badCanvasField},false,false],
+  [{linked_channel_id:badCanvasField},false,true],
+] as const){
+  for(const flags of [[],["--json"]]){
+    const listing={files:[canvasInfo,{...canvasInfo,...field}]};
+    await compare(["canvases","list",...flags],"reply:"+JSON.stringify(["files.list",listing]),listOk||!!flags.length);
+    for(const action of [["delete",canvasInfo.id,"--yes"],["rename",canvasInfo.id,"New"]]){
+      await compare(["canvases",...action,...flags],canvasReply(field),receiptOk||!!flags.length);
+      assert.deepEqual(calls.map(c=>c[0]),action[0]==="delete"?
+        ["files.info","canvases.delete"]:["canvases.edit","files.info"]);
+    }
+  }
 }
 // Only diagnostic fields matter on rejection. A missing scope must stop
 // the command even when Slack echoes data too deep for a normal receipt.

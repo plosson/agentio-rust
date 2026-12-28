@@ -234,22 +234,33 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if !a.has("force") {
         let v = api.object(op, &path, Value::Null)?;
         let msg = match op {
-            "links cancel" => format!(
-                "Cancel the {} {} payout link to {}",
-                display::fixed(v["amount"].as_f64().ok_or_else(malformed)?),
-                text(&v, "currency"),
-                text(&v, "counterparty_name")
-            ),
+            "links cancel" => {
+                let amount = v
+                    .get("amount")
+                    .filter(|n| !n.is_null())
+                    .ok_or_else(|| js_missing_object(v.get("amount"), "amount.toFixed"))?;
+                let n = amount.as_f64().ok_or_else(|| Error("UNKNOWN_ERROR",
+                    "amount.toFixed is not a function. (In 'amount.toFixed(2)', 'amount.toFixed' is undefined)".into()))?;
+                format!(
+                    "Cancel the {} {} payout link to {}",
+                    display::fixed(n),
+                    interpolate_field(&v, "currency")?,
+                    interpolate_field(&v, "counterparty_name")?
+                )
+            }
             "drafts delete" => format!(
                 "Delete payment draft {} ({} payment(s))",
-                if text(&v, "title").is_empty() {
-                    id.to_string()
+                if js_truthy(&v["title"]) {
+                    format!(r#""{}""#, interpolate_field(&v, "title")?)
                 } else {
-                    format!(r#""{}""#, text(&v, "title"))
+                    id.to_string()
                 },
                 items(&v, "payments").len()
             ),
-            _ => format!(r#"Delete counterparty "{}" ({id})"#, text(&v, "name")),
+            _ => format!(
+                r#"Delete counterparty "{}" ({id})"#,
+                interpolate_field(&v, "name")?
+            ),
         };
         if !confirm(a, msg)? {
             return Ok(Value::Null);

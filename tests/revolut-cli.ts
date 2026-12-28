@@ -69,6 +69,7 @@ const server=Bun.serve({...listener,async fetch(req){
    body.request_id="uuid";
  }
  calls.push([...call,mode==="uuid"?JSON.stringify(body):raw]);
+ if(mode.startsWith("prompt:")&&req.method==="GET")return Response.json(JSON.parse(mode.slice(7)));
  if(mode==="moved"&&!u.searchParams.has("next"))return redirect();
  if(mode==="foreign-account"&&path==="/accounts")return other();
  if(mode==="foreign-write"&&req.method==="POST")return other();
@@ -172,6 +173,9 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
  try{
    assert.deepEqual(actual,expected);
+   if(scenario.startsWith("prompt:")){
+     assert.deepEqual(actual.calls.map(c=>c[0]),ok?["GET",args[0]==="links"?"POST":"DELETE"]:["GET"]);
+   }
    if(scenario==="latin")assert.deepEqual(actual.saved.map(([name])=>name),["Reçu-2.pdf","Reçu.pdf"]);
    if(scenario.startsWith("cut:")){
      assert.equal(actual.calls.length,args[0]==="receipt"?2:1);
@@ -382,6 +386,26 @@ await compare([...add,"--first-name","Alice","--last-name","Example","--account-
 await compare(company,"",false,"reader");
 for(const args of [add,[...add,"--first-name","Alice"],[...add,"--company-name","Example"]])await compare(args,"",false,"absent");
 const removals=[["counterparties","delete","cp"],["drafts","delete","draft"],["links","cancel","link"]];
+// A malformed confirmation must stop before any removal even when a yes
+// answer is already queued. Compare the exact data used by the prompt.
+const unreadable={toString:null};
+const payout={amount:12.5,currency:"EUR",counterparty_name:"Demo"};
+for(const rows of [[null],{},false,"invalid"]){
+ const broken={accounts:rows};
+ await compare(["counterparties","get","cp"],"prompt:"+JSON.stringify(broken),false);
+ await compare(["counterparties","list"],"prompt:"+JSON.stringify([cp,broken,null]),false);
+ await compare(["drafts","get","draft"],"prompt:"+JSON.stringify({payments:rows}),false);
+}
+for(const [index,valid,invalid] of [
+  [0,[{}, {name:null},{name:123}], [{name:unreadable},{name:[unreadable]},{accounts:[null]},{accounts:{}}]],
+  [1,[{title:12},{title:null,payments:null}], [{title:unreadable},{payments:[null]},{payments:{}}]],
+  [2,[{amount:2},{...payout,counterparty_name:12}], [{...payout,currency:unreadable},
+    {...payout,counterparty_name:[unreadable]}, {...payout,amount:"12"}, {amount:null}, {}]]
+] as const){
+ for(const [ok,records] of [[true,valid],[false,invalid]] as const){
+   for(const record of records)await compare(removals[index],"prompt:"+JSON.stringify(record),ok,"demo","yes\n");
+ }
+}
 for(const args of removals){
  await compare(args,"record-metadata",true,"demo","y\n");
  for(const answer of ["y","n"])await compare(args,"",true,"demo",answer+"\n");
