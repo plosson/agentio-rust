@@ -1,5 +1,6 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {decryptVault} from "../../src/vault/crypto";
 
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/native-prompts-");
@@ -30,30 +31,69 @@ function compareModel(service:string,input:string,cancelled=false){
   assert.deepEqual(results[1],results[0]);
 }
 
-// A URL must arrive separately from the password. Check the Rust behavior
-// directly here because Bun can observe a live writer closing at either prompt.
-async function interrupted(service:string,first:string,password:string,last:string){
-  const before=vault();
-  const steps=[["? "+first+": ",url],["? "+password,secret]];
-  const child=Bun.spawn([...rust,service,"profile","add"],{
-    env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+async function answerPrompts(cmd:string[],args:string[],steps:string[][]){
   let step=0;
+  const child=Bun.spawn([...cmd,...args],{env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
   async function collect(stream:ReadableStream<Uint8Array>){
     let text="";
     for await(const part of stream.pipeThrough(new TextDecoderStream())){
       text+=part;
-      if(step<steps.length && text.includes(steps[step][0])){
-        child.stdin.write(steps[step++][1]+"\n");
-        await child.stdin.flush();
+      if(step<steps.length&&text.includes(steps[step][0])){
+        const data=steps[step++][1];
+        if(data){
+          child.stdin.write(data);
+          await child.stdin.flush();
+        }
         if(step===steps.length)await child.stdin.end();
       }
     }
     return text;
   }
   const [code,out,err]=await Promise.all([child.exited,collect(child.stdout),collect(child.stderr)]);
-  assert(!child.signalCode && code===0,service+" did not exit cleanly");
-  assert.equal(step,steps.length);
+  assert(!child.signalCode&&step===steps.length);
   assert(!(out+err).includes(secret));
+  return {code,out,err};
+}
+
+// Keep the writer open through the next question. An EOF received by
+// that readline instance differs from opening it on an exhausted pipe.
+async function staged(service:"claude"|"discourse",answer:string){
+  const before=vault();
+  const model=service==="claude";
+  const args=[service,"profile","add",...(model?["--method","paste"]:[]),"--profile","staged"];
+  const steps=model?[["Token or API key",secret+"\n"],["? Default model: ",answer]]:
+    [["? Forum URL: ",url+"\n"],["? API key",secret+"\n"],["? Username: ",answer]];
+  async function run(cmd:string[]){
+    const {code,out,err}=await answerPrompts(cmd,args,steps);
+    const saved=!before.equals(vault());
+    let selected;
+    if(saved){
+      const data=JSON.parse(await decryptVault(vault().toString(),env.AGENTIO_PASSPHRASE));
+      const creds=data.credentials.claude.staged;
+      assert(creds.token===secret);
+      selected=creds.model;
+    }
+    return {code,out,err,saved,selected};
+  }
+  try{
+    const expected=await run(reference);
+    writeFileSync(env.AGENTIO_HOME+"/vault.enc",before);
+    const actual=await run(rust);
+    assert.deepEqual(actual,expected);
+    assert.equal(expected.saved,model);
+    assert.equal(expected.code,model?0:1);
+    assert.equal(expected.selected,answer==="sonnet\n"?"sonnet":undefined);
+    if(!model)assert.match(expected.err,/Username is required/);
+  }finally{writeFileSync(env.AGENTIO_HOME+"/vault.enc",before)}
+}
+
+// A URL must arrive separately from the password. Check the Rust behavior
+// directly here because Bun can observe a live writer closing at either prompt.
+async function interrupted(service:string,first:string,password:string,last:string){
+  const before=vault();
+  const steps=[["? "+first+": ",url+"\n"],["? "+password,secret+"\n"]];
+  const {code,err}=await answerPrompts(rust,[service,"profile","add"],steps);
+  assert.equal(code,0,service+" did not exit cleanly");
   assert(err.endsWith("? "+last+": "),service+" did not stop at "+last);
   assert(before.equals(vault()),service+" modified the vault");
 }
@@ -125,6 +165,8 @@ async function splitInterrupt(){
 
 try{
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
+  for(const answer of ["","unfinished","\n","sonnet\n"])await staged("claude",answer);
+  for(const answer of ["","unfinished","\n"])await staged("discourse",answer);
   await splitInterrupt();
   terminalPipe();
   compareModel("claude",secret+"\n");
@@ -133,5 +175,5 @@ try{
   compareModel("jev",secret+"\n");
   await interrupted("discourse","Forum URL","API key","Username");
   await interrupted("memory","Graphiti server URL","Bearer token","Default group");
-  console.log("15 Bun comparisons and 2 staged interruptions preserved the vault");
+  console.log("22 Bun prompt comparisons and 2 staged interruptions verified profile persistence");
 }finally{rmSync(home,{recursive:true,force:true})}

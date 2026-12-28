@@ -1,6 +1,7 @@
 //! Shared setup questions for native services and the SDK bridge.
 use super::*;
 use crate::google::{items, text};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::io::{self, BufRead, IsTerminal};
 
 pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
@@ -30,13 +31,30 @@ impl Questions {
     }
 
     pub(crate) fn visible(&mut self, label: &str) -> Result<String> {
+        // Check before printing the question. If the writer is still open,
+        // closing it in response to this prompt is a fresh readline EOF
+        // (a blank answer), even when the previous question was a password.
+        let exhausted = if std::mem::take(&mut self.check_eof) {
+            let mut input = io::stdin().lock();
+            let mut fds = [PollFd::new(&input, PollFlags::IN)];
+            // A writer flushing the password and immediately closing its
+            // pipe can still be scheduled between write and close. Allow
+            // that hangup to arrive before offering the next default.
+            let grace = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            poll(&mut fds, Some(&grace)).map_err(io::Error::from)? != 0
+                && input.fill_buf()?.is_empty()
+        } else {
+            false
+        };
         // Readline enables editing based on the output terminal, even
         // when a script supplies the keystrokes over a pipe.
         if io::stderr().is_terminal() {
-            let first_eof = !std::mem::take(&mut self.check_eof);
             return match super::editor::visible(label) {
                 Ok(answer) => Ok(answer.trim_matches(js_space).to_owned()),
-                Err(Error("PROMPT_CLOSED", _)) if first_eof && !io::stdin().is_terminal() => {
+                Err(Error("PROMPT_CLOSED", _)) if !exhausted && !io::stdin().is_terminal() => {
                     eprintln!();
                     self.check_eof = true;
                     Ok(String::new())
@@ -45,11 +63,10 @@ impl Questions {
             };
         }
         eprint!("{label}");
-        let mut input = io::stdin().lock();
-        if std::mem::take(&mut self.check_eof) && input.fill_buf()?.is_empty() {
+        if exhausted {
             return Err(Error("PROMPT_CLOSED", String::new()));
         }
-        match piped_answer(&mut input)? {
+        match piped_answer(&mut io::stdin().lock())? {
             Some(answer) => Ok(answer),
             None => {
                 self.check_eof = true;
@@ -87,7 +104,6 @@ fn piped_answer(input: &mut impl BufRead) -> Result<Option<String>> {
 /// Keep watching a sign-in process while waiting for a hidden answer. A
 /// background reader could consume the next prompt after cancellation.
 pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>) -> Result<String> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let stdin = io::stdin();
     let terminal = stdin.is_terminal();
     let mut prompt = if terminal {
