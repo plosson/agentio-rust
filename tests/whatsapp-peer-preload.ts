@@ -7,12 +7,18 @@ import {handle,bytes} from "./whatsapp-peer";
 mock.module("../../src/plugins/whatsapp/session",()=>({
   whatsappSessions:()=>({
     writeOperations:["send"],
-    pair:async()=>{
-      const {promise,resolve}=Promise.withResolvers<null>();
+    async pair(){
+      const {promise,resolve}=Promise.withResolvers<object|null>();
+      const timer=setInterval(async()=>{
+        if(await Bun.file(process.env.AGENTIO_HOME+"/scan").exists()){
+          clearInterval(timer);
+          resolve({session:await this.start(),account:"+12345678"});
+        }
+      },25);
       return {
         status:()=>({state:"waiting",qr:"fixture"}),
         done:promise,
-        cancel:async()=>resolve(null)
+        cancel:async()=>{clearInterval(timer);resolve(null)}
       };
     },
     start:async()=>({

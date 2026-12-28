@@ -25,9 +25,18 @@ export function handle(log:string,op:string,params:any,readOnly:boolean){
 
 // The Rust daemon starts this peer in place of its phone worker.
 if(import.meta.main){
+  let linking=false;
   for await(const line of createInterface({input:process.stdin})){
-    const {op,params,readOnly,binaryMedia}=JSON.parse(line);
-    if(!op){assert(binaryMedia);continue}
+    const {op,params,readOnly,binaryMedia,pairing}=JSON.parse(line);
+    if(!op){assert(binaryMedia);linking=pairing===true;continue}
+    if(linking&&op==="status"){
+      if(!await Bun.file(import.meta.dir+"/scan").exists()){
+        console.log(JSON.stringify({result:{state:"pairing",qr:"fixture"}}));
+        continue;
+      }
+      await Bun.write("device.db","synthetic");
+      linking=false;
+    }
     if(op==="read"){
       assert.equal(typeof params.receipts,"boolean");
       if(readOnly)assert.equal(params.receipts,false);

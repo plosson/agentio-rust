@@ -166,6 +166,7 @@ run_dev bun tests/whatsapp-cli.ts
 run_dev bun tests/whatsapp-cancel.ts
 run_dev bun tests/pairing-removal.ts
 run_dev bun tests/whatsapp-profiles.ts
+run_dev bun tests/whatsapp-relink.ts
 run_dev bun tests/session-api.ts
 run_dev bun tests/session-shared.ts
 run_dev bun tests/session-exit.ts
