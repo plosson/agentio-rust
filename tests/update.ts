@@ -65,7 +65,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="apiSlow")await Bun.sleep(4000);
     if(mode==="api404")return new Response("",{status:404});
     if(mode==="api500")return new Response("",{status:500});
-    if(mode==="apiRate")return new Response("",{status:403,headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":"1"}});
+    if(mode==="apiRate"||mode.startsWith("manifest"))return new Response("",{status:403,headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":"1"}});
     if(mode==="apiEcho")return new Response(req.headers.get("authorization")!.slice(7));
     if(mode==="apiEmptyBody")return new Response("");
     if(mode==="apiNull")return Response.json(null);
@@ -89,6 +89,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="wrongUrl")assets[1].browser_download_url="https://example.invalid/session";
     if(mode==="noDigest")assets[1].digest="";
     return Response.json({tag_name:mode==="changed"?"v1.0.0":tag,assets});
+  }
+  if(path.endsWith("/SHA256SUMS-"+platform)){
+    if(mode==="manifest404")return new Response("",{status:404});
+    if(mode==="manifestForeign")return Response.redirect(cdn.url.origin+"/untrusted",302);
+    if(mode==="manifestOversize")return new Response("x".repeat(16385));
+    const entries=releaseAssets().map(a=>a.digest.slice(7)+"  "+a.name);
+    if(mode==="manifestMissing")entries.pop();
+    if(mode==="manifestDuplicate")entries.push(entries[1]);
+    if(mode==="manifestInvalid")entries[0]="xyz  agentio-"+platform;
+    if(mode==="manifestWrong")entries[1]="0".repeat(64)+"  agentio-session-"+platform;
+    entries.push("1".repeat(64)+"  agentio-"+platform+".tar.gz");
+    return new Response(entries.join("\n")+"\n");
   }
   if(mode==="native"){
     const file=nativeBins.get(path.split("/").at(-1)!);
@@ -377,6 +389,33 @@ try{
   const rate=await run([...check,"--json"]);
   assert.equal(JSON.parse(rate.out).code,"RATE_LIMITED");
   assert.match(rate.out,/resets in ~1 min/);
+  // An exact tag from the public redirect still permits a verified
+  // installation when the tagged release API has exhausted its quota.
+  const manifestPath="/github.com/"+repo+"/releases/download/"+tag+"/SHA256SUMS-"+platform;
+  mode="manifest";
+  for(const automatic of [false,true]){
+    reset();
+    const installed=await run(automatic?[]:["update","-y"]);
+    assert.equal(installed.code,automatic?23:0,installed.err);
+    assert.equal(requests[2].path,manifestPath);
+    assert.equal(requests.length,5);
+    assert.equal(read(exe),cliBytes());
+    assert.equal(read(worker),workerBytes());
+    assert(!existsSync(lock));
+  }
+  reset();
+  for(mode of ["manifestMissing","manifestDuplicate","manifestInvalid","manifestWrong",
+      "manifestOversize","manifestForeign","manifest404"]){
+    const failure=await run(["update","-y"]);
+    assert.notEqual(failure.code,0,mode);
+    assert.equal(requests[2].path,manifestPath);
+    assert.equal(requests.length,mode==="manifestWrong"?5:3,mode);
+    if(mode==="manifest404")assert.match(failure.err,/GitHub API rate limit exceeded/);
+    if(mode==="manifestWrong")assert.match(failure.err,/Release checksum mismatch/);
+    assert.equal(read(exe),"old cli");
+    assert.equal(read(worker),"old session");
+    assert(!readdirSync(home).some(name=>name.startsWith(".agentio-update-")));
+  }
   mode="canonical";
   const canonical=await run(check,true);
   assert.deepEqual(await run(check),canonical);

@@ -17,6 +17,7 @@ fn endpoint(url: &str) -> String {
 
 enum Resource<'a> {
     Metadata(Option<&'a str>),
+    Manifest,
     Binary,
 }
 
@@ -29,12 +30,21 @@ fn get(
     resource: Resource<'_>,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     let agent = services::http_agent(timeout);
+    let initial = endpoint(url);
     services::follow_redirects(
         "GET",
-        &endpoint(url),
+        &initial,
         timeout,
         services::FETCH_REDIRECT_LIMIT,
         |_, target, same_origin, remaining| {
+            // The manifest supplies both trusted digests. Only the exact
+            // release URL and GitHub's HTTPS release CDN may serve it.
+            if matches!(resource, Resource::Manifest)
+                && target != initial
+                && !target.starts_with("https://release-assets.githubusercontent.com/")
+            {
+                return Err(api("Unexpected release checksum redirect"));
+            }
             let mut request = agent
                 .get(target)
                 .config()
@@ -184,6 +194,43 @@ fn metadata(path: &str, timeout: Duration) -> Result<Value> {
     )))
 }
 
+// Bun can install using the public release redirect when API quota is
+// exhausted. Use the same per-platform checksum file as scripts/install.sh
+// and pass the result through the normal paired asset validation.
+fn manifest_assets(tag: &str, rate_error: Error) -> Result<Value> {
+    let platform = platform()?;
+    let base = format!("{WEB}/download/{tag}");
+    let mut res = get(
+        &format!("{base}/SHA256SUMS-{platform}"),
+        Duration::from_secs(30),
+        Resource::Manifest,
+    )?;
+    if res.status() != 200 {
+        return Err(rate_error);
+    }
+    let bytes = services::response_bytes(res.body_mut(), 16 * 1024, "Release checksums")?;
+    let invalid = || api("Invalid release checksum manifest");
+    let manifest = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let mut assets = Vec::new();
+    for bin in ["agentio", "agentio-session"] {
+        let name = format!("{bin}-{platform}");
+        let mut digests = manifest.lines().filter_map(|line| {
+            let (digest, file) = line.split_once("  ")?;
+            (file == name).then_some(digest)
+        });
+        let digest = digests.next().ok_or_else(invalid)?;
+        if digests.next().is_some() {
+            return Err(invalid());
+        }
+        assets.push(json!({
+            "name": name,
+            "browser_download_url": format!("{base}/{name}"),
+            "digest": format!("sha256:{digest}"),
+        }));
+    }
+    Ok(json!({"tag_name": tag, "assets": assets}))
+}
+
 pub(super) struct Release {
     tag: String,
     metadata: Option<Value>,
@@ -237,7 +284,10 @@ impl Release {
         // became latest while the user was reading the prompt.
         let data = match &self.metadata {
             Some(data) => data.clone(),
-            None => metadata(&format!("tags/{}", self.tag), Duration::from_secs(30))?,
+            None => match metadata(&format!("tags/{}", self.tag), Duration::from_secs(30)) {
+                Err(e @ Error("RATE_LIMITED", _)) => manifest_assets(&self.tag, e)?,
+                result => result?,
+            },
         };
         if data["tag_name"] != self.tag {
             return Err(api("Release tag mismatch"));
