@@ -1,5 +1,7 @@
 # Built-in service command coverage
 
+The Docker regression run at [1144a54](https://github.com/PLOSSON/agentio-rust/commit/1144a546cd9333d5e44c238b7829cd50aa8490ed) passed all 137 scheduled groups. These covered [check.sh](../check.sh) excluding nine external plugin suites, plus [PostgreSQL and MySQL](../tests/servers.sh). The run included 166 Rust unit tests, 66 Bun comparison tests, 600 help pages, browser tests, installation, packaging and vault upgrade and rollback. It used disposable accounts and local provider fixtures. It did not verify live provider authorization or WhatsApp phone pairing.
+
 The Docker audit of Agentio 3.61.1 at Rust revision `86d9827` with the expanded Kite cases exercised a successful path for each of the 405 service commands in [the catalog](../catalog.json). The reference was [Bun revision cfa5d7a](https://github.com/PLOSSON/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56).
 
 The CLI column counts commands run through the Rust executable. The fixture column counts commands run through the Rust test binary, which can route provider calls to local servers. Some fixtures call a handler directly after parsing its arguments. The Gmail export fixture runs in Chromium and checks text extracted from the resulting PDF.
