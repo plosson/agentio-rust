@@ -29,6 +29,12 @@ drop_test_image release-test
 build_test_image release-test --build-context desktop-clients=tests/desktop-clients
 docker run --network none --rm "$image_prefix:release-test" sh /work/desktop-oauth.sh bundled
 drop_test_image release-test
+for target in standalone daemon; do
+  build_test_image "$target" --build-context desktop-clients=tests/desktop-clients
+  docker run --rm --network none -i --entrypoint sh "$image_prefix:$target" \
+    -s -- bundled /usr/local/bin/agentio <tests/desktop-oauth.sh
+  drop_test_image "$target"
+done
 build_test_image source-install-test
 docker run --network none --rm "$image_prefix:source-install-test"
 drop_test_image source-install-test
@@ -229,6 +235,8 @@ drop_test_image dev
 for target in standalone compatibility; do
   build_test_image "$target"
   image="$image_prefix:$target"
+  docker run --rm --network none -i --entrypoint sh "$image" \
+    -s -- plain /usr/local/bin/agentio <tests/desktop-oauth.sh
   docker run --rm --network none --entrypoint sh "$image" -ec "$(cat tests/runtime.sh)" sh "$target"
   hashes=$(docker run --rm --network none --entrypoint sha256sum "$image" /usr/local/bin/agentio /usr/local/bin/agentio-session)
   if [ "$target" = standalone ]; then

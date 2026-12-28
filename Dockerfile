@@ -32,8 +32,14 @@ FROM build-deps AS build-base
 COPY catalog.json ./
 COPY src src
 
+# Optionally override this empty context with a directory of public desktop
+# registrations. Bind mounting makes changes part of the build cache key.
+FROM scratch AS desktop-clients
+
 FROM build-base AS build
-RUN cargo build --release --locked
+COPY scripts/build-cli.sh scripts/build-cli.sh
+RUN --mount=type=bind,from=desktop-clients,target=/desktop-clients \
+    AGENTIO_DESKTOP_CLIENTS=/desktop-clients CARGO_NET_OFFLINE=true sh scripts/build-cli.sh
 
 # Public feed and forum comparisons need both CLIs but no worker or compiler.
 FROM comparison AS cli-comparison
@@ -63,17 +69,13 @@ COPY session/src session/src
 COPY tests/source-install.sh /work/source-install.sh
 CMD ["sh", "/work/source-install.sh"]
 
-# Optionally override this empty context with a directory of public desktop
-# registrations. Bind mounting makes changes part of the build cache key.
-FROM scratch AS desktop-clients
-
 # Only the downloadable CLI opts into unattended updates. The worker must
 # come from the same package version and is installed next to the CLI.
 FROM build-base AS release-build
 COPY --from=session /work/session/Cargo.toml session/Cargo.toml
 COPY --from=session /work/session/target/release/agentio-session session/target/release/agentio-session
 COPY LICENSE ./
-COPY scripts/release.sh scripts/release.sh
+COPY scripts/build-cli.sh scripts/release.sh scripts/
 RUN --mount=type=bind,from=desktop-clients,target=/desktop-clients \
     AGENTIO_DESKTOP_CLIENTS=/desktop-clients CARGO_NET_OFFLINE=true sh scripts/release.sh --worker-built
 

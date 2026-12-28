@@ -10,4 +10,5 @@
 !scripts/install.sh
 !scripts/daemon-entrypoint.sh
 !scripts/release.sh
+!scripts/build-cli.sh
 !LICENSE

@@ -5,7 +5,7 @@ export HOME="$(mktemp -d)" AGENTIO_NO_AUTO_UPDATE=1
 export AGENTIO_HOME="$HOME/config" AGENTIO_PASSPHRASE="disposable desktop registration test"
 cd "$HOME"
 case "$(uname -m)" in aarch64) arch=arm64;; x86_64) arch=x64;; *) exit 1;; esac
-cli="/dist/agentio-linux-$arch"
+cli=${2:-/dist/agentio-linux-$arch}
 "$cli" vault init --no-migrate
 check() {
   expected=$1
@@ -21,11 +21,11 @@ check() {
     *) if grep -q 'client_id=' out; then exit 1; fi ;;
   esac
 }
-for service in gmail github jira confluence; do
+for service in gmail gcal gchat gdrive gdocs gsheets gslides gscript gtasks github jira confluence; do
   case "$service" in
-    gmail) provider=GOOGLE ;;
     github) provider=GITHUB ;;
-    *) provider=ATLASSIAN ;;
+    jira|confluence) provider=ATLASSIAN ;;
+    *) provider=GOOGLE ;;
   esac
   id="AGENTIO_${provider}_CLIENT_ID"
   secret="AGENTIO_${provider}_CLIENT_SECRET"

@@ -134,7 +134,7 @@ For a native release build, run `sh scripts/release.sh` from the repository root
 
 ### Desktop OAuth registrations
 
-The Bun distribution includes desktop app registrations. Rust builds use the runtime variables under [Service setup](#service-setup) by default. A distributor can supply its own registrations for Google, GitHub and Atlassian when building the release. Jira and Confluence share the Atlassian registration.
+The Bun distribution includes desktop app registrations. Rust builds use the runtime variables under [Service setup](#service-setup) by default. A distributor can supply its own registrations for Google, GitHub and Atlassian when building a release or a Docker image from source. All nine Google services share one registration. Jira and Confluence share the Atlassian registration.
 
 **Anything bundled is readable by everyone who receives the executable or build cache.** Use only client registrations approved for redistribution in a public desktop app. Keep confidential credentials, user tokens and vault files out of the build directory.
 
@@ -149,7 +149,13 @@ Create a separate directory outside the checkout with one plain text file per va
 ```sh
 docker build --target release --build-context desktop-clients=/path/to/registrations \
   --output type=local,dest=dist .
+docker build --target standalone --build-context desktop-clients=/path/to/registrations \
+  -t agentio-rust .
+docker build --target daemon --build-context desktop-clients=/path/to/registrations \
+  -t agentio-hub .
 ```
+
+Use the same registration for the CLI that authorizes a profile and the hub that refreshes it. The source-built `compatibility` image accepts the same build option. The `daemon-release` image downloads prebuilt binaries at startup, so configure it with runtime variables.
 
 For native packaging, set `AGENTIO_DESKTOP_CLIENTS` to the absolute directory path when running `scripts/release.sh`. A runtime client ID and secret override the bundled pair together. Setting just one returns a configuration error. Custom distributions should set `AGENTIO_NO_AUTO_UPDATE=1` at runtime to avoid replacing their registrations with those of a different distribution.
 
