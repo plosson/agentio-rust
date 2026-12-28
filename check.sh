@@ -95,6 +95,7 @@ run_dev bun tests/catalog-cli.ts
 run_dev bun tests/nested-options.ts
 run_dev bun tests/dispatch.ts
 run_dev bun tests/dispatch.ts --hub
+run_dev bun tests/dispatch.ts --named
 run_dev bun tests/kite-input.ts
 run_dev bun tests/kite-service.ts
 run_dev bun tests/kite-hub.ts

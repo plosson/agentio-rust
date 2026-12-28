@@ -57,6 +57,20 @@ For this audit a disposable Docker build recorded canonical command names on suc
 
 This measures whether each command completed at least once with test data. It does not establish that every option, provider response, live grant or device works. The [dispatch tests](../tests/dispatch.ts) separately compare all commands with an empty vault and denied hub access. Profile management and global commands are outside the 405-command count.
 
+## Named profile dispatch
+
+The [dispatch suite](../tests/dispatch.ts) also runs with `--named`. It selects `Équipe #2 + QA` after a read-only profile named `demo`. With only the minimum required arguments, 83 profile commands stopped at input validation before requesting a profile. The [additional inputs](../tests/dispatch-inputs.ts) supply synthetic documents, message bodies and other required values so those commands reach the hub.
+
+The Linux ARM64 v3.61.2 executable matched Bun on all 405 commands in this mode. A fresh build of [2fd5e42](https://github.com/plosson/agentio-rust/commit/2fd5e42) matched all 1,215 comparisons across the empty vault, single-profile hub and named profile passes. The test checks the HTTP method, encoded profile path, query string and `X-Agentio-Command` header alongside stdout, stderr and exit status.
+
+| Commands | Expected behavior |
+| ---: | --- |
+| 396 | Request credentials for the selected profile and identify the canonical command in the usage header. |
+| 6 | Request WhatsApp session operations for that profile without fetching credentials. |
+| 3 | Read RSS data from a local feed without requesting any profile. |
+
+The fixture denies every credential and session request. These checks verify routing and permission errors. They exercise no authenticated provider operations.
+
 ## Packaged CLI over HTTPS
 
 Across the recorded Docker runs, the standalone Rust CLI completed at least one successful path for **405 of 405 built-in service commands**. The historical audit above covered 155 through the executable. The [private CA suite](../tests/private-ca.sh) covered the other 250 through the packaged Linux ARM64 executable. Those 250 comprise Spotify (42), nine Google services (98), Slack (24), Dropbox (11) and the 75 commands in the table below. This total combines revisions. It does not represent a single run on either published release binary or prove live account compatibility.
