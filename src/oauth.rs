@@ -428,7 +428,8 @@ impl RedirectInput {
     }
 
     pub fn cancel(self) {
-        if self.terminal.is_some() {
+        use std::io::IsTerminal;
+        if self.terminal.is_some() && std::io::stdin().is_terminal() {
             // Discard keys queued for the cancelled question only on a TTY.
             use rustix::termios::{QueueSelector, tcflush};
             let _ = tcflush(std::io::stdin(), QueueSelector::IFlush);

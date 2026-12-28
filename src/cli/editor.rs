@@ -332,7 +332,7 @@ impl Line {
 /// Keep polling for a browser callback or window closure while editing. Never
 /// block on the next key, even if a UTF-8 character spans two terminal reads.
 pub(crate) struct PendingPrompt {
-    _restore: super::choice::Restore,
+    restore: Option<super::choice::Restore>,
     prompt: String,
     hidden_label: Option<String>,
     line: Line,
@@ -347,7 +347,7 @@ pub(crate) enum PromptEvent<'a> {
 
 impl PendingPrompt {
     pub(crate) fn start(label: &str) -> Result<Option<Self>> {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        if !io::stderr().is_terminal() {
             eprint!("{label}");
             return Ok(None);
         }
@@ -359,15 +359,20 @@ impl PendingPrompt {
     }
 
     fn open(prompt: &str, hidden_label: Option<String>) -> Result<Self> {
-        let restore = super::choice::raw_input()?;
+        // Readline edits piped input when stderr is a terminal. Only a
+        // real input terminal needs raw mode or should echo a redirect.
+        let restore = io::stdin()
+            .is_terminal()
+            .then(super::choice::raw_input)
+            .transpose()?;
         eprint!("{prompt}");
-        if hidden_label.is_none() {
+        if hidden_label.is_none() && restore.is_some() {
             eprint!("\x1b[s");
         }
         Ok(Self {
             prompt: prompt.to_owned(),
             hidden_label,
-            _restore: restore,
+            restore,
             line: Line::default(),
             partial: Zeroizing::new(Vec::new()),
         })
@@ -419,7 +424,7 @@ impl PendingPrompt {
         }
         let consumed = self.partial.len() - input.len();
         self.partial.drain(..consumed);
-        if self.hidden_label.is_none() {
+        if self.hidden_label.is_none() && self.restore.is_some() {
             let mut output = io::stderr().lock();
             if clear {
                 clear_visible(&mut output, &self.prompt)?;
