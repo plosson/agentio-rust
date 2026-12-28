@@ -22,7 +22,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({error:"Rejected "+value,suggestion:"Remove "+encodeURIComponent(value)},{status:code});
   }
   if(path==="/v1/device")return Response.json({deviceCode,userCode:"TEST",interval:0.01,expiresIn:10});
-  if(path==="/v1/profiles")return Response.json({profiles:["secrets","whatsapp"].map(service=>({
+  if(path==="/v1/profiles")return Response.json({profiles:["secrets","whatsapp","slack"].map(service=>({
     service,name:"demo",readOnly:false,hasCredentials:true})),canManageProfiles:true});
   if(path.endsWith("/credentials"))return Response.json({credentials:{values:{}},readOnly:false});
   return new Response(null,{status:500});
@@ -60,6 +60,31 @@ try{
   const row='"service":"secrets","name":"demo","readOnly":false,"hasCredentials":true';
   const grant='"credentials":{"values":{"sample":"synthetic"}},"readOnly":false';
   const detail='"code":"PERMISSION_DENIED","error":"Restricted","suggestion":"Request access"';
+  target="POST /v1/profiles/slack/demo/credentials";
+  reply={code:"PERMISSION_DENIED",error:"Busy\nSuggestion: from proxy",suggestion:"Retry"};
+  await compareReply(["slack","profile","list"],true);
+  await compareReply(["slack","profile","list","--strict"],false);
+  await compareReply(["slack","users","list","--json"],false);
+  reply={error:"Unavailable",suggestion:{instructions:["Retry later"]}};
+  await compareReply(["slack","users","list","--json"],false);
+  // An embedded heading is part of the hub message, even when a separate
+  // suggestion follows. Compare both listing and per-profile failures.
+  for(target of ["GET /v1/profiles",credentials]){
+    for(reply of [
+      {error:"Offline\nSuggestion: from proxy"},
+      {error:"Busy\nSuggestion: from proxy",suggestion:"Retry\nSuggestion: from hub"},
+      {code:"AUTH_FAILED",error:"Rejected\nSuggestion: from proxy"},
+      {code:"TOKEN_EXPIRED",error:"Expired\nSuggestion: from proxy"},
+      {error:"Offline",suggestion:["wait","retry"]},
+      {error:"Busy",suggestion:null},
+      {error:"Busy",suggestion:false},
+      {error:"Busy",suggestion:""},
+    ]){
+      await compareReply(list,false);
+      await compareReply(["secrets","list"],false);
+      if(target==="GET /v1/profiles")await compareReply(["profile","list","--json"],false);
+    }
+  }
   for(const extra of [nestedJson, '"\\ud800"', "[".repeat(540)+"0"+"]".repeat(540)]){
     code=200;
     target="GET /v1/profiles";
@@ -157,6 +182,12 @@ try{
     if(args[0]==="doctor")assert.match(report.out,/— \[redacted\]\n    fix: \[redacted\]\n$/);
     else assert.equal(report.err,"Error: [redacted]\n");
   }
+  reply={error:"Unavailable",suggestion:{nested:[{value:token(base)}]}};
+  const nested=await run(list);
+  assert.equal(nested.status,5);
+  assert.deepEqual(nested.calls,[target]);
+  assert(!nested.out.includes("private-fixture")&&!nested.err.includes("private-fixture"));
+  assert.equal(JSON.parse(nested.out).suggestion,"[redacted]");
   // An error quoting the last item in a large import is still private.
   target="PUT /v1/profiles/secrets/demo";
   const file=home+"/batch.env";
@@ -168,5 +199,5 @@ try{
   assert(!result.err.includes(secret));
   assert.match(result.err,/\[redacted\]/);
   assert.match(result.err,/Review permissions/);
-  console.log(count+" hub response comparisons, 11 redaction checks and large secret import passed");
+  console.log(count+" hub response comparisons, 12 redaction checks and large secret import passed");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

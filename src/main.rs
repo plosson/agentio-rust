@@ -522,12 +522,7 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
             raw_stderr_line!("error: {message}");
             std::process::exit(failure)
         }
-        let structured = Args::parse(&cat, args).ok().is_some_and(|a| {
-            a.has("json")
-                && cat["docs"]["commands"].as_array().unwrap().iter().any(|c| {
-                    c["command"] == format!("agentio {}", a.path.join(" ")) && c["output"] != "text"
-                })
-        });
+        let structured = Args::parse(&cat, args).is_ok_and(|a| a.json_errors);
         let (code, message) = if code == "PLUGIN_THROWN_VALUE" {
             if !structured {
                 eprintln!("An unexpected error occurred");

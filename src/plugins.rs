@@ -639,7 +639,9 @@ fn with_context(
         crate::usage::local(store, svc, &id, a)
     }
     if let Backend::Remote(hub, data) = &mut backend {
-        let response = hub.strict_credentials(svc, &id, a)?;
+        let response = hub
+            .strict_credentials(svc, &id, a)
+            .map_err(|e| e.command_error(a))?;
         read_only |= response["readOnly"] == true;
         if !response["credentials"].is_object() {
             return Err(config("Invalid credentials from hub"));

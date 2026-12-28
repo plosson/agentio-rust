@@ -242,6 +242,7 @@ pub struct Args {
     // The declarative plugin ABI exposes option insertion order and bare optional flags.
     pub supplied: Vec<(String, bool)>,
     pub(crate) reads: crate::usage::Reads,
+    pub(crate) json_errors: bool,
     // Input captured once by a service before local or remote profile lookup.
     pub(crate) prepared: Value,
 }
@@ -545,6 +546,8 @@ impl Args {
                 )));
             }
         }
+        // Some commands accept --json but still report errors as text.
+        self.json_errors = self.has("json") && cmd["output"] != "text";
         Ok(self)
     }
 }

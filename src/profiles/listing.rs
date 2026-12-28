@@ -86,7 +86,13 @@ pub(crate) enum Listing<'a> {
 }
 
 impl Listing<'_> {
-    fn detail(&self, format: Detail, svc: &str, id: &str, a: &Args) -> Result<String> {
+    fn detail(
+        &self,
+        format: Detail,
+        svc: &str,
+        id: &str,
+        a: &Args,
+    ) -> crate::remote::HubResult<String> {
         match self {
             Self::Local(store) => {
                 crate::usage::local(store, svc, id, a);
@@ -96,7 +102,7 @@ impl Listing<'_> {
                 Ok(grant) => Ok(format.render(&grant["credentials"])),
                 // A listing uses a non-strict credential read. --strict only
                 // changes the exit status after all rows have been printed.
-                Err(Error("NOT_FOUND", _)) => Ok(format.render(&Value::Null)),
+                Err(e) if e.code == "NOT_FOUND" => Ok(format.render(&Value::Null)),
                 Err(e) => Err(e),
             },
         }
@@ -161,8 +167,8 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
         let extra = match result {
             Ok(info) => info,
             Err(error) => {
-                failures.push((error.0, id.as_str()));
-                format!(" - ERROR {}: {}", error.0, error.message())
+                failures.push((error.code, id.as_str()));
+                format!(" - ERROR {}: {}", error.code, error.detail)
             }
         };
         println!("{id}{ro}{extra}{desc}");

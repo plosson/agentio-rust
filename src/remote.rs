@@ -326,11 +326,11 @@ impl Hub {
         }
         Ok(answer)
     }
-    pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
-        Ok(self.request_credentials(&format!("{}/credentials", route(svc, id)), a)?)
+    pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> HubResult<Value> {
+        self.request_credentials(&format!("{}/credentials", route(svc, id)), a)
     }
     pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> HubResult<Value> {
-        let response = self.request_credentials(&format!("{}/credentials", route(svc, id)), a);
+        let response = self.credentials(svc, id, a);
         self.strict_read(svc, id, response)?
             .filter(|reply| vault::credential_present(&reply["credentials"]))
             .ok_or_else(|| crate::plugins::no_credentials(svc, id).into())
@@ -536,13 +536,13 @@ impl Hub {
                     line.push_str(&e.detail);
                 }
                 println!("{}", line.trim_end_matches(js_space));
-                if let Some(fix) = e.fix.filter(|s| !s.is_empty()) {
-                    println!("    fix: {fix}");
+                if let Some(fix) = e.fix.filter(js_truthy) {
+                    println!("    fix: {}", js_label(&fix));
                 }
                 std::process::exit(1)
             }
             Err(e) if path == ["status"] => return Err(Error("STATUS_FAILED", e.detail)),
-            result => result?,
+            result => result.map_err(|e| e.command_error(a))?,
         };
         let mut data = json!({"config":{"profiles":{}},"credentials":{}});
         for p in rows {
@@ -935,7 +935,7 @@ pub(crate) fn hub_fields(body: &mut ureq::Body, shape: Shape) -> Result<Value> {
 
 /// A proxy or hub may quote a rejected request in either error field. Scrub
 /// only those fields, leaving the error code and local instructions intact.
-fn hub_diagnostic(message: String, token: Option<&str>, body: Option<&Value>) -> String {
+fn reflects_secret(message: &str, token: Option<&str>, body: Option<&Value>) -> bool {
     let body = body.unwrap_or(&Value::Null);
     let credentials = &body["credentials"];
     let grants = [
@@ -968,20 +968,19 @@ fn hub_diagnostic(message: String, token: Option<&str>, body: Option<&Value>) ->
     let mut budget = 32 * 1024 * 1024usize;
     for secret in secrets {
         let Some(left) = budget.checked_sub(message.len()) else {
-            return "[redacted]".into();
+            return true;
         };
         budget = left;
         if crate::oauth::secret_forms(secret)
             .iter()
             .any(|form| message.contains(form))
         {
-            return "[redacted]".into();
+            return true;
         }
     }
-    message
+    false
 }
 
-/// Leave successful bodies untouched so session media can stream directly to disk.
 // Keep the two hub fields separate until the caller chooses how to render
 // them. Either can contain a literal line beginning with "Suggestion:".
 pub(crate) type HubResult<T> = std::result::Result<T, HubFailure>;
@@ -990,13 +989,13 @@ pub(crate) type HubResult<T> = std::result::Result<T, HubFailure>;
 pub(crate) struct HubFailure {
     pub code: &'static str,
     pub detail: String,
-    fix: Option<String>,
+    fix: Option<Value>,
 }
 
 impl From<Error> for HubFailure {
     fn from(error: Error) -> Self {
         let (detail, fix) = Error::split_suggestion(&error.1)
-            .map_or((error.1.as_str(), None), |(m, s)| (m, Some(s.to_owned())));
+            .map_or((error.1.as_str(), None), |(m, s)| (m, Some(Value::from(s))));
         Self {
             code: error.0,
             detail: detail.to_owned(),
@@ -1005,17 +1004,34 @@ impl From<Error> for HubFailure {
     }
 }
 
+impl HubFailure {
+    // At a command boundary the hub has already supplied the event fields.
+    // Avoid parsing a suggestion out of arbitrary text a second time.
+    pub fn command_error(self, args: &Args) -> Error {
+        if !args.json_errors {
+            return self.into();
+        }
+        let mut event = json!({"v":1,"event":"error","code":self.code,"message":self.detail});
+        if let Some(fix) = self.fix {
+            event["suggestion"] = fix;
+        }
+        println!("{}", js_json(&event, false));
+        Error("REPORTED_ERROR", self.code.into())
+    }
+}
+
 impl From<HubFailure> for Error {
     fn from(e: HubFailure) -> Self {
         let mut detail = e.detail;
-        if let Some(fix) = e.fix {
+        if let Some(fix) = e.fix.filter(|s| s.is_string() || js_truthy(s)) {
             detail.push_str("\nSuggestion: ");
-            detail.push_str(&fix);
+            detail.push_str(&js_label(&fix));
         }
         Error(e.code, detail)
     }
 }
 
+/// Leave successful bodies untouched so session media can stream directly to disk.
 fn check_response(
     base: &str,
     method: &str,
@@ -1069,7 +1085,12 @@ fn check_response(
         let detail = if answer["error"].is_null() {
             format!("HTTP {status}")
         } else {
-            hub_diagnostic(js_label(&answer["error"]), token, body)
+            let text = js_label(&answer["error"]);
+            if reflects_secret(&text, token, body) {
+                "[redacted]".into()
+            } else {
+                text
+            }
         };
         if code == "NOT_FOUND"
             && path.starts_with("/v1/services/")
@@ -1105,14 +1126,23 @@ fn check_response(
             "VAULT_LOCKED" => (
                 "CONFIG_ERROR",
                 "The vault is locked on the hub".into(),
-                Some(format!("Unlock it at {base}/ui")),
+                Some(format!("Unlock it at {base}/ui").into()),
             ),
             _ => (
                 code,
                 detail,
-                answer.get("suggestion")
-                    .filter(|s| s.is_string() || js_truthy(s))
-                    .map(|s| hub_diagnostic(js_label(s), token, body)),
+                answer.get("suggestion").map(|fix| {
+                    // Check both the text representation and the entire JSON
+                    // value, including object keys and nested values.
+                    if reflects_secret(&js_label(fix), token, body)
+                        || ((fix.is_array() || fix.is_object())
+                            && reflects_secret(&js_json(fix, false), token, body))
+                    {
+                        Value::from("[redacted]")
+                    } else {
+                        fix.clone()
+                    }
+                }),
             ),
         };
         return Err(HubFailure { code, detail, fix });

@@ -243,7 +243,9 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
             s.data["credentials"]["secrets"][&id].clone()
         }
         Backend::Remote(h, _) => {
-            let mut answer = h.strict_credentials("secrets", &id, a)?;
+            let mut answer = h
+                .strict_credentials("secrets", &id, a)
+                .map_err(|e| e.command_error(a))?;
             check(answer["readOnly"] == true, true)?;
             answer["credentials"].take()
         }
