@@ -12,7 +12,9 @@ COPY catalog.ts rust/catalog.ts
 ENV HOME=/tmp/reference AGENTIO_HOME=/tmp/reference/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 RUN bun rust/catalog.ts /work/catalog.json
 
-FROM rust:1-slim AS build-deps
+# Build both binaries on the oldest supported Debian release. A newer
+# builder can silently introduce glibc symbols unavailable on Debian 12.
+FROM rust:1-slim-bookworm AS build-deps
 WORKDIR /work/rust
 COPY Cargo.* ./
 COPY vendor vendor
@@ -27,7 +29,7 @@ FROM build-base AS build
 RUN cargo build --release --locked
 
 # Separate binary to keep the worker’s SQLCipher features out of the SQLite CLI.
-FROM rust:1-slim AS session
+FROM rust:1-slim-bookworm AS session
 WORKDIR /work/session
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 COPY session/Cargo.* ./
@@ -64,7 +66,8 @@ RUN --mount=type=bind,from=desktop-clients,target=/desktop-clients \
 FROM scratch AS release
 COPY --from=release-build /work/rust/dist/ /
 
-FROM debian:trixie-slim AS release-test
+FROM debian:bookworm-slim AS release-test
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 && rm -rf /var/lib/apt/lists/*
 COPY --from=release / /dist/
 COPY tests/release.sh tests/desktop-oauth.sh /work/
 CMD ["timeout", "60", "sh", "/work/release.sh"]

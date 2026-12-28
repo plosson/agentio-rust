@@ -15,7 +15,7 @@ download() {
 probe_version() {
     timeout -k 1 5 env -i HOME="$stage" AGENTIO_HOME="$stage/config" \
         AGENTIO_NO_AUTO_UPDATE=1 AGENTIO_SAFE_MODE=1 "./$1" --version </dev/null ||
-        fail "Version check failed for $1"
+        fail "Version check failed for $1. Check glibc and OpenSSL 3 compatibility or build from source at https://github.com/plosson/agentio-rust#source-installation"
 }
 
 verify() {

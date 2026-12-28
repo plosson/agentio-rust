@@ -6,6 +6,8 @@ The [Docker coverage report](docs/service-coverage.md) lists the successful test
 
 ## Install on Linux
 
+The published **v3.61.1** downloads work on Debian 13. Both architectures fail to start on Debian 12 because the binaries require newer glibc symbols. On Debian 12, use the [source installation](#source-installation) or build the Docker `daemon` target from this checkout.
+
 On Linux x64 and ARM64 with glibc and OpenSSL 3, the [installer](scripts/install.sh) downloads the CLI and the WhatsApp session worker from the latest public GitHub release. It checks both SHA-256 digests and verifies that the two versions match before installing either program. The checksums come from the same release as the binaries.
 
 Each download attempt has a 15-second connection timeout and a three-minute total limit. The installer checks each binary with `--version` in a temporary home with a clean environment and a five-second timeout. If either check fails, the installer removes the staged files without installing either program.
@@ -118,7 +120,7 @@ For native packaging, set `AGENTIO_DESKTOP_CLIENTS` to the absolute directory pa
 
 ### Installing from a release build
 
-For a fresh install, extract the archive into an empty directory. It contains a versioned folder with `agentio`, `agentio-session` and the license. Keep both executables together. A symlink to the CLI can live elsewhere. The worker needs the OpenSSL runtime used by the build. The Linux Docker build uses Debian trixie and `libcrypto.so.3`.
+For a fresh install, extract the archive into an empty directory. It contains a versioned folder with `agentio`, `agentio-session` and the license. Keep both executables together. A symlink to the CLI can live elsewhere. The worker needs the OpenSSL runtime used by the build. The Docker release build and its smoke test use Debian 12 (bookworm). Install `libssl3` on Debian 12 to provide `libcrypto.so.3` for the worker.
 
 For example, to verify and unpack the files from the Docker build above on Linux ARM64, run the following from the repository root. The manifest checks all three files. Use a trusted build or a separately trusted manifest.
 
