@@ -254,7 +254,10 @@ fn backtick_layout(block: &str, indent: usize, out: &mut String) {
 
 // Marked preserves all indentation within tilde fences.
 fn block_layout(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
-    if !input.contains(" ~~~")
+    if !input.contains("[ ]")
+        && !input.contains("[x]")
+        && !input.contains("[X]")
+        && !input.contains(" ~~~")
         && !input.contains(" ```")
         && !(input.contains('>') && input.contains("\n    "))
     {
@@ -285,6 +288,31 @@ fn block_layout(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
                     result.push_str(&input[cursor..span.start]);
                     cursor = span.end;
                     backtick_layout(&input[span], indent, &mut result);
+                }
+            }
+            // Marked requires content on the same line as the checkbox.
+            // Escape the opening bracket before parsing the list so a bare
+            // marker still starts a paragraph and accepts continuation lines.
+            Event::TaskListMarker(_) => {
+                let tail = input[span.end..].trim_start_matches([' ', '\t']);
+                if tail.is_empty() || tail.starts_with(['\r', '\n']) {
+                    result.push_str(&input[cursor..span.start]);
+                    result.push('\\');
+                    cursor = span.start;
+                    // Marked expands tabs to four-column stops before
+                    // deciding whether whitespace marks a hard break.
+                    let end = input.len() - tail.len();
+                    let padding = &input[span.end..end];
+                    if padding.contains('\t') {
+                        result.push_str(&input[cursor..span.end]);
+                        let mut column = input[..span.end].rsplit('\n').next().unwrap().chars().count();
+                        for byte in padding.bytes() {
+                            let width = if byte == b'\t' { 4 - column % 4 } else { 1 };
+                            result.extend(std::iter::repeat_n(' ', width));
+                            column += width;
+                        }
+                        cursor = end;
+                    }
                 }
             }
             // In a quoted list Marked keeps an indented sublist inside
@@ -371,6 +399,7 @@ pub(super) fn render(input: &str) -> String {
     let outside = outside_tasks(input, opts);
     let mut quotes = 0;
     let mut indents = Vec::new();
+    let mut list_ends = Vec::new();
     let mut pending = None;
     let mut table = Table::default();
     let mut output = String::new();
@@ -439,6 +468,10 @@ pub(super) fn render(input: &str) -> String {
                     }
                 }
             }
+            Event::Start(Tag::List(_)) => list_ends.push(range.end),
+            Event::End(TagEnd::List(_)) => {
+                list_ends.pop();
+            }
             Event::Start(Tag::Item) => {
                 let item = &input[range.clone()];
                 let marker = item.bytes().take_while(u8::is_ascii_digit).count() + 1;
@@ -456,18 +489,6 @@ pub(super) fn render(input: &str) -> String {
                     if !ws.is_empty() {
                         pending = Some(Event::Text(ws.into()));
                     }
-                }
-            }
-            Event::TaskListMarker(_) => {
-                let tail = &input[range.end..];
-                let padding = tail.len() - tail.trim_start_matches([' ', '\t']).len();
-                if tail[padding..].is_empty() || tail[padding..].starts_with(['\r', '\n']) {
-                    let end = if tail.trim().is_empty() {
-                        range.end
-                    } else {
-                        range.end + padding
-                    };
-                    return Some((Event::Text(input[range.start..end].into()), None));
                 }
             }
             _ => {}
@@ -501,6 +522,21 @@ pub(super) fn render(input: &str) -> String {
                 {
                     end = span.end;
                     append(&piece, span);
+                }
+                // Marked trims only the final item in a list. Preserve
+                // padding after literal checkboxes unless it formed a break.
+                if matches!(text.as_str(), "[ ]" | "[x]" | "[X]")
+                    && let Some(&limit) = list_ends.last()
+                    && !matches!(parser.peek(), Some((Event::HardBreak, _)))
+                {
+                    let rest = &input[end..limit];
+                    let padding = rest.len() - rest.trim_start_matches(' ').len();
+                    if padding > 0
+                        && rest[padding..].starts_with(['\r', '\n'])
+                        && !rest.trim_start().is_empty()
+                    {
+                        text.push_str(&rest[..padding]);
+                    }
                 }
                 let source = &input[start..end];
                 let original =

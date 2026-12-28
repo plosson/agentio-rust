@@ -207,4 +207,29 @@ for(const indent of [" ", "  ", "   "]) {
     }
   }
 }
+for (const marker of ["- ", "1. ", "> - ", "- Plan\n  - "]) {
+  for (const box of ["[ ]", "[x]", "[X]"]) {
+    for (const suffix of [""," ","  ","\t"," todo","  todo","\titem"," # Plan", " > Plan"," - Plan"," ---"," **Plan**","\n  next","\n- later","\n\n- later"," \n- later", " \n\n- later"]) {
+      cases.add(marker + box + suffix);
+    }
+  }
+}
+for (const box of ["[x]", "[ ]"]) {
+  for (const nl of ["\n", "\r\n"]) {
+    for (const gap of ["", " ", "  ", "\t"]) {
+      for (const next of ["  next", "  - sub", "- more", nl+"- more", nl+"  more", "  **bold**", "  # Header"]) {
+        cases.add("- "+box+gap+nl+next);
+      }
+    }
+  }
+}
+for (const lang of ["c++","c#","ruby linenos","rust,no_run","html&amp;css","text/plain","a\\+","vue {1,2}"]) {
+  cases.add("~~~"+lang+"\nint main() {}\n~~~");
+}
+for (const row of ["a | b","[x] | [ ]","**x** | _y_","a|","1. a|b","- a|b"]) {
+  for(const prefix of ["","> ","- ", "1. "]) {
+    const cont=prefix.startsWith(">") ? prefix : " ".repeat(prefix.length);
+    cases.add(prefix+"Name | Phase\n"+cont+":---|:---:\n"+cont+row);
+  }
+}
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));

@@ -134,6 +134,8 @@ for(const filename of [".html","dotted.name.TXT","space and 🍏.HtMl","note.noe
 }
 await compare([...create,"--folder","Work"]);
 for(const text of [
+  "- [ ]\n  draft\n- [x] published", "1. [X]\n  next", "> - [ ]\n  next",
+  "- Plan\n  - [x]\n  next", "- [ ] \n\n- later", "- [x] \n1. next",
   "***bold** and *italic**", "****bold** and *italic***", "**~~**a**~~**",
   "![**Café ~~closed~~ today**](cover)", "- [ ] ![_~~old~~ & _new__](icon)",
   "![Before [Hello, **世界**!](page) after](cover)", "***one & two** and *three**",
