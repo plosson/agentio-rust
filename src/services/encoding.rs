@@ -63,12 +63,51 @@ impl Read for Decoded {
             }
             self.stream = match codec.as_slice() {
                 b"zstd" => Box::new(zstd::stream::read::Decoder::with_buffer(reader)?),
-                b"gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(reader)),
+                b"gzip" => Box::new(Gzip::new(reader)),
                 b"br" => Box::new(brotli_decompressor::Decompressor::new(reader, 16 * 1024)),
                 _ => Box::new(Deflate::new(reader)),
             };
         }
         self.stream.read(out)
+    }
+}
+
+// A gzip file can contain multiple members and trailing zero padding.
+// Validate each member (including its checksum) before skipping padding.
+// Read to the HTTP boundary so a short transfer still fails.
+struct Gzip<R: BufRead>(Option<flate2::bufread::GzDecoder<R>>);
+
+impl<R: BufRead> Gzip<R> {
+    fn new(source: R) -> Self {
+        Self(Some(flate2::bufread::GzDecoder::new(source)))
+    }
+}
+
+impl<R: BufRead> Read for Gzip<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while let Some(member) = self.0.as_mut() {
+            let count = member.read(out)?;
+            if count > 0 {
+                return Ok(count);
+            }
+            let mut reader = self.0.take().unwrap().into_inner();
+            loop {
+                let bytes = reader.fill_buf()?;
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                let zeros = bytes.iter().take_while(|&&b| b == 0).count();
+                if zeros == 0 {
+                    break;
+                }
+                reader.consume(zeros);
+            }
+            *self = Self::new(reader);
+        }
+        Ok(0)
     }
 }
 
@@ -132,11 +171,9 @@ impl<R: Read> Read for Deflate<R> {
             self.start += (stream.total_in() - before.0) as usize;
             let written = (stream.total_out() - before.1) as usize;
             if status == Status::StreamEnd {
-                // Check the HTTP framing too. A missing chunk terminator or
-                // short Content-Length must not commit an incomplete transfer.
-                if self.start != self.end || self.source.read(&mut [0u8; 1])? != 0 {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
+                // Fetch stops at the first DEFLATE stream. Discard any
+                // buffered suffix and drain the rest to verify HTTP framing.
+                io::copy(&mut self.source, &mut io::sink())?;
                 self.done = true;
                 return Ok(written);
             }
@@ -162,6 +199,22 @@ mod tests {
         Compression,
         read::{DeflateEncoder, ZlibEncoder},
     };
+    #[test]
+    fn padded_gzip_members_and_incomplete_transfers() {
+        use flate2::read::GzEncoder;
+        let mut frame = Vec::new();
+        GzEncoder::new(&b"abc"[..], Compression::fast())
+            .read_to_end(&mut frame)
+            .unwrap();
+        let data = [frame.as_slice(), &frame, &[0; 31]].concat();
+        let mut gzip = Gzip::new(BufReader::with_capacity(2, data.as_slice()));
+        let mut bytes = Vec::new();
+        gzip.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abcabc");
+        frame.pop();
+        assert!(Gzip::new(frame.as_slice()).read_to_end(&mut bytes).is_err());
+    }
+
     #[test]
     fn split_header_and_short_reads() {
         let bytes: Vec<_> = (0..180000).map(|i| (i % 251) as u8).collect();

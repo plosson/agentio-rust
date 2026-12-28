@@ -29,7 +29,9 @@ const images=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(u.pathname.startsWith("/compressed/")){
     const [, ,codec,variant]=u.pathname.split("/");
     const encode=codecs[codec as keyof typeof codecs];
-    const data=variant==="empty"?Buffer.alloc(0):variant==="joined"?
+    const data=variant==="padded"?Buffer.concat([encode(coverBytes),Buffer.alloc(32)]):
+      variant==="tail"?Buffer.concat([encode(coverBytes),Buffer.from("tail")]):
+      variant==="empty"?Buffer.alloc(0):variant==="joined"?
       Buffer.concat([encode(coverBytes.subarray(0,3)),encode(coverBytes.subarray(3))]):encode(coverBytes);
     return new Response(data,{headers:{"Content-Type":"image/jpeg","Content-Encoding":variant==="upper"?codec.toUpperCase():codec}});
   }
@@ -256,7 +258,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
         {headers:{"Content-Type":"application/json"}});
     }
     if(mode.startsWith("art:"))return Response.json(JSON.parse(mode.slice(4)));
-    if(mode==="cover-cut")return Response.json([{url:broken.origin+"/art"}]);
+    if(mode.startsWith("cover-cut"))return Response.json([{url:broken.origin+"/art"}]);
     if(mode==="cover-reset")return Response.json([{url:"http://127.0.0.1:"+reset.port+"/art"}]);
     if(mode==="cover-refused")return Response.json([{url:refusedOrigin+"/art"}]);
     if(mode==="indexed-cover")return Response.json({0:{url:images.url.origin+"/cover"},1:{url:images.url.origin+"/smaller"}});
@@ -387,6 +389,11 @@ const broken=await interruptedProvider(async req=>{
       : {status:200,data:{id:"owner"},complete:true};
   }
   if(path==="/v1/me/player/devices")return {status:200,data:{devices},complete:true};
+  if(mode.startsWith("cover-cut:")){
+    const codec=mode.split(":")[1] as keyof typeof codecs;
+    const bytes=Buffer.concat([codecs[codec](coverBytes),Buffer.alloc(32)]);
+    return {status:200,data:new Response(bytes,{headers:{"Content-Encoding":codec}}),chunked:mode.endsWith(":chunked")};
+  }
   const status=Number(mode.split(":")[1]||200);
   return {status,data:status===200?{id:"owner",snapshot_id:"changed"}:{error:{message:"incomplete"}},chunked:mode.endsWith(":chunked")};
 });
@@ -419,7 +426,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const program=new Command();
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const previous=Buffer.from("old, longer cover bytes");
-  const preserve=(!!output&&scenario.startsWith("art:"))||["cover-cut","cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
+  const preserve=(!!output&&scenario.startsWith("art:"))||scenario.startsWith("cover-cut")||["cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
   const seed=()=>{if(output && (scenario==="redirect"||scenario.startsWith("compressed/")||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
@@ -514,7 +521,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
         assert.equal(writes[1].body.snapshot_id,"changed");
       }
     }
-    if(scenario.startsWith("cut:")||scenario==="cover-cut"){
+    if(scenario.startsWith("cut:")||scenario.startsWith("cover-cut")){
       assert.match(diagnostics,/ECONNRESET/);
       assert.equal(requests.filter(r=>r.path!=="/v1/me/player/devices"&&!r.path.startsWith("/playlists/")).length,1);
     }
@@ -1068,8 +1075,12 @@ try{
   }
   for(const mode of ["cover","indexed-cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-cut","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
   await check(["playlist","cover",list,"--output",dir+"/absent/cover.jpg"],"missing-parent");
+  // A complete padded member cannot compensate for missing HTTP bytes.
+  for(const codec of ["gzip","deflate"])for(const framing of ["length","chunked"])
+    await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"cover-cut:"+codec+":"+framing,"",true);
   for(const codec of Object.keys(codecs)){
-    for(const variant of ["normal","upper","empty",...["gzip","zstd"].includes(codec)?["joined"]:[]]){
+    for(const variant of ["normal","upper","empty",...["gzip","zstd"].includes(codec)?["joined"]:[],
+      ...["gzip","deflate"].includes(codec)?["padded"]:[],...codec==="deflate"?["tail"]:[]]){
       await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"compressed/"+codec+"/"+variant,"",true);
     }
   }

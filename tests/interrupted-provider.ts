@@ -33,7 +33,9 @@ export async function interruptedProvider(reply:(req:Request)=>Promise<{status:n
       const {status,data,complete,chunked,retryAfter=[0]}=await reply(req);
       const body=data instanceof Response?Buffer.from(await data.arrayBuffer()):Buffer.from(JSON.stringify(data));
       const type=data instanceof Response?data.headers.get("content-type")||"application/octet-stream":"application/json";
+      const encoding=data instanceof Response&&data.headers.get("content-encoding");
       const head="HTTP/1.1 "+status+" Reply\r\nConnection: close\r\nContent-Type: "+type+"\r\n"+
+        (encoding?"Content-Encoding: "+encoding+"\r\n":"")+
         retryAfter.map(seconds=>"Retry-After: "+seconds+"\r\n").join("");
       if(status===204){
         assert(complete&&!body.length);
