@@ -15,7 +15,7 @@ set -eu
 [ "$1 $2 $3 $4 $5 $6" = "-q --proto =https -fsSL --retry 2" ]
 shift 6
 [ "$1 $2 $3 $4 $5" = "--connect-timeout 15 --max-time 180 -o" ]
-[ "$7" = "https://github.com/plosson/agentio-rust/releases/latest/download/$6" ]
+[ "$7" = "https://github.com/plosson/agentio-rust/releases/${expected_path:-latest/download}/$6" ]
 if [ "${interrupt:-}" = "$6" ]; then
     echo partial > "$6"
     exit 18
@@ -54,6 +54,12 @@ PROBE
     done
     if sh "$script"; then exit 1; fi
     rm "$bin/agentio" "$bin/agentio-session"
+    for pin in v3.61.1 3.61.1; do
+        expected_path=download/v3.61.1 AGENTIO_INSTALL_VERSION="$pin" sh "$script"
+        cmp "$bin/agentio" "$cli"
+        cmp "$bin/agentio-session" "$worker"
+        rm "$bin/agentio" "$bin/agentio-session"
+    done
 done
 export AGENTIO_INSTALL_DIR="$HOME/custom bin"
 bin=$AGENTIO_INSTALL_DIR
@@ -63,6 +69,8 @@ reject() {
     test -z "$(find "$bin" -name '.agentio-install.*' -print)"
 }
 mkdir -p "$bin"
+AGENTIO_INSTALL_VERSION=3.61.2 expected_path=download/v3.61.2 reject
+AGENTIO_INSTALL_VERSION=../bad reject
 ln -s missing "$bin/agentio-session"
 reject
 test -L "$bin/agentio-session"

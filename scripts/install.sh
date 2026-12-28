@@ -60,7 +60,17 @@ install_agentio() {
             fail "$bin/$name already exists. Use agentio update or choose another AGENTIO_INSTALL_DIR."
         fi
     done
-    base=https://github.com/plosson/agentio-rust/releases/latest/download
+    version_pin=${AGENTIO_INSTALL_VERSION:-}
+    version_pin=${version_pin#v}
+    base=https://github.com/plosson/agentio-rust/releases
+    if [ -n "${AGENTIO_INSTALL_VERSION:-}" ]; then
+        case "$version_pin" in
+            ''|*[!0-9.]*|.*|*.|*..*) fail "Invalid release version" ;;
+        esac
+        base=$base/download/v$version_pin
+    else
+        base=$base/latest/download
+    fi
     manifest=SHA256SUMS-linux-$arch
     cli=agentio-linux-$arch
     worker=agentio-session-linux-$arch
@@ -78,6 +88,7 @@ install_agentio() {
     version=$(probe_version "$cli")
     worker_version=$(probe_version "$worker")
     [ -n "$version" ] && [ "$version" = "$worker_version" ] || fail "Release versions differ"
+    [ -z "$version_pin" ] || [ "$version" = "$version_pin" ] || fail "Unexpected release version"
     ln -T "$worker" "$bin/agentio-session"
     ln -T "$cli" "$bin/agentio"
     echo "Installed agentio $version and agentio-session in $bin"

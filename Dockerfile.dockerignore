@@ -8,5 +8,6 @@
 !session/Cargo.*
 !session/src/**
 !scripts/install.sh
+!scripts/daemon-entrypoint.sh
 !scripts/release.sh
 !LICENSE

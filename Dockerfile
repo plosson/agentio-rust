@@ -120,4 +120,29 @@ ENTRYPOINT ["/usr/local/bin/agentio"]
 FROM runtime AS compatibility
 COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 
+# Persistent hub. Keep the download-on-start and source-built variants on
+# the same entrypoint, with no Rust toolchain or Bun in either image.
+FROM debian:trixie-slim AS daemon-base
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini util-linux && \
+    rm -rf /var/lib/apt/lists/* && groupadd -g 1001 agentio && \
+    useradd -m -u 1001 -g agentio agentio && install -d -o agentio -g agentio /data /home/agentio/bin
+COPY --chmod=755 scripts/daemon-entrypoint.sh /usr/local/bin/daemon-entrypoint
+ENV HOME=/data XDG_CONFIG_HOME=/data PATH="/home/agentio/bin:${PATH}" AGENTIO_NO_AUTO_UPDATE=1
+WORKDIR /data
+EXPOSE 7890
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -q --noproxy '*' -fsS "http://127.0.0.1:${AGENTIO_DAEMON_PORT:-7890}/health" >/dev/null || exit 1
+ENTRYPOINT ["/usr/bin/tini","--","/usr/local/bin/daemon-entrypoint"]
+CMD ["agentio","daemon","start"]
+
+FROM daemon-base AS daemon-release
+COPY scripts/install.sh /usr/local/lib/agentio-install.sh
+
+FROM daemon-release AS daemon-release-test
+COPY --from=release / /dist/
+COPY --chmod=755 tests/daemon-download.sh /usr/local/bin/curl
+
+FROM daemon-base AS daemon
+COPY --from=runtime /usr/local/bin/agentio /usr/local/bin/agentio-session /usr/local/bin/
+
 FROM runtime AS standalone

@@ -66,6 +66,25 @@ docker run --rm --network none --entrypoint sh agentio-rust -ec '
 '
 ```
 
+### Persistent Docker hub
+
+Build the `daemon` target to run this checkout without downloading binaries at startup. The `daemon-release` target follows the Bun deployment model and downloads both Rust executables from GitHub on each start. It checks their SHA-256 manifest and matching versions. Set `AGENTIO_VERSION=3.61.1` or `AGENTIO_VERSION=v3.61.1` on that target to pin a release. It needs network access to GitHub. Both images run the daemon as UID and GID 1001 under Tini.
+
+On a new volume, supply the two values from a vault export as `AGENTIO_KEY` and `AGENTIO_CONFIG`, plus a new vault passphrase as `AGENTIO_PASSPHRASE`. The example assumes these variables are already set in your shell.
+
+```sh
+docker build --target daemon -t agentio-hub .
+docker run -d --name agentio-hub -p 127.0.0.1:7890:7890 \
+  -v agentio-data:/data -e AGENTIO_KEY -e AGENTIO_CONFIG -e AGENTIO_PASSPHRASE \
+  agentio-hub
+```
+
+Open `http://127.0.0.1:7890/ui` locally. Keep the port on loopback and use a TLS proxy for remote access. The health check calls `/health` and succeeds for both locked and unlocked vaults. To change the listening port, set `AGENTIO_DAEMON_PORT` and adjust the container port mapping.
+
+The entrypoint changes ownership of the volume root, drops privileges and checks `/data/.config/agentio/vault.path` before importing. Restarting with an existing pointer skips import. The initial import keeps its temporary passphrase file off the volume. Docker administrators can still inspect the environment supplied at container creation. After import, recreate the container with the same volume and omit the export variables. Omit the passphrase as well to start locked and unlock from the dashboard.
+
+### Linux release packaging
+
 To package the two Linux binaries for the Docker builder’s architecture, run the following command. The `release` target exports an installable archive, both individual executables for the updater and a SHA-256 manifest to `dist/`. It enables automatic updates in the CLI. The `release-test` target checks the exported files in a clean Debian image.
 
 ```sh

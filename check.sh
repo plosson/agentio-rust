@@ -199,3 +199,9 @@ for target in standalone compatibility; do
   drop_test_image "$target"
 done
 echo "Both runtime images contain identical Rust CLI and session binaries"
+build_test_image daemon
+sh tests/daemon-image.sh "$image_prefix:daemon"
+drop_test_image daemon
+build_test_image daemon-release-test
+sh tests/daemon-image.sh "$image_prefix:daemon-release-test" release
+drop_test_image daemon-release-test
