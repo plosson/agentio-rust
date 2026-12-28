@@ -47,14 +47,18 @@ impl Drop for Window {
     }
 }
 impl Window {
-    fn open() -> Result<Self> {
+    fn open(hint: &str) -> Result<Self> {
         eprintln!(
             "Opening a separate Picsi sign-in window. Sign in with Discord, then return here."
         );
         eprintln!(
             "This window is separate from your normal browser profile and closes when sign-in finishes."
         );
-        let browser=find_browser().ok_or_else(||config(format!("Picsi sign-in needs Chrome, Chromium or Edge\nSuggestion: {IMPORT}, or set AGENTIO_CHROME to your browser executable")))?;
+        let browser = find_browser().ok_or_else(|| {
+            config(format!(
+                "Picsi sign-in needs Chrome, Chromium or Edge\nSuggestion: {hint}, or set AGENTIO_CHROME to your browser executable"
+            ))
+        })?;
         let profile = paths::private_tempdir("agentio-picsi-signin-")?;
         let mut cmd = Command::new(browser);
         for (key, _) in std::env::vars_os() {
@@ -80,7 +84,7 @@ impl Window {
             .map_err(|_| {
                 Error(
                     "AUTH_FAILED",
-                    format!("Could not open the Picsi sign-in window\nSuggestion: {IMPORT}"),
+                    format!("Could not open the Picsi sign-in window\nSuggestion: {hint}"),
                 )
             })?;
         Ok(Self {
@@ -100,11 +104,25 @@ pub(super) fn session(a: &Args) -> Result<String> {
             .is_some_and(|(_, bare)| *bare);
         return setup::answer_or_ask(&spec, if bare { None } else { a.get("token") });
     }
-    let mut window = Window::open()?;
+    let retry;
+    let hint = if a.path.last().is_some_and(|op| op == "reauth") {
+        let name = match a.pos.get(1) {
+            None => String::new(),
+            Some(id) if !id.starts_with('-') && !id.contains(char::is_control) => {
+                format!(" '{}'", id.replace('\'', "'\\''"))
+            }
+            Some(_) => " <profile>".into(),
+        };
+        retry = format!("Retry with agentio profile reauth picsi{name} --no-browser to renew the existing profile");
+        retry.as_str()
+    } else {
+        IMPORT
+    };
+    let mut window = Window::open(hint)?;
     eprintln!("Paste your Picsi session token here to finish. Do not enter a Discord token.");
     let deadline = Instant::now() + Duration::from_secs(180);
     let value = setup::pending_secret(text(&spec, "label"), || {
-        let fail = |reason: &str| Error("AUTH_FAILED", format!("{reason}\nSuggestion: {IMPORT}"));
+        let fail = |reason: &str| Error("AUTH_FAILED", format!("{reason}\nSuggestion: {hint}"));
         if window.child.try_wait()?.is_some() {
             return Err(fail(
                 "The Picsi sign-in window was closed before sign-in completed",

@@ -170,6 +170,18 @@ await compare(["profile","add"],"",false,"missing-browser");
 await compare(setup,"deep",true,"nested");
 await compare(["profile","remove"],"",true,"nested");
 await compare(setup);
+// A failed renewal must point back to the existing profile, even on a
+// headless machine. Never suggest creating a second default profile.
+{
+ const args=["profile","reauth","picsi","demo"];
+ const vault=env(true).AGENTIO_HOME+"/vault.enc",before=readFileSync(vault);
+ const child=Bun.spawnSync([process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::signin_cli","--ignored","--nocapture"],{
+   env:{...env(true),PICSI_ARGS:JSON.stringify(args)},stdin:"ignore",timeout:6000});
+ assert.notEqual(child.exitCode,0);
+ assert.match(child.stderr.toString(),/profile reauth picsi 'demo' --no-browser/);
+ assert(!child.stderr.toString().includes("profile add"));
+ assert(before.equals(readFileSync(vault)));
+}
 const swap=["swap","--source",source,"--target",target,"-o",out];
 for(const scenario of ["large","compressed","embedded"])await compare([...swap,"--json"],scenario);
 

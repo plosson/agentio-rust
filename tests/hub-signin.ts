@@ -8,10 +8,11 @@ import {withDashboard} from "./with-dashboard";
 assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
 assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const phrase="temporary hub sign-in fixture";
-const services=["github","dropbox"];
+const services=["github","dropbox","picsi"];
 const cases=["renew","denied","edited","deleted","reader"];
 const profiles=Object.fromEntries(services.map(id=>[id,cases.map(name=>({name,readOnly:true,description:"Original"}))]));
-const credentials=Object.fromEntries(services.map(id=>[id,Object.fromEntries(cases.map(name=>[name,{
+const credentials=Object.fromEntries(services.map(id=>[id,Object.fromEntries(cases.map(name=>[name,id==="picsi"?
+  {token:"old-session",name:"Previous",email:"old@example.org"}:{
   accessToken:"old-access",email:"old@example.org",...(id==="github"?{username:"previous"}:
     {refreshToken:"old-refresh",appKey:"test-app",expiryDate:1,accountId:"previous",custom:42})
 }]))]));
@@ -37,26 +38,34 @@ async function exercise(server:string[],native:boolean){
       const reader=owner("key","create","reader",...create);
       const results=[];
       for(const id of services)for(const name of cases){
-        const github=id==="github", prefix=github?"GH":"DROPBOX";
+        const github=id==="github", picsi=id==="picsi", prefix=github?"GH":id.toUpperCase();
         const exchange=github?"/login/oauth/access_token":"/oauth2/token";
-        const identity=github?"/user":"/2/users/get_current_account";
+        const identity=picsi?"/user/info":github?"/user":"/2/users/get_current_account";
         const calls:string[]=[];
         let challenge="";
         const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
           const endpoint=new URL(req.url).pathname;
           calls.push(endpoint);
-          if(endpoint===exchange){
-            assert.equal(req.method,"POST");
-            const fields=github?await req.json():Object.fromEntries(new URLSearchParams(await req.text()));
-            assert.equal(fields.code,"fixture-code");
-            assert.equal(fields.client_id,github?"demo-id":"test-app");
-            if(!github)challenge=createHash("sha256").update(fields.code_verifier).digest("base64url");
+          if(picsi||endpoint===exchange){
+            if(picsi){
+              assert.equal(endpoint,identity);
+              assert.equal(req.headers.get("uk"),"new-session");
+              assert.equal(req.headers.get("authorization"),null);
+            }else{
+              assert.equal(req.method,"POST");
+              const fields=github?await req.json():Object.fromEntries(new URLSearchParams(await req.text()));
+              assert.equal(fields.code,"fixture-code");
+              assert.equal(fields.client_id,github?"demo-id":"test-app");
+              if(!github)challenge=createHash("sha256").update(fields.code_verifier).digest("base64url");
+            }
             // Race an owner operation against the client's pending sign-in.
             if(name==="edited")owner(id,"profile","update","--profile",name,"--no-read-only","--description","Owner edit");
             if(name==="deleted"){
               const removed=await fetch(url+"/v1/profiles/"+id+"/"+name,{method:"DELETE",headers:{authorization:"Bearer "+manager}});
               assert.equal(removed.status,204);
             }
+            if(picsi)return Response.json(name==="denied"?{code:90401,message:"Rejected new-session"}:
+              {code:0,data:{uid:123,name:"New User",email:"next@example.org",creditsAll:10,creditsRemain:5}});
             if(name==="denied")return Response.json({error:"invalid_grant"},{status:400});
             return Response.json({access_token:"new-access",...(!github?{refresh_token:"new-refresh",expires_in:3600}:{})});
           }
@@ -72,14 +81,14 @@ async function exercise(server:string[],native:boolean){
             HOME:home+"/client",AGENTIO_HOME:home+"/client",AGENTIO_GITHUB_CLIENT_ID:"demo-id",AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",
             [prefix+"_ARGS"]:JSON.stringify(args),[prefix+"_FIXTURE"]:provider.url.origin,[prefix+"_HUB_FIXTURE"]:url};
           const start=Date.now();
-          const child=Bun.spawn(cmd,{env:client,stdin:Buffer.from("fixture-code\n"),stdout:"pipe",stderr:"pipe",timeout:15000});
+          const child=Bun.spawn(cmd,{env:client,stdin:Buffer.from(picsi?"new-session\n":"fixture-code\n"),stdout:"pipe",stderr:"pipe",timeout:15000});
           const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-          assert(![reader,manager,"old-refresh","new-refresh","old-access","new-access","demo-secret","fixture-code"].some(v=>(out+err).includes(v)));
+          assert(![reader,manager,"old-session","new-session","old-refresh","new-refresh","old-access","new-access","demo-secret","fixture-code"].some(v=>(out+err).includes(v)));
           const success=name==="renew"||name==="edited";
           assert.equal(code===0,success,id+" "+name+" "+err);
-          assert.deepEqual(calls,name==="reader"?[]:name==="denied"?[exchange]:[exchange,identity],err);
+          assert.deepEqual(calls,name==="reader"?[]:picsi?[identity]:name==="denied"?[exchange]:[exchange,identity],err);
           const link=err.match(/https:\/\/(?:github\.com|www\.dropbox\.com)\/\S+/)?.[0];
-          assert.equal(!!link,name!=="reader",err);
+          assert.equal(!!link,!picsi&&name!=="reader",err);
           const params=link?new URL(link).searchParams:undefined;
           if(link&&!github)assert.equal(params!.get("code_challenge"),challenge);
           if(success)assert(err.includes("Stored on the vault hub at "+url));
@@ -94,7 +103,8 @@ async function exercise(server:string[],native:boolean){
             assert.deepEqual(profile,name==="edited"?{name,description:"Owner edit"}:{name,description:"Original",readOnly:true});
             if(!success)assert.deepEqual(grant,credentials[id][name]);
             else{
-              assert.equal(grant.accessToken,"new-access");
+              if(picsi)assert.deepEqual(grant,{token:"new-session",name:"New User",email:"next@example.org"});
+              else assert.equal(grant.accessToken,"new-access");
               assert.equal(grant.email,"next@example.org");
               // The next client should see the replacement immediately, but
               // the daemon retains sole custody of the Dropbox refresh token.
@@ -103,10 +113,11 @@ async function exercise(server:string[],native:boolean){
               assert.equal(response.status,200);
               const row=await response.json();
               assert.equal(row.readOnly,name!=="edited");
-              assert.equal(row.credentials.accessToken,grant.accessToken);
+              if(picsi)assert.deepEqual(row.credentials,grant);
+              else assert.equal(row.credentials.accessToken,grant.accessToken);
               assert(!JSON.stringify(row).includes("new-refresh"));
               if(github)assert.equal(grant.username,"next");
-              else{
+              else if(!picsi){
                 assert.equal(grant.accountId,"replacement");
                 assert.equal(grant.refreshToken,"new-refresh");
                 assert.equal(grant.custom,42);
@@ -124,7 +135,10 @@ async function exercise(server:string[],native:boolean){
       const status=await response.json();
       for(const id of services)assert.deepEqual(status.services[id].map((p:any)=>p.profile).sort(),cases.filter(n=>n!=="deleted").sort());
       assert(!existsSync(home+"/client/vault.path"));
-      console.log(native?"Rust":"Bun","client against",server[0],"hub passed",results.length,"GitHub and Dropbox renewals");
+      for(const row of status.services.picsi){
+        assert.equal(row.account,["renew","edited"].includes(row.profile)?"next@example.org":"old@example.org");
+      }
+      console.log(native?"Rust":"Bun","client against",server[0],"hub passed",results.length,"GitHub, Dropbox and Picsi renewals");
       return results;
     },env);
   }finally{rmSync(home,{recursive:true,force:true})}
