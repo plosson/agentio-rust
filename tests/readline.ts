@@ -46,6 +46,10 @@ for(const prefix of ["[","O","[0;","[1;","[2;","[9;"]){
     }
   }
 }
-for(const modifier of "0123456789"){
-  compare([..."one two three","\x01","\x1bf","\x06","\x1b[3;"+modifier+"~","\x19"]);
+for(const key of "13478"){
+  for(const modifier of "0123456789"){
+    for(const suffix of "~$^"){
+      compare([..."one two three","\x01","\x1bf","\x06","\x1b["+key+";"+modifier+suffix,"!","\x19","\x1f","\x1e"]);
+    }
+  }
 }

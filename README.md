@@ -241,6 +241,8 @@ Press `Ctrl+_` to undo or `Ctrl+^` to redo an edit in a text field, password pro
 
 For an Alt shortcut, you can press `Esc` and then the shortcut key within half a second. After that pause, the next character is ordinary input, including in hidden prompts.
 
+The editor also recognizes rxvt key sequences for modified Home, End and Delete. Ctrl+Shift+Delete cuts from the cursor to the end of the line. Press Ctrl+Y to restore the cut text within the same prompt.
+
 During interactive setup, wait for each question before typing or pasting the next answer. Text, password and OAuth redirect prompts discard extra lines received together with Enter, so a pasted second line cannot confirm the next question in the same read. Tabs inside an answer are preserved.
 
 When piping a secret into a setup prompt, supply later answers with flags where available. For example, use `claude profile add --method paste --model sonnet` when piping a Claude token. The password editor discards extra lines in the same input chunk. If the pipe ends at the next text prompt, Rust exits successfully without saving the profile. To accept a default interactively, send a blank line after the prompt appears.
@@ -611,6 +613,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 
 ### Known differences and verification limits
 
+- At the `vault reset` prompt, Rust requires exactly `y` or `yes` (case-insensitive) to confirm deletion. Bun also accepts longer answers beginning with `y`. Press Ctrl+C to cancel.
 - The dashboard and connection guide point to the Rust installer. Picsi requires manual token entry. Some interactive flows require explicit flags.
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
 - Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.

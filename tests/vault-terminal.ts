@@ -132,6 +132,8 @@ async function run(binary:string){
   await tty("set "+old,[["Vault passphrase","four synthetic for tests\x1bb\x1bbwords \r"]]);
   // Both modified Ctrl+Left encodings must move by a whole word under the mask.
   await tty("set "+old,[["Vault passphrase","four synthetic for tests\x1b[2;5D\x1bO5dwords \r"]]);
+  // Modified rxvt Home, Delete and End must leave the following text intact.
+  await tty("set "+old,[["Vault passphrase","X"+phrase.slice(1,-1)+"\x1b[7;2$\x1b[3;2$f\x1b[8;2$s\r"]],true,32);
   await tty("set "+old,[["Vault passphrase","tests\x15four synthetic words for \x19\r"]]);
   // Cut text is local to one question. Ctrl+Y must have no effect when
   // confirming the passphrase in the next question.

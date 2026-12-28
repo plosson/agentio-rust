@@ -122,7 +122,8 @@ impl Line {
         }
         // rxvt terminates shifted editing keys with '$'. Waiting for a
         // standard CSI final byte would consume the next typed character.
-        let shifted = matches!(self.sequence.as_slice(), [27, b'[', digits @ .., b'$'] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit));
+        let shifted = matches!(self.sequence.as_slice(), [27, b'[', params @ .., b'$']
+            if !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';'));
         if shifted || (0x40..=0x7e).contains(&byte) {
             let mut sequence = std::mem::take(&mut self.sequence);
             let event = self.escape(sequence[1], &sequence[2..]);
@@ -263,14 +264,21 @@ impl Line {
             [b'0'..=b'9', b';', m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F' | b'c' | b'd')]
                 if prefix == b'[' => (*k, *m - b'1'),
             [m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F' | b'c' | b'd')] => (*k, *m - b'1'),
-            // Modifier zero sets all three modifier bits in readline.
-            b"3;0~" => (b'~', 7),
-            [b'3', b';', m @ b'1'..=b'9', b'~'] => (b'~', *m - b'1'),
+            // rxvt's $ and ^ add Shift and Ctrl to the explicit modifier.
+            [b'3', b';', m @ b'0'..=b'9', suffix @ (b'~' | b'$' | b'^')] => {
+                let implied = match suffix {
+                    b'$' => 1,
+                    b'^' => 4,
+                    _ => 0,
+                };
+                let explicit = if *m == b'0' { 7 } else { *m - b'1' };
+                (b'~', explicit | implied)
+            }
             [c @ (b'c' | b'd')] => (*c, 0),
             [b'1' | b'7', b';', m @ (b'1' | b'2'), b'~'] => (b'H', *m - b'1'),
             [b'4' | b'8', b';', m @ (b'1' | b'2'), b'~'] => (b'F', *m - b'1'),
-            b"7$" => (b'H', 1),
-            b"8$" => (b'F', 1),
+            b"7$" | [b'7', b';', b'1' | b'2', b'$'] => (b'H', 1),
+            b"8$" | [b'8', b';', b'1' | b'2', b'$'] => (b'F', 1),
             b"3$" => (b'~', 1),
             b"3^" => (b'~', 4),
             b"3~" => (b'~', 0),

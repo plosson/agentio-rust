@@ -100,7 +100,8 @@ try{
    assert.deepEqual(snapshot.config.profiles.notes.map(p=>p.name),["first","third"]);
    // Edit the actual database path using rxvt word navigation and deletion.
    const db=home+"/db"+index+".v2sqlite.ok";
-   const editPath=home+"/db"+index+".sqlite\x1bOdv2\x1bOc.bad\x1bOd\x1b[3^\x7f\x1b[7$\x1b[8$.ok";
+   const editPath=home+"/db"+index+".sqlite\x1bOdv2\x1bOc.bad\x1bOd\x1b[3^\x7f\x1b[7$\x1b[8$.o"+
+     "\x1b[7;2$X\x1b[7;1$\x1b[3;2$\x1b[8;2$k";
    const edited=await choose(binary,"sql profile add --interactive --profile test"+index,
      [["Database type","s\x1b[[BQl\r"],["Database file path",editPath+"\x02\x0c\x06\x1b[[A\x1b[[B\x1b[[C\x1b[[D\x1b[[E\r"]]);
    assert.match(edited,/\x1b\[1;1H\x1b\[0J[^\n]*Database file path/,"Ctrl+L must clear and redraw the question");

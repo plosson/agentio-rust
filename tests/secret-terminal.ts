@@ -68,6 +68,10 @@ async function exercise(binary:string){
       ["fixture-x\x1b",100,"🌿\x7fok\r","fixture-ok"],
       ["fixture-\x1b",750,"xy\r","fixture-xy"],
       ["fixture-y\x1b[",750,"Dx\r","fixture-xy"],
+      ["fixture-y\x1b[3;",750,"2$x\r","fixture-yx"],
+      ["fixture-🌿y\x1b[D\x1b[D\x1b[3;",100,"2$x\r","fixture-xy"],
+      ["fixture-old value\x1b[7;2$",100,"start-\x1b[8;2$!\r","start-fixture-old value!"],
+      ["fixture-old value\x1b[1;5D\x1b[3;",100,"2^new-\x19\r","fixture-old new-value"],
       ["fixture-\x1b[[",750,"Axy\r","fixture-xy"],
     ] as const){
       await enter(keys,0,prefix,delay);
