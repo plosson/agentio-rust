@@ -98,6 +98,34 @@ FROM dev AS upgrade-test
 COPY --from=release / /dist/
 CMD ["sh", "tests/upgrade.sh"]
 
+# tests/packaged-upgrade.sh provides the previous commit and candidate files.
+# Reuse the release compiler cache. Cargo still resolves the old lockfile and
+# rebuilds any dependencies whose versions or enabled features changed.
+FROM scratch AS previous-source
+FROM scratch AS packages
+FROM build-deps AS previous-updater
+WORKDIR /tmp/previous
+COPY --from=previous-source / ./
+RUN cargo test --target-dir /work/rust/target --release --no-run --locked --message-format=json >/tmp/artifacts && \
+    cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/artifacts)" /previous-test
+
+FROM debian:trixie-slim AS published
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+COPY scripts/install.sh /install.sh
+ARG VERSION
+RUN AGENTIO_INSTALL_DIR=/release AGENTIO_INSTALL_VERSION="$VERSION" sh /install.sh
+
+FROM debian:trixie-slim AS packaged-upgrade
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=previous-updater /previous-test /previous-test
+COPY --from=previous-source /Cargo.toml /tmp/previous/Cargo.toml
+COPY --from=published /release /release
+COPY Cargo.toml tests/upgrade.ts /work/
+COPY --from=packages / /dist/
+ENV RUST_TEST_BIN=/previous-test PREVIOUS_RELEASE=/release
+WORKDIR /work
+CMD ["bun", "upgrade.ts"]
+
 # Browser integration tests run offline with disposable daemon and browser profiles.
 FROM debian:trixie-slim AS ui-browser
 RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-driver python3-selenium poppler-utils && rm -rf /var/lib/apt/lists/*

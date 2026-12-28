@@ -65,9 +65,21 @@ const assets=names.map(bin=>{
   return {name,digest:"sha256:"+digest,browser_download_url:"https:/"+download+name};
 });
 const requests:string[]=[];
+const timestamps:string[]=[];
+const memoryToken="disposable-upgrade-token";
 let corruptWorker=false;
-const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
+  if(path.startsWith("/memory/")){
+    if(req.headers.get("authorization")!=="Bearer "+memoryToken)return new Response(null,{status:401});
+    if(path==="/memory/healthcheck"&&req.method==="GET")return Response.json({status:"healthy"});
+    if(path==="/memory/messages"&&req.method==="POST"){
+      const body=await req.json();
+      timestamps.push(body.messages[0].timestamp);
+      return Response.json({ok:true},{status:202});
+    }
+    return new Response(null,{status:404});
+  }
   requests.push(path);
   if(path===prefix+"/latest")return Response.redirect("https:/"+prefix+"/tag/"+tag,302);
   if(path==="/api.github.com/repos/"+repo+"/tags/"+tag)return Response.json({tag_name:tag,assets});
@@ -75,6 +87,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(corruptWorker&&file===assets[1])return new Response("damaged worker");
   return file?new Response(Bun.file("/dist/"+file.name)):new Response(null,{status:404});
 }});
+// Keep the event loop free to service the CLI's loopback requests. Only
+// the old binary receives the token. The new one must reopen its profile.
+async function memory(args:string[],input?:string){
+  const proc=Bun.spawn([home+"/agentio","memory",...args],{env,cwd:home,
+    stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+  const [code,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
+  assert(!(out+err).includes(memoryToken));
+  assert.equal(code,0,err);
+}
 async function update(...flags:string[]){
   const child=Bun.spawn([previous,"--exact","update::comparison::fixture","--ignored","--nocapture"],{
     env:{...env,UPDATE_FIXTURE:server.url.origin,UPDATE_TEST_EXE:home+"/agentio",
@@ -95,6 +116,7 @@ try{
     run("agentio",["vault","init","--no-migrate"]);
     run("agentio",["secrets","profile","add","--profile","demo"]);
     run("agentio",["secrets","set","EXAMPLE"],"fixture value\n");
+    await memory(["profile","add","archive","--url",server.url.origin+"/memory","--token-stdin"],memoryToken+"\n");
     verifyData();
   }
   const fingerprint=(file:string)=>createHash("sha256").update(readFileSync(home+"/"+file)).digest("hex");
@@ -129,6 +151,12 @@ try{
     assert.deepEqual(snapshot(),installed);
     verifyData();
     console.log("Verified reset cancellation and reopened the published version’s encrypted vault and offline session database");
+    for(const time of ["10:20:30:5","10:20:30.5"]){
+      await memory(["add","--profile","archive","--group","work","--ref","event","--text","meeting",
+        "--time","2026-03-04 "+time+"+01:30"]);
+    }
+    assert.deepEqual(timestamps,["2026-03-04T08:50:30.005Z","2026-03-04T08:50:30.500Z"]);
+    console.log("Verified upgraded Memory profile and timestamp conversion on "+platform);
   }
   console.log("Verified "+old+" updater discovery and paired upgrade to "+version+" on "+platform);
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
