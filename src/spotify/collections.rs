@@ -983,6 +983,7 @@ fn library_matching() {
     .unwrap();
     let result = library_search(
         &Api {
+            agent: services::http_agent(None),
             base: &base,
             token: "fixture".into(),
             json_errors: false,

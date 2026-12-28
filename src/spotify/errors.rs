@@ -298,6 +298,7 @@ fn retry_quota_and_player_errors() {
         }
     });
     let client = Api {
+        agent: services::http_agent(None),
         base: &base,
         token: "fake-access-token".into(),
         json_errors: false,

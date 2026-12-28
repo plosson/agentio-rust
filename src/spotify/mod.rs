@@ -42,7 +42,7 @@ fn fetch(
     method: &str,
     url: &str,
     send: impl Fn(
-        &ureq::Agent,
+        std::time::Duration,
         &str,
         &str,
         bool,
@@ -54,7 +54,7 @@ fn fetch(
         std::time::Duration::from_secs(60),
         services::FETCH_REDIRECT_LIMIT,
         |method, url, authorized, remaining| {
-            send(&services::http_agent(remaining), method, url, authorized).map_err(|e| {
+            send(remaining, method, url, authorized).map_err(|e| {
                 Error(
                     "NETWORK_ERROR",
                     services::fetch_reason(url, e).unwrap_or_default(),
@@ -72,6 +72,9 @@ fn fetch(
     })
 }
 struct Api<'a> {
+    // Share sockets only for the lifetime of this command. Redirects
+    // still build fresh requests with their own deadline and headers.
+    agent: ureq::Agent,
     base: &'a str,
     token: Cow<'a, str>,
     json_errors: bool,
@@ -79,6 +82,7 @@ struct Api<'a> {
 impl Api<'_> {
     fn new(c: &Value) -> Api<'_> {
         Api {
+            agent: services::http_agent(None),
             base: BASE,
             token: js_field_ref(c, "accessToken"),
             json_errors: false,
@@ -181,7 +185,7 @@ impl Api<'_> {
                 "Spotify",
                 original,
                 &url,
-                |client, verb, url, authorized| {
+                |remaining, verb, url, authorized| {
                     macro_rules! req {
                         ($r:expr) => {{
                             let req =
@@ -213,18 +217,28 @@ impl Api<'_> {
                         return services::byte_auth::send(
                             request,
                             body.filter(|_| verb == original),
-                            client.config().timeouts().global,
+                            Some(remaining),
                         );
                     }
+                    macro_rules! api_request {
+                        ($method:ident) => {
+                            req!(self
+                                .agent
+                                .$method(url)
+                                .config()
+                                .timeout_global(Some(remaining))
+                                .build())
+                        };
+                    }
                     match (verb, body) {
-                        ("GET", _) => req!(client.get(url)).call(),
-                        ("POST", None) => req!(client.post(url)).send_empty(),
-                        ("POST", Some(json)) => req!(client.post(url)).send(json),
-                        ("PUT", None) => req!(client.put(url)).send_empty(),
-                        ("PUT", Some(json)) => req!(client.put(url)).send(json),
-                        ("DELETE", None) => req!(client.delete(url)).call(),
+                        ("GET", _) => api_request!(get).call(),
+                        ("POST", None) => api_request!(post).send_empty(),
+                        ("POST", Some(json)) => api_request!(post).send(json),
+                        ("PUT", None) => api_request!(put).send_empty(),
+                        ("PUT", Some(json)) => api_request!(put).send(json),
+                        ("DELETE", None) => api_request!(delete).call(),
                         ("DELETE", Some(json)) => {
-                            req!(client.delete(url)).force_send_body().send(json)
+                            api_request!(delete).force_send_body().send(json)
                         }
                         _ => unreachable!("unsupported Spotify method"),
                     }
@@ -661,6 +675,7 @@ fn catalog_and_batches() {
         }
     });
     let api = Api {
+        agent: services::http_agent(None),
         base: &base,
         token: "sample".into(),
         json_errors: false,

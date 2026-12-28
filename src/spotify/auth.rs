@@ -28,7 +28,8 @@ fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> 
         "the Spotify token endpoint",
         "POST",
         endpoint,
-        |agent, method, url, _| {
+        |remaining, method, url, _| {
+            let agent = services::http_agent(remaining);
             if method == "GET" {
                 agent.get(url).header("Accept", "application/json").call()
             } else {

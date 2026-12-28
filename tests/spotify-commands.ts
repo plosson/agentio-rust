@@ -57,7 +57,8 @@ const catalog:any={track,episode,playlist,album:{...track.album,release_date:"20
   artist:{...track.artists[0],genres:["pop"],images:[]},show:{...episode.show,description:"Show",publisher:"Pub",total_episodes:2,images:[]},
   audiobook:{...item("audiobook","book"),authors:[{name:"A"}],narrators:[{name:"N"}],description:"Book",total_chapters:2},
   chapter:{...item("chapter","chapter"),chapter_number:2,duration_ms:320000,description:"Chapter"}};
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const pagePorts:number[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req,listener){
   const u=new URL(req.url);
   const path=u.pathname.slice(3);
   const raw=await req.text();
@@ -125,13 +126,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const details=path==="/playlists/mix"?playlist:{items:[track],total:1};
     return Response.json({extra:"x".repeat(32*1024*1024),...details});
   }
-  if(mode==="playlist-pages"){
+  if(mode.startsWith("playlist-pages")){
+    pagePorts.push(listener.requestIP(req)!.port);
     if(path==="/playlists/mix")return Response.json(playlist);
     if(req.method!=="GET")return Response.json({snapshot_id:"changed"});
     const offset=Number(u.searchParams.get("offset"));
     const items=offset?[{track}]:Array.from({length:100},(_,i)=>({track:i?{...track,uri:"spotify:track:s"+i}:track}));
     const metadata="[".repeat(620)+"1"+"]".repeat(620);
-    return new Response('{"metadata":'+metadata+',"total":101,"items":'+JSON.stringify(items)+'}',{headers:{"content-type":"application/json"}});
+    const headers=new Headers({"content-type":"application/json"});
+    if(!offset && mode==="playlist-pages-close")headers.set("connection","close");
+    return new Response('{"metadata":'+metadata+',"total":101,"items":'+JSON.stringify(items)+'}',{headers});
   }
   if(path==="/me" && mode.startsWith("identity:")){
     const field=mode.slice(9);
@@ -416,6 +420,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   }
   finally{console.log=log;console.error=error;process.stdout.write=write}
   const reference=calls.splice(0);
+  const referencePorts=pagePorts.splice(0);
   const downloaded=output&&existsSync(output)?readFileSync(output):undefined;
   if(downloaded)rmSync(output!);
   seed();
@@ -443,7 +448,13 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.equal(requests.filter(r=>r.method==="DELETE").length,2);
       assert.equal(requests.at(-1).body.snapshot_id,"rev\ud800\0dfff");
     }
-    if(scenario==="playlist-pages"){
+    if(scenario.startsWith("playlist-pages")){
+      // Metadata, two pages and one delete. A close after page one
+      // should open a second connection without replaying any requests.
+      for(const ports of [referencePorts,pagePorts.splice(0)]){
+        const sockets=ports.map(port=>ports.indexOf(port));
+        assert.deepEqual(sockets,scenario==="playlist-pages-close"?[0,0,2,2]:[0,0,0,0]);
+      }
       assert.deepEqual(requests.map(r=>r.query.offset),[undefined,"0","100",undefined]);
       assert.equal(requests[3].method,"DELETE");
       assert.deepEqual(requests[3].body.tracks,[{uri:track.uri}]);
@@ -614,6 +625,7 @@ try{
   await check(["get",playlist.uri,"--json"],"large-catalog");
   await check(["top","tracks","--json"],"large-catalog");
   await check(["playlist","dedupe",playlist.uri],"playlist-pages");
+  await check(["playlist","dedupe",playlist.uri],"playlist-pages-close");
   // Opaque provider metadata may occur on the page, on an item, or
   // on a nested artist, owner, album, device or playback context.
   for(const extra of ["[".repeat(620)+"1"+"]".repeat(620),'"\\udfff"']){
