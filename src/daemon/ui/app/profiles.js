@@ -280,6 +280,7 @@ SUBMITS['describe-profile'] = async (form) => {
 };
 
 ACTIONS['delete-profile'] = async (el) => {
+  const dashboard = state;
   const ref = el.dataset.ref;
   const r = rowByRef(ref);
   if (!r) return;
@@ -289,12 +290,17 @@ ACTIONS['delete-profile'] = async (el) => {
     body: `Its credentials are removed from the vault${users ? ` and ${plural(users, 'machine')} lose${users === 1 ? 's' : ''} access to it` : ''}. This can't be undone; to get it back, add it again on the hub.`,
     action: 'Delete profile',
   });
-  if (!ok) return;
+  if (!ok || dashboard !== state) return;
   const res = await api(`/ui/api/profiles/${refPath(ref)}`, { method: 'DELETE' });
   if (res.lost) return;
   if (!res.ok) { toast(res.error, 'error'); return; }
   state.results.delete(ref);
   await loadAll();
+  if (dashboard !== state) return;
   toast(`Deleted ${ref}`);
-  go({ view: 'profiles' });
+  // The confirmation may outlive this page. Only leave the profile that
+  // was deleted, keeping an editor opened elsewhere during the request.
+  const route = currentRoute();
+  if (route.view === 'profile' && route.ref === ref) go({ view: 'profiles' });
+  else if (!formOpen()) render();
 };

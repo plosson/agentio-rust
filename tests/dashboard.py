@@ -27,7 +27,8 @@ env = dict(os.environ, HOME=home, AGENTIO_HOME=home + "/vault", AGENTIO_KEEPALIV
            AGENTIO_PASSPHRASE=password, AGENTIO_NO_AUTO_UPDATE="1")
 for command in (["vault", "init", "--no-migrate"], ["profile", "add", "secrets", "--profile", "demo",
                   "--description", "\ufeff  Shared inbox \ufeff"],
-                ["secrets", "set", "PRIVATE_NAME", "PRIVATE_VALUE"]):
+                ["secrets", "set", "PRIVATE_NAME", "PRIVATE_VALUE"],
+                ["secrets", "profile", "add", "--profile", "departing"]):
     subprocess.run([cli, *command], env=env, check=True, stdout=subprocess.DEVNULL)
 # Seed historical reads for removed machines, plus a failed and an expired use.
 now = int(time.time() * 1000)
@@ -135,12 +136,12 @@ try:
     click('[data-action="connect-tab"][data-tab="mcp"]')
     assert hub["url"] + "/mcp" in visible(".connect-panel").text
     click('[data-tab="profiles"]')
-    click('#list a[href^="#profile="]')
+    click('#list a[href="#profile=secrets%2Fdemo"]')
     click('[data-action="test-one"]')
     wait.until(lambda b: "Working" in visible("#main").text)
     assert "1 secret" in visible("#main").text
     assert "PRIVATE_" not in browser.page_source
-    def hold_refresh(path="/ui/api/status?test=false"):
+    def hold_refresh(path="/ui/api/status?test=false", trigger=None):
         # Delay one real response until a newer action has completed.
         browser.execute_script("""
             const request = window.fetch, path = arguments[0];
@@ -152,8 +153,11 @@ try:
                 }
                 return response;
             };
-            document.dispatchEvent(new Event('visibilitychange'));
         """, path)
+        if trigger:
+            click(trigger)
+        else:
+            browser.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
         wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function' && window.activeCalls === 0"))
 
     def release_refresh():
@@ -164,25 +168,25 @@ try:
             requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
         """)
 
-    def hold_patch(selector):
+    def hold_mutation(selector, method="PATCH"):
         # The daemon has committed the change. Delay only the browser's
-        # receipt of the PATCH response while the owner starts another edit.
+        # receipt of the response while the owner starts another edit.
         browser.execute_script("""
-            const request = window.fetch;
+            const request = window.fetch, method = arguments[0];
             window.fetch = async (...args) => {
                 const response = await request(...args);
-                if (args[1]?.method === 'PATCH') {
+                if (args[1]?.method === method) {
                     window.fetch = request;
                     await new Promise(resolve => { window.finishRefresh = resolve; });
                 }
                 return response;
             };
-        """)
+        """, method)
         click(selector)
         wait.until(lambda b: b.execute_script("return typeof window.finishRefresh === 'function'"))
 
     def hold_save(submit):
-        hold_patch(f'form[data-submit="{submit}"] button')
+        hold_mutation(f'form[data-submit="{submit}"] button')
 
     def finish_save(message, selector, draft):
         field = visible(selector)
@@ -194,16 +198,24 @@ try:
             "Late save discarded the current draft"
         click('[data-action="cancel-rename"]')
 
-    # Complete a background refresh after the owner has left the dashboard.
-    hold_refresh()
+    # The DELETE response has arrived, but the follow-up profile list is
+    # still in flight. Its completion belongs to the old owner session.
+    click('#list a[href="#profile=secrets%2Fdeparting"]')
+    click('[data-action="delete-profile"][data-ref="secrets/departing"]')
+    hold_refresh(trigger="#confirm-ok")
+    click('#list a[href="#profile=secrets%2Fdemo"]')
+    visible('[data-action="test-one"][data-ref="secrets/demo"]')
     click('.sign-out')
     visible("#passphrase")
     release_refresh()
     assert "Sign in to continue" in visible("#main").text
+    assert browser.current_url.endswith("#profile=secrets%2Fdemo")
+    assert not browser.execute_script("return document.querySelector('#toasts').textContent")
     # A new sign-in must start with an untested profile even in the same tab.
     visible("#passphrase").send_keys(password)
     click("#unlock-btn")
     button = visible('[data-action="test-one"][data-ref="secrets/demo"]')
+    assert not browser.find_elements(By.CSS_SELECTOR, '#list a[href="#profile=secrets%2Fdeparting"]')
     assert button.is_enabled() and "Not tested" in visible("#main").text, (
         "The previous sign-in's profile result survived sign-out")
     click('[data-action="test-one"]')
@@ -392,7 +404,7 @@ try:
     wait.until(lambda b: "Client <office>" in visible("#main h1").text)
     click('[data-action="edit-scope"]')
     click('input[name="scope-scope"][value="some"]')
-    hold_patch('form[data-submit="save-scope"] .primary')
+    hold_mutation('form[data-submit="save-scope"] .primary')
     click('[data-action="cancel-scope"]')
     click('[data-action="edit-scope"]')
     click('input[name="scope-scope"][value="some"]')
@@ -423,14 +435,14 @@ try:
         assert browser.find_element(By.CSS_SELECTOR, manage).is_selected(), "Management switch is stale"
 
     writes = browser.execute_script("return window.machineWrites")
-    hold_patch(toggle_control(ro))
+    hold_mutation(toggle_control(ro))
     toggle_setting(manage)
     release_refresh()
     wait.until(EC.text_to_be_present_in_element((By.ID, "toasts"), "can write again"))
     assert_machine_rights()
 
     # Two clicks on the same permission can finish out of order too.
-    hold_patch(toggle_control(manage))
+    hold_mutation(toggle_control(manage))
     toggle_setting(manage)
     # While the dashboard is reading back the two changes, commit a third.
     # A late read must not undo the newest permission in the browser.
@@ -737,7 +749,22 @@ try:
     browser.get(hub["url"] + "/ui#access")
     change_access("demo", "Write")
     click('th a[href="#profile=secrets%2Fmoved"]')
-    click('[data-action="delete-profile"]')
+    click('[data-action="delete-profile"][data-ref="secrets/moved"]')
+    hold_mutation("#confirm-ok", "DELETE")
+    assert profiles() == ["demo"]
+    click('#list a[href="#profile=secrets%2Fdemo"]')
+    click('[data-focus="description-input"]')
+    finish_save("Deleted secrets/moved", "#description-input", "Draft during deletion")
+    assert browser.current_url.endswith("#profile=secrets%2Fdemo")
+    assert not browser.find_elements(By.CSS_SELECTOR, '#list a[href="#profile=secrets%2Fmoved"]')
+    assert saved_description() == label
+    print("Chromium verified a delayed deletion preserves the current profile and description draft")
+    # When the owner stays on the deleted profile, return to the list.
+    subprocess.run([cli, "secrets", "profile", "add", "--profile", "temporary"],
+                   env=owner, check=True, capture_output=True, timeout=10)
+    browser.refresh()
+    click('#list a[href="#profile=secrets%2Ftemporary"]')
+    click('[data-action="delete-profile"][data-ref="secrets/temporary"]')
     click("#confirm-ok")
     wait.until(EC.url_contains("#profiles"))
     assert profiles() == ["demo"]
