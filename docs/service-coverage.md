@@ -118,6 +118,8 @@ The catalog lists five profile commands for each of 33 services. RSS runs withou
 
 [Global profile tests](../tests/profiles.ts) cover shared commands and restricted remote access. [Status tests](../tests/builtin-status.ts) compare service capabilities, incomplete credentials and denied renewal requests.
 
+[Missing credentials](../tests/builtin-renewal.ts) covers `profile reauth` for all 33 built-in profile services with a local vault and both hub implementations. For 32 services it compares Bun and Rust diagnostics, exit codes and any authorization URLs, accounting for client registrations and per-request values. Rust also supplies OAuth state for Google. Picsi has a separate manual cancellation check. The suite verifies that profiles and credentials survive cancellation, denied sign-in and missing setup information. It also checks occupied callback ports for Google, GitHub, Jira, Confluence and ChatGPT. These checks use disposable vaults and simulated denials in Docker.
+
 ### Profile setup fixtures
 
 A separate Docker audit at Rust revision `e1b2547` checked the first successful local setup for each service. The disposable build reopened the encrypted file after the CLI saved a profile, or after the daemon committed a WhatsApp pairing. It decrypted the file, located the requested name and compared the stored service profile list and credential object with the values in memory. All 33 service IDs matched the catalog. Only the audit build contained these extra checks.

@@ -131,6 +131,7 @@ run_dev bun tests/status-pipes.ts
 run_dev bun tests/status-changes.ts
 run_dev bun tests/imported-refresh.ts
 run_dev bun tests/builtin-status.ts
+run_dev bun tests/builtin-renewal.ts
 run_dev bun tests/offline-status.ts
 run_dev bun tests/profile-probes.ts
 run_dev bun tests/mixed-report.ts
