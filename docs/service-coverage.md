@@ -54,7 +54,7 @@ For this audit a disposable Docker build recorded canonical command names on suc
 | slack | 24 | 0 | 24 | [slack.ts](../tests/slack.ts) |
 | spotify | 42 | 0 | 42 | [spotify-commands.ts](../tests/spotify-commands.ts) |
 | sql | 1 | 1 | 0 | [sql.ts](../tests/sql.ts) |
-| whatsapp | 6 | 6 | 0 | [whatsapp-cli.ts](../tests/whatsapp-cli.ts) |
+| whatsapp | 6 | 6 | 0 | [whatsapp-cli.ts](../tests/whatsapp-cli.ts), [pairing cancellation](../tests/whatsapp-cancel.ts) |
 | **Total** | **405** | **155** | **250** | |
 
 This measures whether each command completed at least once with test data. It does not establish that every option, provider response, live grant or device works. The [dispatch tests](../tests/dispatch.ts) separately compare all commands with an empty vault and denied hub access. Profile management and global commands are outside the 405-command count.

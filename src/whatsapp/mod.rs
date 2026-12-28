@@ -283,14 +283,37 @@ impl Client {
         let mut code_shown = false;
         let mut last = String::new();
         let mut qr_lines = 0;
-        // The daemon owns expiry. After the phone connects it may need
-        // longer than the scan window to acquire the vault writer.
-        loop {
+        let check_interrupt = || {
             if interrupted.load(Ordering::Relaxed) {
                 let _ = self.call("DELETE", &p, Value::Null, Shape::Acknowledgement);
                 std::process::exit(130)
             }
-            let v = self.call("GET", &p, Value::Null, reply_shape("pair"))?;
+        };
+        // The daemon owns expiry. After the phone connects it may need
+        // longer than the scan window to acquire the vault writer.
+        loop {
+            check_interrupt();
+            // A stalled GET must not delay DELETE or let a late response
+            // announce a successful link after the user cancelled.
+            let v = std::thread::scope(|scope| {
+                use std::sync::mpsc::{RecvTimeoutError, channel};
+                let (send, receive) = channel();
+                let path = &p;
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _ = send.send(self.call("GET", path, Value::Null, reply_shape("pair")));
+                })?;
+                loop {
+                    match receive.recv_timeout(Duration::from_millis(50)) {
+                        Ok(result) => return result,
+                        Err(RecvTimeoutError::Timeout) => check_interrupt(),
+                        Err(RecvTimeoutError::Disconnected) => {
+                            return Err(config("Pairing poll stopped"));
+                        }
+                    }
+                }
+            });
+            check_interrupt();
+            let v = v?;
             if v.is_null() {
                 return Err(js_missing_object(Some(&v), "state.state"));
             }
