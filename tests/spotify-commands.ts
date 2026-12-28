@@ -288,6 +288,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,
   if(mode==="list-error")return Response.json({error:["Denied",null,"Unavailable"]},{status:403});
   if(mode==="fallback")return Response.json({error:{message:0},error_description:"Denied"},{status:403});
   if(mode.startsWith("json:") && path==="/playlists/pagefixture")return Response.json({...playlist,id:"pagefixture"});
+  if(mode==="named-json")return new Response("{",{headers:{"content-type":'application/json; name="café.json"'}});
   if(mode==="reset-json")return new Response(null,{status:205,headers:{"content-type":"application/json"}});
   if(mode.startsWith("json:"))return new Response(mode.slice(5),{headers:{"content-type":"application/json"}});
   if(mode==="bad-query")return fail(400,"bad request");
@@ -560,7 +561,7 @@ const malformedJson=[
   "\ufeff", " ", "\n",
   String.raw`{"id":"\u12G4"}`,String.raw`{"id":"\u123`,String.raw`{"id":"\u12💬"}`,
   '{"id":1.}', '{"id":1e+}', '{"id":01}', '[1e', '{}<!--', '\u00a0<html>', '502 Bad Gateway'
-].map(raw=>"json:"+raw).concat("reset-json");
+].map(raw=>"json:"+raw).concat("reset-json","named-json");
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();

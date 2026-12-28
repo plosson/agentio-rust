@@ -26,7 +26,10 @@ const server=Bun.serve({...googleListener,async fetch(req){
         query.q?{files:[]}:id==="dest"?folder:{...entry,id};
       return "--reply\r\nContent-Type: application/http\r\nContent-ID: <response-item-"+i+">\r\n\r\nHTTP/1.1 "+status+" Test\r\nContent-Type: application/json\r\n\r\n"+JSON.stringify(body)+"\r\n";
     });
-    return new Response(replies.reverse().join("")+"--reply--\r\n",{headers:{"content-type":"multipart/mixed; boundary=reply"}});
+    const contentType=parts.some(p=>p.method==="POST")
+      ? 'multipart/mixed; name="création.mime"; boundary=reply'
+      : "multipart/mixed; boundary=reply";
+    return new Response(replies.reverse().join("")+"--reply--\r\n",{headers:{"content-type":contentType}});
   }
   const body=driveBody(bytes,type);
   calls.push({...info,body});
@@ -86,6 +89,7 @@ try{
           assert(edits.every(r=>r.method==="PATCH"&&r.query.addParents==="dest"&&r.query.removeParents==="old"));
         }else{
           assert.equal(edits.length,1);
+          assert.equal(edits[0].method,"POST");
           assert.equal(edits[0].data.shortcutDetails.targetId,"doc");
         }
       }

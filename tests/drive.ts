@@ -78,6 +78,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const has=(id:string)=>parts.some(p=>p.path.endsWith("/"+id));
     let payload=replies.toReversed().join("")+"--reply--\r\n";
     let contentType="multipart/mixed; boundary=reply";
+    if(parts.some(p=>p.method==="PATCH" && p.path.endsWith("/namedreply")))
+      contentType+='; name="déplacé.mime"';
     if(has("folded"))payload=payload.replaceAll("Content-ID: ","Content-ID:\r\n\t");
     if(has("upper"))payload=payload.replaceAll("response-item-","RESPONSE-ITEM-");
     if(has("quote")){
@@ -224,6 +226,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.includes("/typedfile"))return Response.json({id:42,name:7,mimeType:true,parents:[false],webViewLink:123});
   if(path.includes("/ownerlist"))return Response.json({...entry,owners:{}});
   if(path.includes("/nullowner"))return Response.json({...entry,owners:[null]});
+  if(path.endsWith("/namedjson"))return Response.json(entry,{headers:{"content-type":'application/json; name="résumé.json"'}});
   if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(entry),{headers:{"content-type":"application/json"}});
   for(const kind of ["document","spreadsheet","presentation","drawing","form"]){
     if(path.endsWith("/"+kind))return Response.json({...entry,id:kind,mimeType:"application/vnd.google-apps."+kind});
@@ -246,6 +249,9 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  await check(["get","namedjson","--json"]);
+  await check(["move","namedreply","same","--to","dest"]);
+  assert.deepEqual(calls.flatMap((c:any)=>c.parts).filter(p=>p.method==="PATCH").map(p=>p.path),["/drive/v3/files/namedreply"]);
   const largeDir=mkdtempSync("/tmp/drive-large-"),target=largeDir+"/existing";
   writeFileSync(target,"previous output");
   await check(["download","broad","--output",target,"--export","pdf"]);

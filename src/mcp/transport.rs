@@ -201,10 +201,7 @@ impl<'a> Transport<'a> {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
         }
-        let sse = response
-            .headers()
-            .get("content-type")
-            .and_then(|s| s.to_str().ok())
+        let sse = crate::services::response_header(response.headers(), "content-type")
             .is_some_and(|s| s.contains("text/event-stream"));
         const LIMIT: u64 = 16 * 1024 * 1024;
         let rpc = if sse && ok {

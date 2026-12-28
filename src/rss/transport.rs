@@ -113,9 +113,9 @@ impl Client {
         let content_type = parts
             .headers
             .get("content-type")
-            .and_then(|h| h.to_str().ok())
+            .map(|h| String::from_utf8_lossy(h.as_bytes()))
             .unwrap_or_default();
-        parse::feed(&decode(content_type, &bytes)?)
+        parse::feed(&decode(&content_type, &bytes)?)
     }
 }
 

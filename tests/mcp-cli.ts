@@ -87,7 +87,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const result={structuredContent:params.arguments,content:[{type:"text",text:"done"}]};
  if(scenario.startsWith("sse")){
    const stream='data: not-json\r\n\r\ndata: {"method":"notifications/progress","params":{"progress":1}}\r\n\r\ndata: {"id":999,"result":{}}\n\n';
-   return new Response(stream+(scenario==="sse-empty"?"":'data: '+JSON.stringify({id,result})),{headers:{"content-type":"text/event-stream"}});
+   const type=scenario==="sse-named"?'text/event-stream; name="événements"':"text/event-stream";
+   return new Response(stream+(scenario==="sse-empty"?"":'data: '+JSON.stringify({id,result})),{headers:{"content-type":type}});
  }
  return reply(result);
 }});
@@ -183,6 +184,7 @@ try {
  const base=["demo","find-record","--record-id","3","--team","dev"];
  await check([...base,"--data",nestedJson,"--json"]);
  await check([...base,"--data",nestedJson,"--json"],"sse");
+ await check([...base,"--json"],"sse-named");
  await check([...base,"--input-json",nestedJson,"--json"]);
  await check([...base,"--json"],"",nestedJson);
  const overflow='{"limit":1e309,"scores":[-1e500,"1e309",1e-500]}';

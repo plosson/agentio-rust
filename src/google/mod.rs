@@ -557,11 +557,8 @@ fn sdk_payload_with_fields(
     if reply.status() == 204 {
         return Ok(string(String::new()));
     }
-    let content_type = reply
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_ascii_lowercase);
+    let content_type = services::response_header(reply.headers(), "content-type")
+        .map(|s| s.to_ascii_lowercase());
     let is_json = content_type
         .as_ref()
         .is_some_and(|ty| ty.contains("application/json"));

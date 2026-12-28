@@ -297,10 +297,7 @@ impl Api<'_> {
                 _ => services::response_bytes(response.body_mut(), LIMIT, "Spotify")?,
             };
             let raw = services::fetch_text(&bytes);
-            let json_response = response
-                .headers()
-                .get("Content-Type")
-                .and_then(|v| v.to_str().ok())
+            let json_response = services::response_header(response.headers(), "Content-Type")
                 .is_some_and(|s| s.contains("application/json"));
             if status == 205 && json_response {
                 return Err(Error("UNKNOWN_ERROR", "Unexpected end of JSON input".into()));

@@ -209,10 +209,8 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
         }
     };
     let status = response.status().as_u16();
-    let boundary = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
+    let boundary = services::response_header(response.headers(), "content-type")
+        .as_deref()
         .and_then(response_boundary)
         .map(str::to_owned);
     // Bun consumes the complete envelope before classifying a refusal or

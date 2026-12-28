@@ -189,6 +189,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/broken":return calls.length===1?xml(rss()):new Response(null,{status:503,headers:{Connection:"close"}});
     case "/badxml":return calls.length===1?xml(rss()):new Response("not a feed");
     case "/notfeed":return calls.length===1?xml(rss()):xml("<html/>");
+    case "/namedLatin":return new Response(Buffer.from(rss("","Café"),"latin1"),{headers:{"content-type":'application/rss+xml; name="café.xml"; charset=iso-8859-1'}});
     case "/latin":return new Response(Buffer.from(rss("","Café"),"latin1"),{headers:{"content-type":"application/rss+xml; charset=iso-8859-1"}});
     default:return new Response(null,{status:404,headers:{Connection:"close"}});
   }
@@ -281,7 +282,7 @@ for(const path of ["entities","chain","htmlChain","choices","extensions","extens
 }
 for(const path of ["bareAmp","unescaped","multiline","multilineEntity","tooMany","changedLoop","invalidDate","brokenTag","truncated","unknownEntity"])await compare(path,"info",[],false);
 for(const value of ["2026","2026-03","2026-03-14T08:30","2026-03-13T24:00:00Z"])await compare("news","articles",["--since",value]);
-for(const path of ["news","legacy","rdf","atom","empty","unbound","many","changed","relative","sub","absolute","fallback","redirect","latin","news/"]){
+for(const path of ["news","legacy","rdf","atom","empty","unbound","many","changed","relative","sub","absolute","fallback","redirect","latin","namedLatin","news/"]){
   await compare(path,"info");
   await compare(path,"articles");
 }
