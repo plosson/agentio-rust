@@ -183,8 +183,18 @@ impl Pending {
         }
     }
 
-    fn commit(&self, id: &str, vault: VaultRef<'_>, pw: Option<&str>) -> Result<Option<Value>> {
+    fn check_worker(&mut self) -> Result<()> {
+        match self.worker.child.try_wait() {
+            Ok(None) => Ok(()),
+            _ => Err(down()),
+        }
+    }
+
+    fn commit(&mut self, id: &str, vault: VaultRef<'_>, pw: Option<&str>) -> Result<Option<Value>> {
         let pw = pw.ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
+        // A connected reply may be stale while another writer holds the
+        // vault. Abandon a dead worker even if the lock is still busy.
+        self.check_worker()?;
         let Some(mut store) = vault.try_open(pw)? else {
             return Ok(None);
         };
@@ -209,6 +219,9 @@ impl Pending {
                 scope.push(label)
             }
         }
+        // Opening and decrypting the vault can take time. Recheck before
+        // publishing the new link and retiring the previous archive.
+        self.check_worker()?;
         store.save()?;
         // A replacement may discard its old store only after the new
         // credentials are durable and no other profile references it.

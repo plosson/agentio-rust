@@ -1,14 +1,16 @@
 // A worker can exit after writing its last reply but before the daemon polls.
 import assert from "node:assert/strict";
-import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
-import {encryptVault} from "../../src/vault/crypto";
+import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
+import {holdWriter} from "./hold-writer";
 
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/session-exit-"),cli=home+"/agentio",phrase="temporary exit fixture";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_KEEPALIVE_HOURS:"0",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 const cases=["ack","error","partial","empty","restricted"];
-const whatsapp=Object.fromEntries(cases.map((name,i)=>{
+const profiles=[...cases,"kept"];
+const whatsapp=Object.fromEntries(profiles.map((name,i)=>{
   const sessionId=String(i+1).repeat(64);
   const dir=home+"/sessions/whatsapp/"+sessionId;
   mkdirSync(dir,{recursive:true});
@@ -18,14 +20,22 @@ const whatsapp=Object.fromEntries(cases.map((name,i)=>{
 copyFileSync("./target/release/agentio",cli);
 writeFileSync(home+"/vault.path",home+"/vault.enc\n");
 writeFileSync(home+"/vault.enc",await encryptVault(JSON.stringify({
-  version:1,config:{profiles:{whatsapp:cases}},credentials:{whatsapp}
+  version:1,config:{profiles:{whatsapp:profiles}},credentials:{whatsapp}
 }),phrase));
 writeFileSync(cli+"-session",`#!/usr/local/bin/bun
 import {appendFileSync,existsSync,writeSync} from "node:fs";
 import {createInterface} from "node:readline";
+let pairing=false;
 for await(const line of createInterface({input:process.stdin})){
-  const {op,params}=JSON.parse(line);
-  if(!op)continue;
+  const {op,params,pairing:link}=JSON.parse(line);
+  if(!op){pairing=link;continue}
+  if(pairing&&op==="status"){
+    const file=import.meta.dir+"/pair-"+process.cwd().split("/").pop();
+    writeSync(1,JSON.stringify({result:{state:"connected",account:"+12345678"}})+"\\n");
+    appendFileSync(file,process.pid+"\\n");
+    while(!existsSync(file+".release"))await Bun.sleep(5);
+    process.exit(1);
+  }
   if(op==="status"){console.log(JSON.stringify({result:{state:"connected"}}));continue}
   if(op!=="send")process.exit(2);
   const name=params.text, file=import.meta.dir+"/"+name;
@@ -48,6 +58,42 @@ try{
   assert.equal(JSON.parse(new TextDecoder().decode(first.value)).event,"listening");
   const {url,token}=await Bun.file(home+"/daemon.json").json();
   const headers={authorization:"Bearer "+token};
+  // The new worker can die while a different writer holds the vault lock.
+  // Never publish that link or discard the old archive on replacement.
+  const root=home+"/sessions/whatsapp";
+  const original=readdirSync(root).sort();
+  for(const name of ["new","kept"]){
+    const urlPair=url+"/v1/sessions/whatsapp/"+name+"/pair";
+    const poll=async()=>{
+      const response=await fetch(urlPair,{headers,signal:AbortSignal.timeout(1500)});
+      assert.equal(response.status,200);
+      return response.json();
+    };
+    const failed={state:"error",message:"WhatsApp worker unavailable"};
+    await holdWriter(home,async()=>{
+      const start=await fetch(urlPair,{method:"POST",headers,body:'{"readOnly":true}'});
+      assert.equal(start.status,202);
+      const folder=readdirSync(root).find(id=>!original.includes(id));
+      assert(folder);
+      const file=home+"/pair-"+folder;
+      await until(()=>existsSync(file)&&readFileSync(file,"utf8").includes("\n"));
+      await Bun.sleep(200);
+      assert.deepEqual(await poll(),{state:"waiting"});
+      writeFileSync(file+".release","ok");
+      // Cleanup must finish even while the vault writer remains blocked.
+      await until(()=>!existsSync(root+"/"+folder));
+      assert.deepEqual(await poll(),failed);
+    });
+    assert.deepEqual(await poll(),failed);
+    assert.deepEqual(readdirSync(root).sort(),original);
+    const vault=JSON.parse(await decryptVault(readFileSync(home+"/vault.enc","utf8"),phrase));
+    assert.deepEqual(vault.credentials.whatsapp,whatsapp);
+    assert.deepEqual(vault.config.profiles.whatsapp,profiles);
+    assert.equal(readFileSync(root+"/"+whatsapp.kept.sessionId+"/device.db","utf8"),"synthetic");
+    const prior=await fetch(url+"/v1/sessions/whatsapp/kept",{headers});
+    assert.equal((await prior.json()).state,"open");
+  }
+  console.log("Worker exit while saving abandoned new links and preserved the old profile and archive");
   for(const name of cases){
     const file=home+"/"+name,endpoint=url+"/v1/sessions/whatsapp/"+name;
     const send=(text:string)=>fetch(endpoint+"/send",{method:"POST",headers,
