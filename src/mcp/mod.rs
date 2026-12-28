@@ -45,7 +45,8 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
         let mut page = transport::require_result(
             client.request("tools/list", params.clone())?,
             "result.tools",
-        )?;
+        )?
+        .value;
         match page.get_mut("tools") {
             None | Some(Value::Null) => (),
             Some(Value::Array(tools)) => raw.append(tools),
@@ -399,21 +400,24 @@ fn catalog_holds_and_profile_exceptions() {
 
 // Format only when the caller needs text. JSON and raw output can carry
 // content that cannot be converted to a string.
-fn render(v: &Value) -> Result<String> {
+fn render(doc: &JsonDocument) -> Result<String> {
+    let v = &doc.value;
     let parts = match &v["content"] {
         Value::Array(values) => values.as_slice(),
         Value::Null => &[],
         Value::String(s) if s.is_empty() => &[],
         // JS iterates a string by code point. Each character lacks a type.
         Value::String(s) => {
-            let mut out = "[undefined]\n".repeat(s.chars().count());
+            let mut out = "[undefined]\n".repeat(doc.display(s).chars().count());
             out.pop();
             return Ok(out);
         }
         other => return Err(js_not_iterable(other)),
     };
-    if parts.is_empty() && let Some(data) = v.get("structuredContent") {
-        return Ok(js_json(data, true));
+    if parts.is_empty()
+        && let Some(data) = v.get("structuredContent")
+    {
+        return Ok(doc.render_part(data, true));
     }
     let mut out = String::new();
     for (index, item) in parts.iter().enumerate() {
@@ -428,7 +432,7 @@ fn render(v: &Value) -> Result<String> {
             "resource_link" => out.push_str(&interpolate_field(item, "uri")?),
             "resource" => {
                 if let Some(resource) = item.get("resource") {
-                    out.push_str(&js_json(resource, false));
+                    out.push_str(&doc.render_part(resource, false));
                 }
             }
             _ => {
@@ -442,7 +446,7 @@ fn render(v: &Value) -> Result<String> {
             }
         }
     }
-    Ok(out)
+    Ok(doc.display(&out))
 }
 fn diff(old: &[Value], next: &[Value]) -> Value {
     let mut d = json!({"tools":next.len(),"added":[],"removed":[],"changed":[],"held":[]});
@@ -676,12 +680,13 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         e => e,
     };
     let mut client = Transport::connect(url, cred, &def["era"]).map_err(suggest)?;
-    let result = client
+    let doc = client
         .request("tools/call", json!({"name":tool["name"],"arguments":args}))
         .map_err(suggest)?;
-    let result = transport::require_result(result, "result.isError")?;
+    let doc = transport::require_result(doc, "result.isError")?;
+    let result = &doc.value;
     if js_truthy(&result["isError"]) {
-        let msg = render(&result)?;
+        let msg = render(&doc)?;
         return Err(Error(
             "API_ERROR",
             if msg.is_empty() {
@@ -692,24 +697,24 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         ));
     }
     if a.has("raw") && a.has("json") {
-        println!("{}", js_json(&json!({"__raw":result}), true))
+        println!("{}", doc.wrap("__raw").render(true))
     } else if a.has("raw") {
-        println!("{}", js_json(&result, true))
+        println!("{}", doc.render(true))
     } else if a.has("json") {
         println!(
             "{}",
-            js_json(
+            doc.render_part(
                 result
                     .get("structuredContent")
                     .filter(|v| !v.is_null())
-                    .unwrap_or(&result),
+                    .unwrap_or(result),
                 true
             )
         )
     } else if let Some(raw) = result.get("__raw") {
-        println!("{}", js_json(raw, true));
+        println!("{}", doc.render_part(raw, true));
     } else {
-        let msg = render(&result)?;
+        let msg = render(&doc)?;
         if !msg.is_empty() {
             println!("{msg}")
         }

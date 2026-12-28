@@ -76,6 +76,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(scenario==="sse-bom")return new Response('\ufeffdata: {"method":"notifications/progress"}\r\n\r\ndata: {"method":"notifications/progress","params":{"n":1.0,"3":0.000001,"2":9007199254740993}}\n\ndata: {"id":'+id+'.0,\ndata:\ufeff"result":{"content":[{"type":"text","text":"done"}]}}',{headers:{"content-type":"text/event-stream; charset=utf-8"}});
  if(scenario==="sse-byte")return new Response(new Blob(['data: {"id":'+id+',"result":{"content":[{"type":"text","text":"bad ',new Uint8Array([255]),'"}]}}']),{headers:{"content-type":"text/event-stream"}});
  if(scenario==="coerce")return reply({content:[{type:"text",text:false},{type:"resource_link",uri:null},{type:"resource",resource:{n:1e-6}},{type:"image",mimeType:""},{type:"text"},{type:"resource"},{}]});
+ if(scenario.startsWith("units:")){
+   const [,transport,kind]=scenario.split(":");
+   const value={["key\ud800"]:"\udc00",literal:"\0d800\\ud800",pair:"🎧"};
+   const content=[{type:"text",text:"cut\ud83c"},{type:"resource",resource:value},{type:"resource_link",uri:"test:\udc00"}];
+   const result=kind==="structured"?{structuredContent:value}:kind==="string"?{content:"\ud800🎧"}:
+     {content,structuredContent:value,isError:kind==="failure"};
+   const message=kind==="error"?{id,error:{code:-32602,message:"failed\ud800"}}:{id,result};
+   if(transport==="http")return Response.json(message);
+   const progress={method:"notifications/progress",params:value};
+   return new Response([progress,message].map(m=>"data: "+JSON.stringify(m)+"\n\n").join(""),{headers:{"content-type":"text/event-stream"}});
+ }
  if(scenario.startsWith("result:"))return reply(JSON.parse(scenario.slice(7)));
  if(scenario==="absent-result")return Response.json({jsonrpc:"2.0",id});
  if(scenario==="null-result")return reply(null);
@@ -183,6 +194,14 @@ try {
  await check(["demo","find-record","--record-id"]);
  await check(["demo","find-record","--json"]);
  const base=["demo","find-record","--record-id","3","--team","dev"];
+ // A server can truncate an emoji between UTF-16 units. Compare the
+ // terminal display as well as lossless JSON, including nested resources.
+ for(const transport of ["http","sse"]){
+   for(const kind of ["mixed","structured","failure","error","string"]){
+     for(const flags of [[],["--json"],["--raw"],["--raw","--json"]])
+       await check([...base,...flags],"units:"+transport+":"+kind);
+   }
+ }
  // Text conversion happens only when displaying a tool result or its failure.
  // JSON and raw views can still return the original data on success.
  const bad={toString:null};

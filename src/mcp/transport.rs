@@ -31,14 +31,14 @@ impl<'a> Transport<'a> {
                 t.version = v.into();
             }
             let (mut status, mut probe) = t.discover()?;
-            if matches!(rpc_code(&probe["error"]), Some(-32022..=-32020))
-                && let Some(version) = probe["error"]["data"]["supported"][0].as_str()
+            if matches!(rpc_code(&probe.value["error"]), Some(-32022..=-32020))
+                && let Some(version) = probe.value["error"]["data"]["supported"][0].as_str()
             {
                 t.version = version.into();
                 (status, probe) = t.discover()?;
             }
-            if (200..300).contains(&status) && !js_truthy(&probe["error"]) {
-                t.info = require_result(decode(probe)?, "attempt.value.supportedVersions")?;
+            if (200..300).contains(&status) && !js_truthy(&probe.value["error"]) {
+                t.info = require_result(decode(probe)?, "attempt.value.supportedVersions")?.value;
                 if let Some(versions) = t.info["supportedVersions"].as_array()
                     && !versions.iter().any(|v| v == MODERN)
                     && let Some(v) = versions.first().and_then(Value::as_str)
@@ -51,7 +51,7 @@ impl<'a> Transport<'a> {
         t.initialize()?;
         Ok(t)
     }
-    fn discover(&mut self) -> Result<(u16, Value)> {
+    fn discover(&mut self) -> Result<(u16, JsonDocument)> {
         self.id += 1;
         self.send("server/discover", json!({}), self.id)
     }
@@ -65,7 +65,7 @@ impl<'a> Transport<'a> {
             "clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")}
         });
         let (_, rpc) = self.send("initialize", params, self.id)?;
-        self.info = require_result(decode(rpc)?, "result.protocolVersion")?;
+        self.info = require_result(decode(rpc)?, "result.protocolVersion")?.value;
         self.version = self.info["protocolVersion"]
             .as_str()
             .unwrap_or(LEGACY)
@@ -120,7 +120,7 @@ impl<'a> Transport<'a> {
         }
         h
     }
-    fn send(&mut self, method: &str, mut params: Value, id: u32) -> Result<(u16, Value)> {
+    fn send(&mut self, method: &str, mut params: Value, id: u32) -> Result<(u16, JsonDocument)> {
         let mut req = self.agent.post(self.url.as_str());
         for (k, v) in self.headers(Some(method), &params) {
             req = req.header(k, v);
@@ -186,7 +186,7 @@ impl<'a> Transport<'a> {
         }
         let ok = (200..300).contains(&status);
         if notify || (!ok && !self.modern && method != "initialize") {
-            return Ok((status, Value::Null));
+            return Ok((status, Value::Null.into()));
         }
         if method == "initialize" {
             if !ok {
@@ -204,24 +204,27 @@ impl<'a> Transport<'a> {
         let sse = crate::services::response_header(response.headers(), "content-type")
             .is_some_and(|s| s.contains("text/event-stream"));
         const LIMIT: u64 = 16 * 1024 * 1024;
+        let tool_call = method == "tools/call";
         let rpc = if sse && ok {
             // Bun reads the complete HTTP body before accepting a result
             // or printing progress. Spill long streams to disk while keeping
             // the limit on individual events, not on all heartbeats combined.
             let stream = crate::attachment::stage_download(response.body_mut().as_reader())?;
-            read_event(BufReader::new(stream), id, LIMIT as usize)?
+            read_event(BufReader::new(stream), id, LIMIT as usize, tool_call)?
         } else {
             // Modern HTTP errors may have no readable JSON-RPC envelope.
             // Successful responses must propagate transfer errors.
             let bytes = crate::services::response_bytes(response.body_mut(), LIMIT, "MCP");
             match bytes {
-                Ok(bytes) => json_for_output(&crate::services::fetch_text(&bytes)).ok(),
+                Ok(bytes) => parse_message(&crate::services::fetch_text(&bytes), tool_call).ok(),
                 Err(error) if ok => return Err(error),
                 Err(_) => None,
             }
         };
         if !ok {
-            return Ok((status, json!({"error":rpc.unwrap_or_default()["error"]})));
+            let rpc = rpc.unwrap_or_else(|| Value::Null.into());
+            let error = rpc.map(|mut v| json!({"error":v.get_mut("error").map(Value::take)}));
+            return Ok((status, error));
         }
         let rpc = rpc.ok_or_else(|| {
             Error(
@@ -235,12 +238,12 @@ impl<'a> Transport<'a> {
                 },
             )
         })?;
-        if rpc.is_null() {
+        if rpc.value.is_null() {
             return Err(no_object("null", "message.error"));
         }
         Ok((status, rpc))
     }
-    pub fn request(&mut self, method: &str, params: Value) -> Result<Option<Value>> {
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Option<JsonDocument>> {
         self.id += 1;
         let id = self.id;
         let (mut status, mut rpc) = self.send(method, params.clone(), id)?;
@@ -248,7 +251,7 @@ impl<'a> Transport<'a> {
             self.initialize()?;
             (status, rpc) = self.send(method, params, id)?;
         }
-        if !(200..300).contains(&status) && !js_truthy(&rpc["error"]) {
+        if !(200..300).contains(&status) && !js_truthy(&rpc.value["error"]) {
             return Err(Error(
                 "API_ERROR",
                 format!("MCP server answered HTTP {status} to {method}"),
@@ -257,9 +260,25 @@ impl<'a> Transport<'a> {
         decode(rpc)
     }
 }
+// Only tool output goes through the document renderer. Keep parsing
+// persisted identifiers strictly so we never rename a tool by substituting
+// a replacement character for an isolated UTF-16 unit.
+fn parse_message(raw: &str, tool_call: bool) -> serde_json::Result<JsonDocument> {
+    if tool_call {
+        JsonDocument::parse(raw, false)
+    } else {
+        json_for_output(raw).map(Into::into)
+    }
+}
+
 // Each SSE data block is one JSON-RPC message. Ignore unrelated IDs
 // and notifications, but print progress until the requested reply arrives.
-fn read_event(mut reader: impl BufRead, id: u32, limit: usize) -> Result<Option<Value>> {
+fn read_event(
+    mut reader: impl BufRead,
+    id: u32,
+    limit: usize,
+    tool_call: bool,
+) -> Result<Option<JsonDocument>> {
     // Limit a single message, not the stream. Heartbeats and completed
     // notifications must not consume the budget for a later response.
     let mut data = String::new();
@@ -302,20 +321,21 @@ fn read_event(mut reader: impl BufRead, id: u32, limit: usize) -> Result<Option<
             continue;
         }
         if !data.is_empty()
-            && let Ok(v) = json_for_output(&data)
+            && let Ok(doc) = parse_message(&data, tool_call)
         {
+            let v = &doc.value;
             if v.is_null() {
                 return Err(no_object("null", "message.id"));
             }
             if v["id"].as_f64() == Some(f64::from(id))
                 && (v.get("result").is_some() || v.get("error").is_some())
             {
-                return Ok(Some(v));
+                return Ok(Some(doc));
             }
             if v["method"] == "notifications/progress" {
                 let params = v
                     .get("params")
-                    .map(|v| js_json(v, false))
+                    .map(|v| doc.render_part(v, false))
                     .unwrap_or_else(|| "undefined".into());
                 eprintln!("progress: {params}");
             }
@@ -335,13 +355,16 @@ fn stream_limits_apply_to_individual_messages() {
         "x".repeat(200)
     );
     let reader = BufReader::with_capacity(2, stream.as_bytes());
-    assert_eq!(read_event(reader, 1, 32).unwrap().unwrap()["result"], "é");
+    assert_eq!(
+        read_event(reader, 1, 32, false).unwrap().unwrap().value["result"],
+        "é"
+    );
     for event in [
         "data: 123456789012345678901234567890123456789012345",
         "data: 1234567890123456\ndata: 1234567890123456\n\n",
     ] {
         assert_eq!(
-            read_event(event.as_bytes(), 1, 32).unwrap_err().0,
+            read_event(event.as_bytes(), 1, 32, false).err().unwrap().0,
             "API_ERROR"
         );
     }
@@ -363,20 +386,21 @@ fn no_object(value: &str, field: &str) -> Error {
 
 // Missing and null results are distinct in JSON-RPC. In particular neither
 // completes discovery, initializes a session, or replaces an existing catalog.
-pub(super) fn require_result(result: Option<Value>, field: &str) -> Result<Value> {
+pub(super) fn require_result(result: Option<JsonDocument>, field: &str) -> Result<JsonDocument> {
     match result {
         None => Err(no_object("undefined", field)),
-        Some(Value::Null) => Err(no_object("null", field)),
+        Some(doc) if doc.value.is_null() => Err(no_object("null", field)),
         Some(value) => Ok(value),
     }
 }
 
-fn decode(mut rpc: Value) -> Result<Option<Value>> {
-    let error = &rpc["error"];
+fn decode(mut rpc: JsonDocument) -> Result<Option<JsonDocument>> {
+    let error = &rpc.value["error"];
     if !js_truthy(error) {
-        return Ok(rpc.get_mut("result").map(Value::take));
+        let value = rpc.value.get_mut("result").map(Value::take);
+        return Ok(value.map(|v| rpc.map(|_| v)));
     }
-    let msg = js_field(error, "message");
+    let msg = rpc.display(&js_field(error, "message"));
     Err(match rpc_code(error) {
         Some(-32602) => invalid(format!("MCP server: {msg}")),
         Some(-32601) => Error(
@@ -392,7 +416,7 @@ fn decode(mut rpc: Value) -> Result<Option<Value>> {
                 error["code"]
                     .as_f64()
                     .map(decimal_string)
-                    .unwrap_or_else(|| js_field(error, "code"))
+                    .unwrap_or_else(|| rpc.display(&js_field(error, "code")))
             ),
         ),
     })
@@ -469,6 +493,7 @@ fn fixture() {
                 "tools/call",
                 json!({"name":"example","arguments":{"q":"value"}}),
             )?
+            .map(|doc| doc.value)
             .unwrap_or_default()
         };
         Ok(json!({"result":result,"version":t.version,"modern":t.modern}))
