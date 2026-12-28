@@ -71,13 +71,12 @@ pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     const HINT: &str = "`claude` is not installed here; prompts need it. Install it with `curl -fsSL https://claude.ai/install.sh | bash`.";
-    let installed = Tool::Claude.path();
     let mut choices = vec![
         json!({"value":"account","label":"Sign in with my Claude account in the browser (renews itself)"}),
     ];
     // An explicit setupToken request can fall back to pasting a token even
     // on a machine without Claude Code. Only offer it in the menu if present.
-    if installed.is_some() || a.has("method") {
+    if a.has("method") || (!a.has("token") && Tool::Claude.path().is_some()) {
         choices.push(json!({"value":"setupToken","label":"Create a subscription token now (runs claude setup-token; lasts a year)"}));
     } else if !a.has("token") {
         eprintln!("{HINT}");
@@ -95,7 +94,8 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let mut c = json!({});
     if method != "account" {
         if method == "setupToken" {
-            if let Some(path) = installed {
+            // The helper may have moved or disappeared while the menu was open.
+            if let Some(path) = Tool::Claude.path() {
                 eprintln!(
                     "Opening `claude setup-token`; copy the token it shows, then paste it below."
                 );

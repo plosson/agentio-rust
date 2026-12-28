@@ -114,7 +114,7 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 | --- | --- |
 | Google Calendar, Chat, Docs, Drive, Gmail, Apps Script, Sheets, Slides and Tasks | [Google setup and renewal](../tests/google-renewal.ts) |
 | Dropbox, GitHub, Jira, Confluence and Spotify | [Dropbox](../tests/dropbox-signin.ts), [GitHub](../tests/github-signin.ts), [Atlassian](../tests/atlassian-auth.ts), [Spotify](../tests/spotify-auth.ts) |
-| ChatGPT and Claude | [Prompted account setup](../tests/ask-setup.ts) |
+| ChatGPT and Claude | [Prompted account setup](../tests/ask-setup.ts) compares terminal choices and saved credentials. It removes the simulated Claude executable while the menu is open and checks both fallback paths. A second executable on `PATH` runs when available. Otherwise the user can paste a token directly. |
 | Discourse, Elastic, Kite, Memory, MeTube, Notes, Pagerio and Recommand | [Discourse](../tests/discourse.ts), [Elastic](../tests/elastic.ts), [Kite](../tests/kite-cli.ts), [Memory](../tests/memory.ts), [MeTube](../tests/metube.ts), [Notes](../tests/notes.ts), [Pagerio](../tests/pagerio.ts), [Recommand](../tests/recommand.ts) |
 | Falco, Higgsfield, Jev, Picsi, Revolut and Slack | [Falco](../tests/falco-auth.ts), [Higgsfield](../tests/higgsfield.ts), [Jev](../tests/jev.ts), [Picsi](../tests/picsi.ts), [Revolut](../tests/revolut-cli.ts), [Slack](../tests/slack.ts) |
 | Secrets, SQL and WhatsApp | [Secrets profiles](../tests/profiles.ts), [SQL setup](../tests/sql-setup.ts), [Simulated WhatsApp pairing](../tests/sessions.sh) |

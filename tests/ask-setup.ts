@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/ask-setup-"),pass="disposable setup passphrase";
@@ -8,7 +8,7 @@ const clients=[reference,rust];
 const key="fixture-openai-secret",api="sk-ant-api-offline",sub="sk-ant-oat-offline";
 const env=(cmd:string[])=>({...process.env,HOME:home,AGENTIO_HOME:home+(cmd===rust?"/rust":"/bun"),
   AGENTIO_PASSPHRASE:pass,AGENTIO_TOKEN:"",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",TERM:"xterm",
-  PATH:home+":"+process.env.PATH});
+  PATH:home+":"+home+"/alternate:"+process.env.PATH});
 const hidden=(text:string)=>assert(![pass,key,api,sub,"sk-ant-api-offli","sk-ant-api-sample","discarded"].some(value=>text.includes(value)),"setup exposed a secret");
 async function vault(cmd:string[]){
   return JSON.parse(await decryptVault(readFileSync(env(cmd).AGENTIO_HOME+"/vault.enc","utf8"),pass));
@@ -32,9 +32,10 @@ function compare(args:string[],input=""){
   assert.deepEqual(actual,expected);
   count++;
 }
-type Step=[string,string];
-async function interactive(args:string[],steps:Step[],required:string[],success=true){
+type Step=[string,string,(()=>void)?];
+async function interactive(args:string[],steps:Step[],required:string[],success=true,prepare?:()=>void){
   for(const cmd of clients){
+    prepare?.();
     const child=Bun.spawn(["script","-qec",[...cmd,...args].join(" "),"/dev/null"],{
       env:env(cmd),stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:14000});
     let text="",step=0,offset=0;
@@ -44,7 +45,9 @@ async function interactive(args:string[],steps:Step[],required:string[],success=
         if(step<steps.length && text.slice(offset).includes(steps[step][0])){
           await Bun.sleep(125);
           offset=text.length;
-          child.stdin.write(steps[step++][1]);child.stdin.flush();
+          const [,keys,beforeInput]=steps[step++];
+          beforeInput?.();
+          child.stdin.write(keys);child.stdin.flush();
         }
       }
       hidden(text);
@@ -85,7 +88,20 @@ try{
   await interactive([...paste,"cancelled"],[
     ["Token or API key", "sk-ant-api-sample\x03"]
   ],["User force closed the prompt with SIGINT"],false);
-  writeFileSync(home+"/claude",'#!/bin/sh\n[ "$1" = setup-token ] || exit 2\necho helper-ran\nexit 1\n',{mode:0o700});
+  const installHelper=()=>writeFileSync(home+"/claude",'#!/bin/sh\n[ "$1" = setup-token ] || exit 2\necho helper-ran\nexit 1\n',{mode:0o700});
+  // The tool can disappear between displaying the menu and selecting it.
+  await interactive([...claude,"--profile","missing-helper","--model","sonnet"],[
+    ["Create a subscription token", "\x1b[B\r",()=>rmSync(home+"/claude")],
+    ["Token or API key",sub+"\r"]
+  ],["A token can still be pasted now","Claude subscription token saved"],true,installHelper);
+  // A second executable on PATH should take over when the first disappears.
+  mkdirSync(home+"/alternate");
+  writeFileSync(home+"/alternate/claude",'#!/bin/sh\n[ "$1" = setup-token ] || exit 2\necho alternate-ran\n',{mode:0o700});
+  await interactive([...claude,"--profile","alternate-helper","--model","opus"],[
+    ["Create a subscription token","\x1b[B\r",()=>rmSync(home+"/claude")],
+    ["Token or API key",sub+"\r"]
+  ],["alternate-ran","Claude subscription token saved"],true,installHelper);
+  installHelper();
   await interactive([...claude,"--profile","helper"],[
     ["Paste a token","\x1b[B\r"],["Token or API key",sub+"\r"],["Default model","\r"]
   ],["helper-ran","did not finish","Claude subscription token saved"]);
@@ -99,6 +115,8 @@ try{
   }
   assert.equal(actual.credentials.chatgpt.terminal.model,"demo");
   assert.equal(actual.credentials.claude.helper.kind,"oauth");
+  assert.equal(actual.credentials.claude["missing-helper"].token,sub);
+  assert.equal(actual.credentials.claude["alternate-helper"].model,"opus");
   assert.equal(actual.credentials.claude.edited.token,api);
   assert.equal(actual.credentials.claude.inserted.token,api);
   assert(!actual.credentials.claude.cancelled);
