@@ -321,6 +321,24 @@ async fn phone_mapping_requires_current_ownership() -> Result<(), Failure> {
         }).await?;
         db.lock().unwrap().name(&format!("{lid}@lid"), lid, "contact")?;
     }
+    // A rejected send must not move contact labels or history. The
+    // supervisor normally filters read-only writes before dispatch.
+    let state = open_connection();
+    for (read_only, text, code) in [
+        (true, "hello", "PERMISSION_DENIED"),
+        (false, " ", "INVALID_PARAMS"),
+        (false, "hello", "API_ERROR"),
+    ] {
+        let request = json!({
+            "op":"send","params":{"to":"812@lid","text":text},"readOnly":read_only
+        });
+        let error = handle(&client, &db, &state, &request, &mut None)
+            .await
+            .unwrap_err()
+            .downcast::<RecipientError>()?;
+        assert_eq!(error.0, code);
+        assert_eq!(db.lock().unwrap().canonical("812@lid")?, "812@lid", "{code}");
+    }
     identity::reconcile(&client, &db, Some("811@lid")).await?;
     identity::reconcile(&client, &db, None).await?;
     {
@@ -749,6 +767,7 @@ async fn recover_pending_logout() -> Result<(), Failure> {
 struct FakeSocket {
     offline: std::cell::Cell<bool>,
     disconnect_during_lookup: bool,
+    mapping_failure: bool,
     missing_ack: bool,
     sent: std::cell::RefCell<Vec<Value>>,
 }
@@ -756,6 +775,13 @@ struct FakeSocket {
 impl outgoing::Socket for FakeSocket {
     fn live(&self) -> bool {
         !self.offline.get()
+    }
+
+    async fn reconcile(&self, _: &Db, _: &str) -> Result<(), Failure> {
+        if self.mapping_failure {
+            return Err("Device store unavailable".into());
+        }
+        Ok(())
     }
 
     async fn lookup(&self, number: &Jid) -> Result<Option<(bool, Jid)>, Failure> {
@@ -787,6 +813,27 @@ fn open_connection() -> State {
     let mut connection = connection::Connection::default();
     connection.connected(Some("+33600000000".into()));
     Arc::new(Mutex::new(connection))
+}
+
+#[tokio::test]
+async fn send_stops_on_mapping_failure() -> Result<(), Failure> {
+    let db = session()?;
+    let state = open_connection();
+    let socket = FakeSocket {
+        mapping_failure: true,
+        ..Default::default()
+    };
+    db.lock().unwrap().name("812@lid", "Robin", "contact")?;
+    for to in ["Robin", "812@lid", "+33670000999"] {
+        let params = json!({"to":to,"text":"Hello"});
+        let error = outgoing::send(&db, &state, &params, false, &socket)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Device store unavailable");
+    }
+    assert!(socket.sent.borrow().is_empty());
+    assert_eq!(db.lock().unwrap().conversations(false, 10)?, json!([]));
+    Ok(())
 }
 
 #[tokio::test]

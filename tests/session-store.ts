@@ -26,6 +26,10 @@ child.exited.then(code=>{
 });
 let first=true;
 for await(const line of createInterface({input:process.stdin})){
+  if(!first){
+    const {op,readOnly,params}=JSON.parse(line);
+    if(op==="send"||op==="read")appendFileSync("operations",JSON.stringify({op,readOnly,receipts:params.receipts})+"\\n");
+  }
   child.stdin.write((first?JSON.stringify({...JSON.parse(line),offline:true}):line)+"\\n");
   first=false;
   child.stdin.flush();
@@ -33,7 +37,7 @@ for await(const line of createInterface({input:process.stdin})){
 child.stdin.end();
 await child.exited;
 `,{mode:0o700});
-async function save(sessionKey:string,profiles=["test"],storage=sessionId){
+async function save(sessionKey:string,profiles:(string|{name:string,readOnly:boolean})[]=["test"],storage=sessionId){
   const payload={version:1,config:{profiles:{whatsapp:profiles}},credentials:{whatsapp:{test:{sessionId:storage,sessionKey}}}};
   writeFileSync(vault+".new",await encryptVault(JSON.stringify(payload),phrase));
   renameSync(vault+".new",vault);
@@ -133,6 +137,18 @@ try {
   assert.equal(read.chat.unread,1);
   assert.equal(read.receiptsSent,0);
   assert.equal((await api("/send","POST",{to:"unlisted",text:"offline"})).status,409);
+  // The same live worker must honor a changed profile policy. A denied
+  // send never reaches stdin, and a requested receipt is suppressed.
+  const operations=()=>readFileSync(folder+"/operations","utf8").trim().split("\n").map(row=>JSON.parse(row));
+  assert.deepEqual(operations().map(row=>row.op),["read","send"]);
+  await save(correct,[{name:"test",readOnly:true}],recovery);
+  const denied=await api("/send","POST",{to:"33611111111@s.whatsapp.net",text:"blocked"});
+  assert.equal(denied.status,403);
+  assert.equal((await denied.json()).code,"PERMISSION_DENIED");
+  const cached=await (await api("/read","POST",{chat:"33611111111@s.whatsapp.net",receipts:true})).json();
+  assert.deepEqual(cached,read);
+  assert.deepEqual(operations().slice(2),[{op:"read",readOnly:true,receipts:false}]);
+  assert.equal(readFileSync(folder+"/starts","utf8").trim().split("\n").length,2);
 } finally {
   child.kill("SIGTERM");
   await child.exited;

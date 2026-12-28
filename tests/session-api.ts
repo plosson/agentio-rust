@@ -94,6 +94,12 @@ async function exercise(cmd:string[]){
       const res=await fetch(url+"/ui/api/"+route,{headers:{cookie}});
       assert.equal(res.status,200);
       const value=await res.json();
+      if(route==="status"){
+        const version=cmd===rust?Bun.TOML.parse(readFileSync("Cargo.toml","utf8")).package.version:
+          JSON.parse(readFileSync("../package.json","utf8")).version;
+        assert.equal(value.version,version);
+        delete value.version;
+      }
       assert(!JSON.stringify(value).includes("synthetic"));
       events.push({route,value});
     }

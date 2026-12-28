@@ -9,6 +9,7 @@ pub(super) struct Sent {
 
 pub(super) trait Socket {
     fn live(&self) -> bool;
+    async fn reconcile(&self, db: &Db, target: &str) -> Result<(), Failure>;
     async fn lookup(&self, number: &Jid) -> Result<Option<(bool, Jid)>, Failure>;
     async fn submit(&self, jid: Jid, text: &str) -> Result<Sent, Failure>;
 }
@@ -16,6 +17,10 @@ pub(super) trait Socket {
 impl Socket for Arc<Client> {
     fn live(&self) -> bool {
         self.is_logged_in() && self.is_socket_connected()
+    }
+
+    async fn reconcile(&self, db: &Db, target: &str) -> Result<(), Failure> {
+        identity::reconcile(self, db, Some(target)).await
     }
 
     async fn lookup(&self, number: &Jid) -> Result<Option<(bool, Jid)>, Failure> {
@@ -74,10 +79,15 @@ pub(super) async fn send(
         .into());
     }
     state.lock().unwrap().require_open(socket.live())?;
-    let recipient = identity::resolve(db, s(params, "to"))?;
+    // A denied, malformed or offline send must not merge local history.
+    // If device storage is unavailable, do not send using a stale address.
+    let target = s(params, "to");
+    socket.reconcile(db, target).await?;
+    let recipient = identity::resolve(db, target)?;
     let id = db.lock().unwrap().canonical(&recipient.jid)?;
     let jid = id.parse::<Jid>().map_err(|_| "Invalid JID")?;
     let (id, jid) = if recipient.number {
+        state.lock().unwrap().require_open(socket.live())?;
         let found = socket.lookup(&jid).await?;
         identity::registered(
             &id,
