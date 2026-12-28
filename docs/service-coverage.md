@@ -1,5 +1,7 @@
 # Built-in service command coverage
 
+The expanded [help comparison](../tests/help.ts) matched all 720 registered pages across 2,124 Docker invocations. It checks the root, command groups, hidden commands and actions against Bun, including aliases, both help flags and the `help <command>` form where Commander provides it. It also checks that the catalog lists exactly the same pages.
+
 On 2026-12-28, [Rust 38768e3](https://github.com/plosson/agentio-rust/commit/38768e33189f97073d74f2a518519b418a26e55c) passed the four Docker checks below on Linux ARM64 against [Bun source cfa5d7a](https://github.com/PLOSSON/agentio/commit/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56). This builds the source on `main`, which includes changes made after the v3.61.2 release. Run the scripts from the repository root.
 
 ```sh
