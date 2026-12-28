@@ -39,7 +39,7 @@ RUN cargo build --release --locked
 FROM comparison AS cli-comparison
 WORKDIR /work/rust
 COPY --from=build /work/rust/target/release/agentio target/release/agentio
-COPY tests/discourse-setup.ts tests/discourse-setup.ts
+COPY tests/discourse-setup.ts tests/with-dashboard.ts tests/
 
 # Separate binary to keep the worker’s SQLCipher features out of the SQLite CLI.
 FROM rust:1-slim-bookworm AS session

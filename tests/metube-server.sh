@@ -40,4 +40,7 @@ for port, path in [(8081, "version"), (8800, "clip.mp4")]:
 digest=$(docker exec "$container_id" sha256sum /tmp/media/clip.mp4)
 docker run --rm -i --network "$network_id" -e MEDIA_SHA256="${digest%% *}" \
   "$image_prefix:cli-comparison" timeout 150 bun - <tests/metube-server.ts
-docker exec "$container_id" sh -ec 'test ! -e /downloads/clip.mp4 && test ! -e /downloads/second.mp4'
+clip=$(docker exec "$container_id" base64 /tmp/media/clip.mp4)
+docker run --rm -i --network "$network_id" --network-alias media-source -e MEDIA_CLIP="$clip" \
+  "$image_prefix:cli-comparison" timeout 150 bun - <tests/metube-queue.ts
+docker exec "$container_id" sh -ec 'test ! -e /downloads/clip.mp4 && test ! -e /downloads/second.mp4 && test ! -e /downloads/queued.mp4 && test ! -e /downloads/cancel.mp4'
