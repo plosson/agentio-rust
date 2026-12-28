@@ -4,7 +4,12 @@ use super::*;
 use admin::header;
 pub(super) const MCP_LIMIT: usize = 65536;
 
-const INSTALL: &str = "curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh";
+// The installer runs in a child shell. Update the shell that will run
+// the next copied command, including when ~/.local/bin did not exist.
+const INSTALL: &str = concat!(
+    "curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh",
+    r#" && if [ "$(uname -s)" = Linux ]; then export PATH="${AGENTIO_INSTALL_DIR:-$HOME/.local/bin}:$PATH"; fi"#,
+);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SVG: &str = include_str!("ui/icon.svg");
 
@@ -142,7 +147,7 @@ On Linux x64 and ARM64, the installer verifies and installs both release binarie
 
     {INSTALL}
 
-If needed, add the installation directory to your PATH before connecting. On Linux, run `export PATH="$HOME/.local/bin:$PATH"`.
+On Linux, use the same terminal for the next command. The install command adds the installation directory to PATH for this shell. On macOS, make sure Cargo’s bin directory is on PATH.
 
 ## 2. Connect to the vault
 

@@ -13,6 +13,7 @@ export async function checkPublicHub(url:string) {
   const catalog=/^const PLUGIN_METADATA = (.*);$/m;
   const metadata=JSON.parse(referenceHtml.match(catalog)![1]);
   const referenceNonce=referencePage.headers.get("content-security-policy")!.match(/script-src 'nonce-([^']+)'/)![1];
+  let install="";
   const nonce=async()=>{
     const page=await fetch(url+"/ui/");
     assert.equal(page.headers.get("cache-control"),"no-store");
@@ -32,7 +33,8 @@ export async function checkPublicHub(url:string) {
     // Compare the screens, model and styles independently of the Rust
     // installation command and the spelling of the IP helper.
     const normalize=(page:string)=>page.replace(/const INSTALL_COMMAND = [^\n]+\nconst isIpHost = [\s\S]*?\nconst MCP_CMD_PATTERN = /,"const MCP_CMD_PATTERN = ");
-    assert(html.includes('const INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh";'));
+    install=JSON.parse(html.match(/^const INSTALL_COMMAND = (.*);$/m)![1]);
+    assert(install.startsWith("curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh"));
     const expected=referenceHtml.replaceAll(referenceNonce,value).replace(catalog,"");
     const lines=normalize(html.replace(catalog,"")).split("\n"),reference=normalize(expected).split("\n");
     for(let i=0;i<reference.length;i++)assert.equal(lines[i],reference[i],"admin page line "+(i+1));
@@ -47,7 +49,7 @@ export async function checkPublicHub(url:string) {
   }
   const guide=await (await fetch(url+"/install.md")).text();
   assert(guide.includes("agentio login "+url));
-  assert(guide.includes("curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh"));
+  assert(guide.includes("\n    "+install+"\n"));
   assert(!guide.includes("docker fixture password"));
   const forwarded=await (await fetch(url+"/install.md",{headers:{"X-Forwarded-Proto":"https"}})).text();
   assert(forwarded.includes("agentio login https://"));
@@ -103,5 +105,5 @@ export async function checkPublicHub(url:string) {
   assert.equal(get.headers.get("allow"),"POST");
   assert.equal((await fetch(endpoint,{method:"POST",headers:{origin:"https://other.invalid"},body:rpc("tools/list")})).status,403);
   console.log("Public UI, per-request nonce, icons, install guide and "+bodies.length+" MCP body comparisons passed");
-  return metadata;
+  return {metadata,install};
 }
