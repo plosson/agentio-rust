@@ -40,7 +40,7 @@ fn decrypt_tokens(payload: Value) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     };
     let iv = bytes("iv")?;
     let tag = bytes("tag")?;
-    if iv.len() != 16 || tag.len() != 16 {
+    if tag.len() != 16 {
         return None;
     }
     let mut ciphertext = bytes("data")?;

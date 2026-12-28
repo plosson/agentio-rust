@@ -232,10 +232,16 @@ mod tests {
 }
 
 pub(crate) fn legacy(machine: &str, iv: &[u8], ciphertext: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    let iv: &[u8; 16] = iv.try_into().ok()?;
+    // The pre-vault JSON envelope carries the full IV separately. Accept
+    // both the original 16-byte IV and the standard 12-byte GCM nonce.
+    if !matches!(iv.len(), 12 | 16) {
+        return None;
+    }
     let key = derive(machine, b"agentio-salt", 14);
-    AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into())
-        .decrypt(iv.into(), ciphertext)
-        .ok()
-        .map(Zeroizing::new)
+    let plain = if iv.len() == 12 {
+        Aes256Gcm::new((&*key).into()).decrypt(iv.into(), ciphertext)
+    } else {
+        AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into()).decrypt(iv.into(), ciphertext)
+    };
+    plain.ok().map(Zeroizing::new)
 }
