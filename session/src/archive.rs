@@ -279,7 +279,7 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
         live: bool,
     ) -> Result<(), Failure> {
         let chat = self.canonical(chat)?;
-        if !valid_jid(&chat) {
+        if !archive_jid(&chat) {
             return Ok(());
         }
         let mine = info["fromMe"] == true;

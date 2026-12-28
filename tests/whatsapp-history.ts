@@ -418,6 +418,31 @@ for(const [i,operation] of ["read","read","contacts","conversations"].entries())
   assert.equal(steps.at(-1).expected.chat.unread,2);
   assert.equal(steps.at(-1).expected.messages.length,2);
 }
+// Hosted accounts occur in history and as group participants. Their
+// addresses are distinct from phone and hidden IDs with the same user.
+const businesses=["33681111110@hosted","8700@hosted.lid"];
+const businessGroup="12100@g.us";
+await wire({syncType:types.RECENT,conversations:businesses.map((id,i)=>({
+  id,displayName:"Hosted shop "+i,unreadCount:2,
+  messages:[wrap(msg(8100+i,"from sync",id))]
+}))});
+await check("contacts",{query:"Hosted shop"});
+assert.deepEqual(steps.at(-1).expected.map(row=>row.jid),businesses);
+for(const [i,id] of businesses.entries()){
+  await check("read",{chat:"Hosted shop "+i,receipts:false});
+  assert.equal(steps.at(-1).expected.chat.id,id);
+  assert.equal(steps.at(-1).expected.chat.phone,undefined);
+  // The CLI still rejects these raw addresses as typed recipients.
+  await send(id,"invalid destination");
+  assert.equal(steps.at(-1).expected.code,"INVALID_PARAMS");
+  await emit("messages.upsert",{type:"notify",messages:[
+    msg(2000000010+i,"new arrival",id),
+    {...msg(2000000020+i,"group arrival",businessGroup),key:{remoteJid:businessGroup,id:"group-"+i,participant:id}}
+  ]});
+}
+await check("read",{chat:businessGroup,receipts:false});
+await check("conversations",{limit:3});
+assert.deepEqual(steps.at(-1).expected.map(chat=>chat.id),[businessGroup,...businesses.slice().reverse()]);
 await session.stop();
 steps.push({event:"reopen"});
 const waitMs=20;
@@ -425,6 +450,15 @@ session=await WhatsAppSession.start(api,fakeHost(store),{resendWaitMs:waitMs});
 socket=api.last;
 socket.open();
 await tick();
+await check("contacts",{query:"Hosted shop"});
+for(const [i,id] of businesses.entries()){
+  await check("read",{chat:"Hosted shop "+i,receipts:false});
+  const {chat,messages}=steps.at(-1).expected;
+  assert.equal(chat.unread,3);
+  assert.deepEqual(messages.map(m=>m.sender),[id,id]);
+}
+await check("read",{chat:businessGroup});
+assert.deepEqual(steps.at(-1).receipts.map(r=>r.participant),businesses);
 await check("contacts",{query:"Sync"});
 await check("read",{chat:"8700@lid",receipts:false});
 await resolve("Sync Second");

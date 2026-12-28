@@ -624,7 +624,8 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 params["limit"].as_u64().unwrap_or(20) as usize,
             )?,
             "read" => {
-                let canonical = db.lock().unwrap().canonical(s(params, "chat"))?;
+                let target = identity::resolve(&db, s(params, "chat"))?;
+                let canonical = db.lock().unwrap().canonical(&target.jid)?;
                 let chat = canonical.as_str();
                 read_chat(
                     &db,
@@ -660,7 +661,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 137);
+    assert_eq!(checks, 148);
     Ok(())
 }
 
@@ -908,7 +909,19 @@ async fn worker_restart() -> Result<(), Failure> {
     contact.account_lid = Some("9876@lid".into());
     contact.display_name = Some("History contact".into());
     batch.conversations.push(contact);
+    // Same user as the linked account above, but on a different server.
+    let hosted = "9876@hosted.lid";
+    let mut shop = wa::Conversation::default();
+    shop.id = hosted.into();
+    shop.display_name = Some("Hosted shop".into());
+    batch.conversations.push(shop);
     history(&mut open()?, &batch, "me")?;
+    open()?.add(
+        hosted,
+        json!({"id":"invoice","at":20,"fromMe":false,"sender":hosted}),
+        &wa::Message::text("order received"),
+        true,
+    )?;
     open()?.add(
         "9900@lid",
         json!({"id":"linked","at":30,"fromMe":false,"sender":"9900@lid"}),
@@ -962,6 +975,8 @@ async fn worker_restart() -> Result<(), Failure> {
             json!({"op":"media","params":{"chat":chat,"id":"arrival"}}),
             json!({"op":"media","params":{"chat":chat,"id":"missing"}}),
             json!({"op":"read","params":{"chat":"+33655555555"},"readOnly":true}),
+            json!({"op":"read","params":{"chat":"Hosted shop"},"readOnly":true}),
+            json!({"op":"read","params":{"chat":hosted},"readOnly":true}),
         ] {
             writeln!(input, "{frame}")?;
         }
@@ -975,7 +990,14 @@ async fn worker_restart() -> Result<(), Failure> {
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(frames.len(), 7);
+        assert_eq!(frames.len(), 9);
+        let shop = &frames[7]["result"];
+        assert_eq!(shop["chat"]["id"], hosted);
+        assert!(shop["chat"].get("phone").is_none());
+        assert_eq!(shop["chat"]["unread"], 1);
+        assert_eq!(shop["messages"][0]["id"], "invoice");
+        assert_eq!(shop["messages"][0]["sender"], hosted);
+        assert_eq!(frames[8]["code"], "INVALID_PARAMS");
         let linked = &frames[6]["result"];
         assert_eq!(linked["chat"]["unread"], 1);
         assert_eq!(linked["messages"][0]["id"], "linked");

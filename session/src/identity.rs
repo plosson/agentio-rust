@@ -10,7 +10,7 @@ pub fn normalize(jid: &str) -> Option<String> {
         server
     };
     let jid = format!("{user}@{server}");
-    valid_jid(&jid).then_some(jid)
+    archive_jid(&jid).then_some(jid)
 }
 pub fn fold(name: &str) -> String {
     name.nfd()
@@ -81,7 +81,13 @@ fn direct(input: &str) -> Result<Option<Recipient>, RecipientError> {
         return Err(invalid("A recipient is required\nSuggestion: Use a phone number such as +33612345678, a JID, or a known name".into()));
     }
     if text.contains('@') {
-        let jid=normalize(text).ok_or_else(||invalid(format!("\"{input}\" is not a WhatsApp JID\nSuggestion: A JID ends in @s.whatsapp.net, @g.us or @lid")))?;
+        // Bun accepts fewer domains in typed destinations than in the
+        // address book. A saved hosted account is selectable by name.
+        let jid = normalize(text)
+            .filter(|id| id.ends_with("@s.whatsapp.net") || id.ends_with("@g.us") || id.ends_with("@lid"))
+            .ok_or_else(|| invalid(format!(
+                "\"{input}\" is not a WhatsApp JID\nSuggestion: A JID ends in @s.whatsapp.net, @g.us or @lid"
+            )))?;
         return Ok(Some(Recipient {
             jid,
             name: None,

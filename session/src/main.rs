@@ -25,13 +25,18 @@ fn js_space(c: char) -> bool {
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
-fn valid_jid(j: &str) -> bool {
+// Hosted accounts can arrive in history or as group participants. Keep
+// their server suffix so a matching phone or hidden ID stays separate.
+fn archive_jid(j: &str) -> bool {
     j.split_once('@').is_some_and(|(user, server)| {
         !user.is_empty()
             && user
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-            && matches!(server, "g.us" | "s.whatsapp.net" | "lid")
+            && matches!(
+                server,
+                "g.us" | "s.whatsapp.net" | "lid" | "hosted" | "hosted.lid"
+            )
     })
 }
 fn phone(j: &str) -> Option<String> {
@@ -208,7 +213,7 @@ fn store_message(
 ) -> Result<(), Failure> {
     let source = &info.source;
     let chat = source.chat.to_non_ad_string();
-    if !valid_jid(&chat) || info.is_status_stanza {
+    if !archive_jid(&chat) || info.is_status_stanza {
         return Ok(());
     }
     let sender = source.sender.to_non_ad_string();
