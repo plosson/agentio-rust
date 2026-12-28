@@ -596,11 +596,14 @@ impl Hub {
                 } else {
                     ""
                 };
+                let tools = crate::status::cli_checks(&data["config"]["profiles"])?;
                 println!(
                     "✓ Hub                — {}, {n} profile(s) allowed for this token{rights}",
                     self.url
                 );
-                crate::status::cli_checks(&data["config"]["profiles"]);
+                for line in tools {
+                    println!("{line}");
+                }
                 return Ok(());
             }
             ["status"] => {

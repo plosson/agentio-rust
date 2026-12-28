@@ -14,7 +14,7 @@ pub fn doctor(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
         .unwrap_or(&Value::Null);
     let (daemon, tools, spotify) = thread::scope(|scope| {
         let daemon = scope.spawn(|| crate::daemon::client::diagnostic(home));
-        let tools = scope.spawn(|| tools(profiles));
+        let tools = scope.spawn(|| cli_checks(profiles));
         let spotify = spotify_check(
             path.map(Path::new),
             a,
@@ -26,6 +26,7 @@ pub fn doctor(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
         (daemon.join().unwrap(), tools.join().unwrap(), spotify)
     });
     let (failed, lines) = spotify?;
+    let tools = tools?;
     if let Some(p) = path {
         println!("✓ Vault              — at {p}");
     } else {
@@ -111,13 +112,7 @@ fn spotify_check(
     Ok((failed, details))
 }
 
-pub fn cli_checks(profiles: &Value) {
-    for line in tools(profiles) {
-        println!("{line}");
-    }
-}
-
-fn tools(profiles: &Value) -> Vec<String> {
+pub fn cli_checks(profiles: &Value) -> Result<Vec<String>> {
     thread::scope(|scope| {
         let mut checks = Vec::new();
         for (service, tool) in [("claude", Tool::Claude), ("chatgpt", Tool::Codex)] {
@@ -127,9 +122,8 @@ fn tools(profiles: &Value) -> Vec<String> {
             checks.push(scope.spawn(move || {
                 let (command, _, install) = tool.info();
                 let title = format!("{command} CLI");
-                let missing = || format!("! {title:18} — not installed\n    fix: {install}");
                 let Ok(mut process) = tool.command() else {
-                    return missing();
+                    return Ok(format!("! {title:18} — not installed\n    fix: {install}"));
                 };
                 process
                     .arg("--version")
@@ -144,23 +138,23 @@ fn tools(profiles: &Value) -> Vec<String> {
                 ] {
                     process.env_remove(key);
                 }
-                match process.output() {
-                    Ok(output) => {
-                        let text = String::from_utf8_lossy(&output.stdout);
-                        let version = text
-                            .trim_matches(js_space)
-                            .split('\n')
-                            .next()
-                            .unwrap_or_default()
-                            .trim_end_matches(js_space);
-                        if version.is_empty() {
-                            format!("✓ {title:18} — found")
-                        } else {
-                            format!("✓ {title:18} — found, {version}")
-                        }
-                    }
-                    Err(_) => missing(),
-                }
+                // A tool found on PATH can still fail to start, for example
+                // when the interpreter named in its script is missing.
+                let output = process
+                    .output()
+                    .map_err(|e| paths::spawn_error(&process, e))?;
+                let text = String::from_utf8_lossy(&output.stdout);
+                let version = text
+                    .trim_matches(js_space)
+                    .split('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches(js_space);
+                Ok(if version.is_empty() {
+                    format!("✓ {title:18} — found")
+                } else {
+                    format!("✓ {title:18} — found, {version}")
+                })
             }));
         }
         checks.into_iter().map(|job| job.join().unwrap()).collect()

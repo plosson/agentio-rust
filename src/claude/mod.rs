@@ -105,7 +105,9 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
                         cmd.env_remove(key);
                     }
                 }
-                if !cmd.arg("setup-token").status()?.success() {
+                cmd.arg("setup-token");
+                let status = cmd.status().map_err(|e| paths::spawn_error(&cmd, e))?;
+                if !status.success() {
                     eprintln!(
                         "`claude setup-token` did not finish. A token can still be pasted below."
                     );

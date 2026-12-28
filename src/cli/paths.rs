@@ -66,6 +66,10 @@ pub(crate) fn output_parent(path: &Path) -> io::Result<&Path> {
     Ok(dir)
 }
 
+pub(crate) fn spawn_error(command: &std::process::Command, err: io::Error) -> Error {
+    file_error(Path::new(command.get_program()), "posix_spawn", err)
+}
+
 pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
     use std::io::ErrorKind::*;
     let reason = match err.kind() {

@@ -112,9 +112,7 @@ fn run(command: &mut Command, input: String, name: &str, timeout: Duration) -> R
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            paths::file_error(std::path::Path::new(command.get_program()), "posix_spawn", e)
-        })?;
+        .map_err(|e| paths::spawn_error(command, e))?;
     let deadline = Instant::now() + timeout;
     let mut pipe = child.stdin.take().unwrap();
     thread::spawn(move || {

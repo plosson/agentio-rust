@@ -34,6 +34,11 @@ async function compare(label:string,extra:Record<string,string>={},cwd=process.c
     return {code,out,err,calls:[...calls],probes};
   }
   const expected=await run(reference),actual=await run(rust);
+  if(label.startsWith("broken-")){
+    assert.equal(expected.code,1);
+    assert.equal(expected.out,"","a failed probe must not print a partial report");
+    assert.match(expected.err,/ENOENT: no such file or directory, posix_spawn/);
+  }
   count++;
   try{assert.deepEqual(actual,expected)}catch(e){failed++;console.error(label,e.message.slice(0,900))}
 }
@@ -106,6 +111,20 @@ exit 3
     }
     await compare(label);
     await compare(label,{AGENTIO_TOKEN:token});
+  }
+  // Distinguish a missing executable from one whose interpreter is gone.
+  // Each tool is checked with and without a remote profile listing.
+  for(const name of ["claude","codex"]){
+    const tool=home+"/"+name,original=readFileSync(tool);
+    writeFileSync(tool,"#!"+home+"/missing-interpreter\n");
+    await compare("broken-"+name);
+    await compare("broken-"+name,{AGENTIO_TOKEN:token});
+    if(name==="claude"){
+      const before=readFileSync(path);
+      await compare("broken-setup",{},process.cwd(),["claude","profile","add","--method","setupToken","--model","test"]);
+      assert.deepEqual(readFileSync(path),before);
+    }
+    writeFileSync(tool,original);
   }
   // Empty PATH components must not run tools from the current directory.
   for(const PATH of ["",":",":/bin","/bin:","/bin::/usr/bin",".:/bin"]){
