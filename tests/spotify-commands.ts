@@ -956,6 +956,13 @@ try{
     await check(["library","search","Test","--type","tracks","--in-playlists",...flags],"nested");
     await check(["account",...flags]);
     for(const k of Object.keys(catalog))await check(["get",catalog[k].uri,...flags]);
+    // A detail response can contain its own items without being a result page.
+    for(const kind of ["chapter","chapters","tracks"]){
+      for(const row of [{...catalog.chapter,items:[track]}, {uri:["first","second"]},
+          {uri:{type:"track"}}, {uri:false}, null]){
+        await check(["get","0123456789abcd","--type",kind,...flags],"payload:"+JSON.stringify(row));
+      }
+    }
     // Bare IDs with plural resource names return the original provider item.
     for(const [kind,item] of Object.entries(catalog)){
       await check(["get"," 0123456789abcd ","--type",kind+"s",...flags],"payload:"+JSON.stringify(item));

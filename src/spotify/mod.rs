@@ -445,7 +445,7 @@ fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
 // The reference get command passes chapter details through unchanged.
 // The paginated audiobook chapter list uses normalized fields.
 fn detail(raw: Value, k: &str) -> Result<Value> {
-    if k == "chapter" {
+    if k == "chapter" || !valid_type(k) {
         Ok(raw)
     } else {
         decode::catalog(Some(&raw), k)
@@ -599,20 +599,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             }
             let id = path_id(&id)?;
             let path = catalog_path(&k, id)?;
-            if !valid_type(&k) {
-                // A bare ID can name a resource without a catalog formatter.
-                // Keep all provider fields, including for plural types.
-                let doc = api.projected_as("GET", &path, None, None)?;
-                if a.has("json") || !a.has("uris-only") {
-                    println!("{}", doc.render_part(&doc.value, true));
-                } else if js_truthy(&doc.value["uri"]) {
-                    println!("{}", doc.display(&js_field(&doc.value, "uri")));
-                }
-                return Ok(());
-            }
-            let mut doc = api.document(&path)?;
-            let result = detail(doc.value.take(), &k)?;
-            output::document(a, &doc, &k, &result)
+            let mut doc = if valid_type(&k) {
+                api.document(&path)?
+            } else {
+                // Plural and custom types keep the original provider fields.
+                api.projected_as("GET", &path, None, None)?
+            };
+            doc.value = detail(doc.value.take(), &k)?;
+            output::get(a, &doc, &k)
         }
         "search" => collections::search(api, a),
         "player" => player::execute(ctx, api),

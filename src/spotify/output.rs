@@ -450,35 +450,57 @@ fn lines(
                 ))
             }
         }
-        _ => {
-            emit(label(kind, v, true)?);
-            match kind {
-                "album" if v.get("totalTracks").is_some() => {
-                    emit(format!("Tracks: {}", interpolate_field(v, "totalTracks")?));
-                }
-                "playlist" => {
-                    emit(format!("Owner: {}", owner(v)?));
-                    emit(format!(
-                        "Public: {}  Collaborative: {}",
-                        yes(&v["public"]),
-                        yes(&v["collaborative"])
-                    ));
-                    if js_truthy(&v["snapshotId"]) {
-                        emit(format!("Snapshot: {}", interpolate_field(v, "snapshotId")?));
-                    }
-                    if js_truthy(&v["description"]) {
-                        emit(inspect::console(&v["description"]));
-                    }
-                    emit("(use: agentio spotify playlist items … for contents)".into());
-                }
-                "artist" => {
-                    if let Some(s) = genres(&v["genres"], true)? {
-                        emit(format!("Genres: {s}"));
-                    }
-                }
-                _ => (),
+        _ => single(kind, v, emit)?,
+    }
+    Ok(())
+}
+
+// The command selects a single result even if the raw provider object
+// contains an items array. Only list commands should iterate those items.
+pub(super) fn get(a: &Args, doc: &JsonDocument, kind: &str) -> Result<()> {
+    let v = &doc.value;
+    let emit = |line: String| println!("{}", doc.display(&line));
+    if a.has("json") {
+        println!("{}", doc.render_part(v, true));
+    } else if a.has("uris-only") {
+        if js_truthy(&v["uri"]) {
+            emit(uri_line(v));
+        }
+    } else if valid_type(kind) {
+        single(kind, v, emit)?;
+    } else {
+        println!("{}", doc.render_part(v, true));
+    }
+    Ok(())
+}
+
+fn single(kind: &str, v: &Value, mut emit: impl FnMut(String)) -> Result<()> {
+    emit(label(kind, v, true)?);
+    match kind {
+        "album" if v.get("totalTracks").is_some() => {
+            emit(format!("Tracks: {}", interpolate_field(v, "totalTracks")?));
+        }
+        "playlist" => {
+            emit(format!("Owner: {}", owner(v)?));
+            emit(format!(
+                "Public: {}  Collaborative: {}",
+                yes(&v["public"]),
+                yes(&v["collaborative"])
+            ));
+            if js_truthy(&v["snapshotId"]) {
+                emit(format!("Snapshot: {}", interpolate_field(v, "snapshotId")?));
+            }
+            if js_truthy(&v["description"]) {
+                emit(inspect::console(&v["description"]));
+            }
+            emit("(use: agentio spotify playlist items … for contents)".into());
+        }
+        "artist" => {
+            if let Some(s) = genres(&v["genres"], true)? {
+                emit(format!("Genres: {s}"));
             }
         }
+        _ => (),
     }
     Ok(())
 }
