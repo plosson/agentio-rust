@@ -5,6 +5,7 @@ mod collections;
 mod cover;
 mod decode;
 mod errors;
+pub(crate) use errors::API_ERROR_PREFIX;
 mod output;
 mod player;
 use crate::services::{fields::Shape, response};

@@ -103,6 +103,7 @@ const DIAGNOSTIC: services::fields::Fields = &[
     ("error_description", Shape::Display),
 ];
 
+pub(crate) const API_ERROR_PREFIX: &str = "Spotify API error (";
 pub(super) const PROVIDER_EVENT: &str = "SPOTIFY_PROVIDER_EVENT";
 const PLAYLIST_MESSAGE: &str =
     "Spotify only allows reading or changing playlists you own or collaborate on.";
@@ -137,8 +138,6 @@ fn provider_event(
     };
     let event = doc.map(|value| {
         let reason = if redact { "[token]".into() } else { value };
-        // Provider text may contain a literal newline followed by "Suggestion: ".
-        // Keep it in the message instead of parsing it as CLI formatting.
         if api_error.is_some() {
             let detail = format!("{message}{}", js_label(&reason));
             event["message"] = if token.is_empty() {
@@ -266,9 +265,9 @@ pub(super) fn api(
         },
         _ => {
             let code = crate::services::http_code(status);
-            let prefix = format!("Spotify API error ({status} {method} {path}): ");
+            let prefix = format!("{API_ERROR_PREFIX}{status} {method} {path}): ");
             if let Some(token) = json_token
-                && (reason.contains("\nSuggestion: ") || reason.contains(char::REPLACEMENT_CHARACTER))
+                && reason.contains(char::REPLACEMENT_CHARACTER)
             {
                 return provider_event(body, reason_field, &reason, token, Some((code, &prefix)));
             }

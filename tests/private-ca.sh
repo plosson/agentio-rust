@@ -70,4 +70,5 @@ bun tests/spotify-commands.ts --profiles --https
 bun tests/spotify-dashboard.ts --https
 bun tests/spotify-hub.ts --https
 bun tests/spotify-auth.ts --https
+bun tests/spotify-bulk-renewal.ts --https
 bun tests/spotify-playback.ts --https

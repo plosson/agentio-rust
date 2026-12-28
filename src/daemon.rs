@@ -187,7 +187,7 @@ fn error_response(Error(code, detail): Error) -> (u16, Value) {
         "INVALID_PARAMS" => 400,
         _ => 500,
     };
-    let body = if let Some((message, suggestion)) = detail.split_once("\nSuggestion: ") {
+    let body = if let Some((message, suggestion)) = Error::split_suggestion(&detail) {
         json!({"error":message,"code":code,"suggestion":suggestion})
     } else {
         json!({"error":detail,"code":code})

@@ -545,9 +545,8 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         } else if unlabelled {
             eprintln!("Error: {message}");
         } else {
-            let (detail, suggestion) = message
-                .split_once("\nSuggestion: ")
-                .unwrap_or((&message, ""));
+            let (detail, suggestion) =
+                Error::split_suggestion(&message).unwrap_or((&message, ""));
             eprintln!("Error [{code}]: {detail}");
             if !suggestion.is_empty() {
                 eprintln!("Suggestion: {suggestion}");

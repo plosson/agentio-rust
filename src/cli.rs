@@ -158,9 +158,17 @@ impl Error {
     pub fn required(field: &str) -> Self {
         Self(Self::LABELLED_UNKNOWN, format!("Missing required {field}"))
     }
+    pub fn split_suggestion(detail: &str) -> Option<(&str, &str)> {
+        // Spotify's generic API error ends in verbatim provider text. A
+        // "Suggestion:" line there is part of the message, even in reports.
+        if detail.starts_with(crate::spotify::API_ERROR_PREFIX) {
+            return None;
+        }
+        detail.split_once("\nSuggestion: ")
+    }
+
     pub fn event(code: &str, detail: &str) -> Value {
-        let (message, suggestion) = detail
-            .split_once("\nSuggestion: ")
+        let (message, suggestion) = Self::split_suggestion(detail)
             .map_or((detail, None), |(m, s)| (m, Some(s)));
         let mut out = serde_json::json!({"v":1,"event":"error","code":code,"message":message});
         if let Some(s) = suggestion {
@@ -177,9 +185,7 @@ impl Error {
     }
 
     pub fn message(&self) -> &str {
-        self.1
-            .split_once("\nSuggestion: ")
-            .map_or(&self.1, |(message, _)| message)
+        Self::split_suggestion(&self.1).map_or(&self.1, |(message, _)| message)
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

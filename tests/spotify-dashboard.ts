@@ -43,7 +43,7 @@ const provider=Bun.serve({...listener,async fetch(req){
   assert(header.startsWith("Bearer private-"));
   const [name,version]=header.slice("Bearer private-".length).split("-");
   calls.push("me-"+name+"-"+version);
-  if(name==="unavailable")return Response.json({error:{message:"Try again"}},{status:503});
+  if(name==="unavailable")return Response.json({error:{message:"Unavailable\nSuggestion: try again"}},{status:503});
   if(name==="rejected"||name==="noRefresh"||(name==="retry"&&version==="0")||(name==="twice"&&version==="1"))
     return Response.json({error:{message:"Grant refused"}},{status:401});
   if(name==="badName")return Response.json({id:name,display_name:{toString:null}});
