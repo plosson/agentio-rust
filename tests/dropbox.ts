@@ -205,6 +205,11 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
   try{
     assert.equal(code,0,err);
     assert.deepEqual(requests,reference);
+    if(argv[0]==="delete"&&!argv.includes("--force")&&scenario.startsWith("raw:")){
+      assert.equal(requests.length,1);
+      assert(requests[0][0].endsWith("/get_metadata"));
+      assert.equal(diagnostics,"UNKNOWN_ERROR: No default value\n");
+    }
     assert.deepEqual(after,before);
     if(scenario.startsWith("cut-download:")){
       assert.equal(requests.length,2);
@@ -267,6 +272,32 @@ for(const entry of metadata){
   const scenario="raw:"+JSON.stringify(entry);
   await check(["put",local,"--path","folder/"],scenario);
   await check(["get","file"],scenario);
+}
+// Check conversion at the line that uses each field. Unused metadata and
+// a broken fallback path must not interfere with an otherwise valid receipt.
+for(const bad of [{toString:null},["nested",{toString:false}]]){
+  for(const field of [{path_display:bad},{path_display:"",path_lower:bad},{path_lower:bad},
+    {name:bad},{size:bad},{id:bad},{rev:bad},{content_hash:bad},{server_modified:bad},
+    {server_modified:[...Array(10).fill("a"),bad]}]){
+    const entry={...file,...field};
+    const raw="raw:"+JSON.stringify(entry);
+    await check(["get","file"],raw);
+    await check(["put",local],raw);
+    await check(["list"],"raw:"+JSON.stringify({entries:[file,entry,file]}));
+    await check(["search","--query","test"],"raw:"+JSON.stringify({
+      matches:[file,entry,file].map(metadata=>({metadata:{metadata}}))
+    }));
+  }
+  for(const entry of [{path_display:bad},{path_lower:bad,path_display:""}]){
+    const raw="raw:"+JSON.stringify(entry);
+    // Even an affirmative response must never reach delete_v2 if the
+    // confirmation prompt cannot be constructed.
+    await check(["delete","path"],raw,"yes\n");
+    await check(["download","file","--output",dest],raw,"",false,false,dest);
+    const receipt="raw:"+JSON.stringify({metadata:entry,link:"https://example.test/temporary"});
+    for(const args of [["move","from","to"],["copy","from","to"],["mkdir","path"],
+      ["delete","path","--force"],["link","path","--temporary"]])await check(args,receipt);
+  }
 }
 for(const entries of [metadata,[{server_modified:42}],[{server_modified:["a","b"]}],[{server_modified:"123456789💡"}]]){
   await check(["list"],"raw:"+JSON.stringify({entries}));

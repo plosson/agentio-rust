@@ -386,6 +386,8 @@ Dropbox move, copy and delete commands require metadata in the success response.
 
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Setup trims spaces around a new key. Reauthentication uses the stored key unchanged. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 
+If Dropbox returns a path that the CLI cannot convert to text for the confirmation prompt, `dropbox delete` stops before sending the deletion request. A formatting error in a receipt can occur after Dropbox has accepted a change. Check the remote file before retrying an upload, move or copy.
+
 Google commands check required response fields before using them. For example, Calendar rejects an attendee without an email address, and Gmail rejects a message without its ID or thread ID. If Google omits the access token during reauthentication, the existing vault entry stays intact.
 
 Google JSON requests follow redirects using the original timeout budget. A same-origin 307 or 308 preserves the method and request body, including OAuth forms. A read redirected to another origin drops the bearer token. The client refuses to replay writes across origins or follow an HTTPS downgrade.

@@ -428,32 +428,49 @@ fn link_url(response: &Value, key: &str) -> String {
         .map(inspect::console)
         .unwrap_or_else(|| "undefined".into())
 }
-fn label(v: &Value, key: &str) -> Option<String> {
-    v.get(key).filter(|field| js_truthy(field)).map(js_label)
+fn label(v: &Value, key: &str) -> Result<Option<String>> {
+    v.get(key)
+        .filter(|field| js_truthy(field))
+        .map(|field| {
+            check_interpolation(field)?;
+            Ok(js_label(field))
+        })
+        .transpose()
 }
-fn opt(v: &Value, key: &str, title: &str) {
-    if let Some(value) = label(v, key) {
+fn opt(v: &Value, key: &str, title: &str) -> Result<()> {
+    if let Some(value) = label(v, key)? {
         println!("{title}: {value}");
     }
+    Ok(())
 }
-fn remote(v: &Value) -> String {
-    label(v, "path_display")
-        .or_else(|| label(v, "path_lower"))
-        .unwrap_or_default()
+fn remote(v: &Value) -> Result<String> {
+    let key = if js_truthy(&v["path_display"]) {
+        "path_display"
+    } else {
+        "path_lower"
+    };
+    Ok(label(v, key)?.unwrap_or_default())
 }
-fn bytes(value: &Value) -> String {
+fn bytes(value: &Value) -> Result<String> {
+    check_interpolation(value)?;
     let n = provider_number(value);
     // formatBytes tests for numeric zero before coercing the argument.
     if n == 0. && !value.is_number() {
-        return "NaN undefined".into();
+        return Ok("NaN undefined".into());
     }
-    format_bytes(n)
+    Ok(format_bytes(n))
 }
 fn modified(value: &Value) -> Result<String> {
     match value {
         v if !js_truthy(v) => Ok("          ".into()),
         Value::String(s) => Ok(String::from_utf16_lossy(&s.encode_utf16().take(10).collect::<Vec<_>>())),
-        Value::Array(values) => Ok(js_join(&values[..values.len().min(10)], ",")),
+        Value::Array(values) => {
+            let shown = &values[..values.len().min(10)];
+            for value in shown {
+                check_interpolation(value)?;
+            }
+            Ok(js_join(shown, ","))
+        },
         _ => Err(Error("UNKNOWN_ERROR", "entry.modified.slice is not a function. (In 'entry.modified.slice(0, 10)', 'entry.modified.slice' is undefined)".into())),
     }
 }
@@ -508,11 +525,15 @@ fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
     println!("{title} ({})\n", rows.len());
     for r in rows {
         let ty = entry_type(&r);
-        let n = r.get("size").map(bytes).unwrap_or_else(|| "-".into());
+        let n = r
+            .get("size")
+            .map(bytes)
+            .transpose()?
+            .unwrap_or_else(|| "-".into());
         let date = modified(&r["server_modified"])?;
         println!(
             "{ty:<6} {n:>9}  {date}  {}{}",
-            remote(&r),
+            remote(&r)?,
             if ty == "folder" { "/" } else { "" }
         )
     }
@@ -565,9 +586,10 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     if op == "put" {
         let file = Path::new(a.arg(0)?);
         let v = api.upload(file, a.get("path").unwrap_or(""), a.has("overwrite"))?;
-        println!("Uploaded: {}\n  Size: {}", remote(&v), bytes(&v["size"]));
-        opt(&v, "id", "  ID");
-        opt(&v, "rev", "  Rev");
+        println!("Uploaded: {}", remote(&v)?);
+        println!("  Size: {}", bytes(&v["size"])?);
+        opt(&v, "id", "  ID")?;
+        opt(&v, "rev", "  Rev")?;
         return Ok(());
     }
     let path = normalize(a.arg(0)?);
@@ -581,19 +603,16 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "get" | "download" => {
             let v = api.rpc("files/get_metadata", body.clone())?;
             if op == "get" {
-                println!(
-                    "Path: {}\nName: {}\nType: {}",
-                    remote(&v),
-                    label(&v, "name").unwrap_or_default(),
-                    entry_type(&v)
-                );
-                opt(&v, "id", "ID");
+                println!("Path: {}", remote(&v)?);
+                println!("Name: {}", label(&v, "name")?.unwrap_or_default());
+                println!("Type: {}", entry_type(&v));
+                opt(&v, "id", "ID")?;
                 if let Some(n) = v.get("size") {
-                    println!("Size: {}", bytes(n))
+                    println!("Size: {}", bytes(n)?)
                 }
-                opt(&v, "server_modified", "Modified");
-                opt(&v, "rev", "Rev");
-                opt(&v, "content_hash", "Content hash");
+                opt(&v, "server_modified", "Modified")?;
+                opt(&v, "rev", "Rev")?;
+                opt(&v, "content_hash", "Content hash")?;
             } else {
                 let folder = v[".tag"] == "folder";
                 let output = a.get("output").filter(|s| !s.is_empty());
@@ -625,7 +644,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 };
                 println!(
                     "Downloaded: {}\n  Path: {dest}\n  Size: {}",
-                    remote(&v),
+                    remote(&v)?,
                     format_bytes(size as f64)
                 );
                 if folder {
@@ -641,7 +660,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             println!(
                 "{} to: {}",
                 if op == "move" { "Moved" } else { "Copied" },
-                remote(&v)
+                remote(&v)?
             )
         }
         "mkdir" => {
@@ -649,7 +668,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 "files/create_folder_v2",
                 json!({"path":path,"autorename":false}),
             )?;
-            println!("Created folder: {}", remote(&v["metadata"]))
+            println!("Created folder: {}", remote(&v["metadata"])?)
         }
         "delete" => {
             if !a.has("force") {
@@ -659,17 +678,17 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 } else {
                     "file"
                 };
-                if !crate::cli::confirm(&format!("Delete {kind} \"{}\"?", remote(&entry)))? {
+                if !crate::cli::confirm(&format!("Delete {kind} \"{}\"?", remote(&entry)?))? {
                     eprintln!("Cancelled");
                     return Ok(());
                 }
             }
             let v = api.change_entry("files/delete_v2", body)?;
-            println!("Deleted: {}", remote(&v))
+            println!("Deleted: {}", remote(&v)?)
         }
         "link" => {
             let temporary = a.has("temporary");
-            let (url, display) = if temporary {
+            let display = if temporary {
                 let response = api.rpc("files/get_temporary_link", body)?;
                 let metadata = response.get("metadata");
                 let Some(entry) = metadata.filter(|v| !v.is_null()) else {
@@ -678,15 +697,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                         "response.metadata.path_display",
                     ));
                 };
-                (
-                    link_url(&response, "link"),
-                    label(entry, "path_display").unwrap_or(path),
-                )
+                println!("{}", link_url(&response, "link"));
+                label(entry, "path_display")?.unwrap_or(path)
             } else {
-                (api.shared_link(&path, body)?, path)
+                println!("{}", api.shared_link(&path, body)?);
+                path
             };
             println!(
-                "{url}\n  Path: {display}\n  Expires: {}",
+                "  Path: {display}\n  Expires: {}",
                 if temporary { "in 4 hours" } else { "never" }
             )
         }

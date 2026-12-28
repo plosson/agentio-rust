@@ -20,6 +20,7 @@ const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{dropbo
   credentials:{dropbox:credentials}}),phrase);
 const files=new Map<string,Buffer>();
 const calls:any[]=[];
+let malformedPath=false;
 function metadata(path:string){
   return {".tag":path===folder?"folder":"file",name:path.split("/").at(-1),id:"id:5",path_display:path,
     size:files.get(path)?.length,rev:"rev1",server_modified:"2026-03-01T10:00:00Z"};
@@ -41,7 +42,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:https?443:0,tls,async fetch(re
     case "/content/2/files/upload":
       files.set(path,data!);
       return Response.json(metadata(path));
-    case "/2/files/get_metadata":return files.has(path)?Response.json(metadata(path)):missing();
+    case "/2/files/get_metadata":
+      if(!files.has(path))return missing();
+      return Response.json(malformedPath?{...metadata(path),path_display:{toString:null}}:metadata(path));
     case "/2/files/list_folder":return Response.json({entries:[],cursor:"next",has_more:true});
     case "/2/files/list_folder/continue":return Response.json({entries:[...files.keys()].map(metadata),has_more:false});
     case "/2/files/search_v2":return Response.json({matches:[...files.keys()].map(key=>({metadata:{metadata:metadata(key)}}))});
@@ -114,6 +117,12 @@ async function exercise(daemon:string[]|null,native:boolean){
     assert.deepEqual([...files.keys()],[file]);
     assert.equal((await invoke(["download",moved,"--output",output],"reader",false)).length,1);
     assert.deepEqual(readFileSync(output),payload);
+    malformedPath=true;
+    try{
+      const trace=await invoke(["delete",file],"writer",false,"yes\n");
+      assert.deepEqual(trace.map(call=>call[0]),["/2/files/get_metadata"]);
+      assert.deepEqual(files.get(file),payload);
+    }finally{malformedPath=false}
     for(const answer of ["no\n"," YES \n"]){
       const trace=await invoke(["delete",file],"writer",true,answer);
       const accepted=answer.includes("YES");
@@ -133,7 +142,7 @@ try{
     const actual=await exercise(daemon,true);
     for(const [index,result] of actual.entries())assert.deepEqual(result,reference[index]);
   }
-  console.log("Dropbox matched 72 successful operations, 12 prompted deletions or cancellations, 36 read-only refusals and 6 missing downloads locally and across both hubs");
+  console.log("Dropbox matched 72 successful operations, 12 prompted deletions or cancellations, 6 malformed path refusals, 36 read-only refusals and 6 missing downloads locally and across both hubs");
 }finally{
   server.stop(true);
   rmSync(home,{recursive:true,force:true});
