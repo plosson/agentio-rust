@@ -21,6 +21,7 @@ bundle="$HOME/Install directory/agentio-$version-linux-$arch"
 mkdir "$HOME/Install directory"
 tar -xzf "agentio-linux-$arch.tar.gz" -C "$HOME/Install directory"
 test -s "$bundle/LICENSE"
+grep -Fxq 'UNICODE LICENSE V3' "$bundle/LICENSE-UNICODE"
 test -x "$bundle/agentio"
 test -x "$bundle/agentio-session"
 for name in agentio agentio-session; do
@@ -69,6 +70,11 @@ export AGENTIO_NO_AUTO_UPDATE=1 AGENTIO_KEEPALIVE_HOURS=0
 ./agentio secrets profile add --profile demo
 printf 'local value\n' | ./agentio secrets set EXAMPLE
 test "$(./agentio secrets get EXAMPLE)" = 'local value'
+# Exercise the embedded ICU data in the installed binary. Bun orders this
+# pair by radical and stroke, opposite to insertion and code point order.
+./agentio secrets profile add --profile 世
+./agentio secrets profile add --profile 丗
+test "$(./agentio secrets profile list)" = "$(printf 'demo\n丗\n世')"
 printf ':memory:\n' | ./agentio sql profile add --profile local
 ./agentio sql query 'SELECT 42 AS value' | grep -q '"value": 42'
 ./agentio daemon start --json --host 127.0.0.1 --port 0 >events 2>log &

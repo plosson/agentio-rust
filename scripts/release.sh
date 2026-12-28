@@ -81,6 +81,7 @@ done
   ln "$cli" "$bundle/agentio"
   ln "$worker" "$bundle/agentio-session"
   install -m 644 ../../LICENSE "$bundle/LICENSE"
+  install -m 644 ../../vendor/agentio-collation/LICENSE-UNICODE "$bundle/LICENSE-UNICODE"
   COPYFILE_DISABLE=1 tar -czf "$archive" "$bundle"
   if command -v sha256sum >/dev/null; then
     sha256sum "$cli" "$worker" "$archive"
