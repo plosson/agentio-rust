@@ -649,12 +649,15 @@ fn compare_bun() {
             assert_eq!(output::csv(op, mapped.as_array().unwrap()), csv, "CSV {op}");
         }
     }
-    assert_eq!(
-        display::payment(&oracle["transfer"], "summary", true),
-        text(&oracle, "transferText")
-    );
-    assert_eq!(
-        display::payment(&json!({"id":"d"}), "summary", false),
-        text(&oracle, "draftText")
-    );
+    for (record, transfer, key) in [
+        (&oracle["transfer"], true, "transferText"),
+        (&json!({"id":"d"}), false, "draftText"),
+    ] {
+        let mut lines = Vec::new();
+        display::payment(record, "summary", transfer, |line| {
+            lines.push(line.to_owned())
+        })
+        .unwrap();
+        assert_eq!(lines.join("\n"), text(&oracle, key));
+    }
 }

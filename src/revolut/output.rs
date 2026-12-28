@@ -87,6 +87,7 @@ pub(super) fn map(op: &str, v: &Value) -> Value {
             "id name balance currency state public created_at updated_at",
         ),
         "transfer" => select(v, "id state created_at completed_at"),
+        "drafts create" => select(v, "id"),
         "drafts list" => select(v, "id title scheduled_for payments_count source"),
         "drafts get" => {
             let mut out = select(v, "title scheduled_for source");

@@ -21,11 +21,11 @@ fn required<'a>(a: &'a Args, k: &str) -> Result<&'a str> {
         .filter(|s| !s.trim_matches(js_space).is_empty())
         .ok_or_else(|| invalid(format!("Missing --{k}")))
 }
-fn describe(v: &Value) -> String {
-    if text(v, "name").is_empty() {
-        text(v, "id").into()
+fn describe(v: &Value) -> Result<String> {
+    if js_truthy(&v["name"]) {
+        Ok(format!(r#""{}""#, interpolate_field(v, "name")?))
     } else {
-        format!(r#""{}""#, text(v, "name"))
+        Ok(interpolate_field(v, "id")?.into_owned())
     }
 }
 pub(super) fn payment_options(a: &Args) -> Result<(f64, Option<String>)> {
@@ -116,17 +116,19 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         if source["currency"] != currency || target["currency"] != currency {
             return Err(invalid(format!(
                 "Moving money between your own accounts needs a single currency: {} holds {}, {} holds {}, and --currency is {currency}\nSuggestion: Exchange the funds in the Revolut Business app first",
-                describe(source),
-                text(source, "currency"),
-                describe(target),
-                text(target, "currency")
+                describe(source)?,
+                interpolate_field(source, "currency")?,
+                describe(target)?,
+                interpolate_field(target, "currency")?
             )));
         }
+        // Even --force and JSON mode construct the summary before a
+        // transfer. A conversion failure here must stop the POST.
         let summary = format!(
             "Move {} {currency} from {} to {} (your own account)",
             display::fixed(amount),
-            describe(source),
-            describe(target)
+            describe(source)?,
+            describe(target)?
         );
         if !confirm(a, summary.clone())? {
             return Ok(Value::Null);
@@ -155,7 +157,7 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
             })?;
         let result = output::map("transfer", &v);
         if a.get("format") != Some("json") {
-            println!("{}", display::payment(&result, &summary, true))
+            display::payment(&result, &summary, true, |line| println!("{line}"))?;
         }
         return Ok(result);
     }
@@ -188,7 +190,7 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         b["schedule_for"] = json!(s)
     }
     let v = api.object("drafts create", "/payment-drafts", b)?;
-    let result = json!({"id":v["id"].as_str().ok_or_else(malformed)?});
+    let result = output::map("drafts create", &v);
     if a.get("format") != Some("json") {
         let when = a
             .get("on")
@@ -198,10 +200,10 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         let summary = format!(
             "Drafted {} {currency} to {}{when}, from {}",
             display::fixed(amount),
-            text(&cp, "name"),
-            describe(source)
+            interpolate_field(&cp, "name")?,
+            describe(source)?
         );
-        println!("{}", display::payment(&result, &summary, false))
+        display::payment(&result, &summary, false, |line| println!("{line}"))?;
     }
     Ok(result)
 }

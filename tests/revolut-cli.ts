@@ -69,6 +69,10 @@ const server=Bun.serve({...listener,async fetch(req){
    body.request_id="uuid";
  }
  calls.push([...call,mode==="uuid"?JSON.stringify(body):raw]);
+ if(mode.startsWith("payment:")){
+   const {replies}=JSON.parse(mode.slice(8));
+   if(Object.hasOwn(replies,path))return Response.json(replies[path]);
+ }
  if(mode.startsWith("prompt:")&&req.method==="GET")return Response.json(JSON.parse(mode.slice(7)));
  if(mode==="moved"&&!u.searchParams.has("next"))return redirect();
  if(mode==="foreign-account"&&path==="/accounts")return other();
@@ -187,7 +191,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    if(args[0]==="pay"){
      const writes=actual.calls.filter(c=>c[0]==="POST");
      assert(writes.length<=1);
-     if(!ok&&!["write-error","write-null"].includes(scenario)||["no\n","yes","no\ryes\n"].includes(input))assert.equal(writes.length,0);
+     if(scenario.startsWith("payment:"))assert.equal(writes.length,JSON.parse(scenario.slice(8)).posts);
+     else if(!ok&&!["write-error","write-null"].includes(scenario)||["no\n","yes","no\ryes\n"].includes(input))assert.equal(writes.length,0);
      if(writes.length)assert(writes[0][1].endsWith(args[args.indexOf("--to")+1]==="cp"?"/payment-drafts":"/transfer"));
    }
    if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
@@ -339,6 +344,40 @@ for(const scenario of ["","partial","fallback","empty"])await compare(["expenses
 const pay=["pay","--from","a","--amount","12.50","--currency","eur"];
 const owned=[...pay,"--to","b","--request-id"," stable "];
 const external=[...pay,"--to","cp","--reference","invoice"];
+// An invalid transfer summary stops the write even with --force. Draft
+// summaries and receipt fields are consumed only after a successful POST.
+const brokenLabel={toString:null};
+const paymentCase=(args:string[],replies:Record<string,unknown>,posts:0|1,ok:boolean,input="")=>
+ compare(args,"payment:"+JSON.stringify({replies,posts}),ok,"demo",input);
+for(const side of [0,1]){
+ const changed=(fields:object)=>({"/accounts":accounts.map((v,i)=>i===side?{...v,...fields}:v)});
+ for(const name of [brokenLabel,["nested",brokenLabel]]){
+   await paymentCase(owned,changed({name}),0,false,"yes\n");
+   await paymentCase([...owned,"--force","--format","json"],changed({name}),0,false);
+ }
+ for(const name of [12,["Business","EUR"],false]){
+   await paymentCase(owned,changed({name}),1,true,"yes\n");
+ }
+ for(const currency of [null,12,brokenLabel])await paymentCase([...owned,"--force"],changed({currency}),0,false);
+}
+for(const flags of [[],["--format","json"]]){
+ const json=flags.length>0;
+ const transfer=[...owned,"--force",...flags],draftArgs=[...external,...flags];
+ const receipt={id:"t",state:"pending",created_at:"now",completed_at:"later"};
+ for(const field of Object.keys(receipt)){
+   await paymentCase(transfer,{"/transfer":{...receipt,[field]:brokenLabel}},1,json);
+ }
+ for(const result of [{},{id:null,state:false,created_at:0,completed_at:123},{id:17,state:["done"]}]){
+   await paymentCase(transfer,{"/transfer":result},1,true);
+   await paymentCase(draftArgs,{"/payment-drafts":result},1,true);
+ }
+ await paymentCase(draftArgs,{"/payment-drafts":{id:brokenLabel}},1,json);
+ for(const name of [null,12,brokenLabel]){
+   await paymentCase(draftArgs,{"/counterparty/cp":{...cp,name}},1,json||name!==brokenLabel);
+ }
+ await paymentCase(draftArgs,{"/accounts":[{...accounts[0],name:brokenLabel}]},1,json);
+ await paymentCase(draftArgs,{"/counterparty/cp":{...cp,accounts:[null]}},0,false);
+}
 mode="foreign-write";
 const previous=foreignCalls;
 const refused=await run(["revolut",...owned,"--force","--profile","demo"],"",true);
@@ -434,7 +473,7 @@ for(const native of [false,true]){
    }
    const full=grant("full"),restricted=grant("restricted","--read-only");
    const matched=new Set<string>();
-   async function check(step:string[],profile:string,action:"read"|"write"|"deny"|"hidden",key=full){
+   async function check(step:string[],profile:string,action:"read"|"write"|"deny"|"hidden"|"bad-summary"|"bad-receipt",key=full){
      const args=["revolut",...step,"--profile",profile];
      const client=home+"/remote";
      const remote={AGENTIO_TOKEN:key,HOME:client,AGENTIO_HOME:client,AGENTIO_PASSPHRASE:"",REVOLUT_HUB_FIXTURE:url};
@@ -444,7 +483,12 @@ for(const native of [false,true]){
      assert.deepEqual(actual,reference,label);
      assert.equal(actual.status===0,action==="read"||action==="write",label+" "+actual.err);
      const mutations=actual.calls.filter(c=>c[0]!=="GET");
-     assert.equal(mutations.length,action==="write"?1:0,label);
+     assert.equal(mutations.length,action==="write"||action==="bad-receipt"?1:0,label);
+     if(action==="bad-summary"||action==="bad-receipt"){
+       assert.match(actual.err,/No default value/);
+       assert.equal(actual.calls[0][0],"GET");
+       if(action==="bad-receipt")assert.match(actual.out,/ID: t\n/);
+     }
      if(action==="hidden")assert.equal(actual.calls.length,0,label);
      if(action==="deny")assert.match(actual.out+actual.err,/read.only/i);
      if(actual.status===0){
@@ -465,6 +509,11 @@ for(const native of [false,true]){
      await check(step,"demo","deny",restricted);
    }
    await check(["accounts"],"expanded","hidden");
+   mode="payment:"+JSON.stringify({replies:{"/accounts":[accounts[0],{...accounts[1],name:brokenLabel}]}});
+   await check([...owned,"--force"],"demo","bad-summary");
+   mode="payment:"+JSON.stringify({replies:{"/transfer":{id:"t",state:brokenLabel}}});
+   await check([...owned,"--force"],"demo","bad-receipt");
+   mode="";
    assert.deepEqual(commands.filter(c=>!c.includes(" profile ")&&!matched.has(c)),[]);
    assert(!existsSync(home+"/remote/vault.path"));
  },owner);

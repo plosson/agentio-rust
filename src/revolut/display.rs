@@ -388,24 +388,28 @@ pub(super) fn render(op: &str, v: &Value, id: &str) -> String {
     }
     out.join("\n")
 }
-pub(super) fn payment(v: &Value, summary: &str, transfer: bool) -> String {
-    let mut out = vec![summary.to_string()];
+// The write has already succeeded. Preserve every line printed before
+// a conversion error so the caller can still identify the transaction.
+pub(super) fn payment(
+    v: &Value,
+    summary: &str,
+    transfer: bool,
+    mut emit: impl FnMut(&str),
+) -> Result<()> {
+    emit(summary);
     if transfer {
-        fields(
-            &mut out,
-            v,
-            &[
-                ("id", "ID"),
-                ("state", "State"),
-                ("createdAt", "Created"),
-                ("completedAt", "Completed"),
-            ],
-        );
+        for (key, label) in [("id", "ID"), ("state", "State"), ("createdAt", "Created")] {
+            emit(&format!("{label}: {}", interpolate_field(v, key)?));
+        }
+        if js_truthy(&v["completedAt"]) {
+            emit(&format!(
+                "Completed: {}",
+                interpolate_field(v, "completedAt")?
+            ));
+        }
     } else {
-        out.push(format!("Draft ID: {}", text(v, "id")));
-        out.push(
-            "Nothing has moved yet - approve it in the Revolut Business app to send it.".into(),
-        );
+        emit(&format!("Draft ID: {}", interpolate_field(v, "id")?));
+        emit("Nothing has moved yet - approve it in the Revolut Business app to send it.");
     }
-    out.join("\n")
+    Ok(())
 }
