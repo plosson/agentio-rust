@@ -619,6 +619,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 - At the `vault reset` prompt, Rust requires exactly `y` or `yes` (case-insensitive) to confirm deletion. Bun also accepts longer answers beginning with `y`. Press Ctrl+C to cancel.
 - The dashboard and connection guide point to the Rust installer. Picsi requires manual token entry. Some interactive flows require explicit flags.
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
+- If an imported Claude token is an object with a string in its `startsWith` field, Rust reports the field type in the CLI and dashboard. Bun prints the string, which may contain a credential.
 - Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.
 - Slack live downloads and workspace-specific scope errors remain unverified.
 - The Rust Spotify client blocks writes when the hub key is read-only, even if the Spotify profile grants write access. The pinned Bun client checks the Spotify credential’s read-only flag.

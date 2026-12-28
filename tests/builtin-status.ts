@@ -95,6 +95,64 @@ for(const id of catalog.services){
 }
 console.log("Matched "+examples.length+" dashboard profile previews across "+catalog.services.length+" services");
 
+// A vault imported from another client may have non-string credential kinds.
+// Only a usable token reaches the label lookup, which converts the kind to a key.
+const sampleToken="sk-ant-oat-PRIVATE";
+const malformed={toString:null};
+const imported={
+  object:{kind:malformed,token:sampleToken},
+  nested:{kind:[["oauth",malformed]],token:sampleToken},
+  invalidFirst:{kind:malformed,token:"invalid"},
+  wrongToken:{kind:"oauth",token:{startsWith:false}},
+  nullMethod:{kind:"oauth",token:{startsWith:null}},
+  arrayMethod:{kind:"oauth",token:{startsWith:["PRIVATE"]}},
+  objectMethod:{kind:"oauth",token:{startsWith:{value:"PRIVATE"}}},
+  missingKind:{token:sampleToken},
+  subscription:{kind:["oauth"],token:sampleToken},
+  account:{kind:"account",token:sampleToken},
+  key:{kind:"apiKey",token:"sk-ant-api-PRIVATE"}
+};
+await updateVault(v=>{
+  v.config.profiles={claude:Object.keys(imported).map(name=>({name}))};
+  v.credentials={claude:imported};
+});
+async function importedStatus(cmd:string[]){
+  const cli=run(cmd,["status","--json"]);
+  assert.equal(cli.code,0,cli.err);
+  assert(!cli.out.includes("PRIVATE")&&!cli.err.includes("PRIVATE"));
+  return withDashboard(cmd,async(base,cookie)=>{
+    async function read(route:string){
+      const response=await fetch(base+route,{headers:{cookie}});
+      assert.equal(response.status,200);
+      const text=await response.text();
+      assert(!text.includes("PRIVATE"));
+      return JSON.parse(text);
+    }
+    const rows=(await read("status")).services.claude;
+    const individual=[];
+    for(const name of Object.keys(imported))individual.push(await read("profiles/claude/"+name+"/status"));
+    return {cli:JSON.parse(cli.out),rows,individual};
+  });
+}
+const expectedImports=await importedStatus(reference);
+for(const rows of [expectedImports.cli.services.claude,expectedImports.rows,expectedImports.individual]){
+  assert.deepEqual(rows.map(row=>row.status),Object.keys(imported).map(name=>
+    ["missingKind","subscription","account","key"].includes(name)?"ok":"invalid"));
+}
+assert.deepEqual(await importedStatus(rust),expectedImports);
+console.log("Matched imported Claude credential types in CLI, dashboard and individual status reports");
+
+// Bun quotes a non-callable string verbatim. Rust must keep it private.
+await updateVault(v=>{
+  v.credentials.claude.wrongToken.token.startsWith=sampleToken;
+});
+const redacted=await importedStatus(rust);
+for(const rows of [redacted.cli.services.claude,redacted.rows,redacted.individual]){
+  const row=rows[Object.keys(imported).indexOf("wrongToken")];
+  assert.equal(row.status,"invalid");
+  assert.match(row.error,/startsWith' is a string/);
+}
+
 // A manager can request renewal, but the hub can still reject the grant
 // read. No provider sign-in or profile write should follow that rejection.
 const requests:string[]=[];

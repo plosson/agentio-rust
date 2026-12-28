@@ -27,12 +27,36 @@ fn kind(token: &str) -> Result<&'static str> {
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
-    let token=match c.get("token"){
-        Some(Value::String(token))=>token,
-        None | Some(Value::Null)=>return Err(Error("UNKNOWN_ERROR",format!("{} is not an object (evaluating 'token.startsWith')",js_field(c,"token")))),
-        _=>return Err(Error("UNKNOWN_ERROR",r#"token.startsWith is not a function. (In 'token.startsWith("sk-ant-oat")', 'token.startsWith' is undefined)"#.into())),
+    let token = match c.get("token") {
+        Some(Value::String(token)) => token,
+        None | Some(Value::Null) => {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                format!(
+                    "{} is not an object (evaluating 'token.startsWith')",
+                    js_field(c, "token")
+                ),
+            ));
+        }
+        Some(value) => {
+            // Never echo arbitrary credential strings in status reports.
+            let actual = match value.get("startsWith") {
+                None => "undefined".into(),
+                Some(Value::Array(_)) => "an instance of Array".into(),
+                Some(Value::Object(_)) => "an instance of Object".into(),
+                Some(Value::String(_)) => "a string".into(),
+                Some(other) => other.to_string(),
+            };
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                format!(
+                    r#"token.startsWith is not a function. (In 'token.startsWith("sk-ant-oat")', 'token.startsWith' is {actual})"#
+                ),
+            ));
+        }
     };
     kind(token)?;
+    check_interpolation(&c["kind"])?;
     Ok(Some(
         // Bun indexes the label and environment maps with the stored
         // kind. Imported one-element arrays resolve to the same JS key.
