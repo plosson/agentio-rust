@@ -588,6 +588,17 @@ async function checkValidation(){
   }
 }
 try{
+  // Text mode converts each field as it prints it. JSON preserves objects,
+  // and URI-only account output never needs to convert these fields.
+  for(const bad of [{toString:null},["nested",{toString:false}]]){
+    const base={display_name:"Listener",id:"owner",uri:"spotify:user:owner"};
+    for(const user of [{...base,display_name:bad},{...base,id:bad},{id:bad,display_name:""},
+      {...base,uri:bad},{...base,external_urls:{spotify:bad}}]){
+      for(const flags of [[],["--json"],["--uris-only"]]){
+        await check(["account",...flags],"payload:"+JSON.stringify(user));
+      }
+    }
+  }
   // Bun converts the provider code only for 403 and 404. The displayed
   // message is converted later, after the Premium and device checks.
   for(const bad of [{toString:null},["nested",{toString:false}]]){

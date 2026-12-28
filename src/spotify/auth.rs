@@ -161,7 +161,8 @@ fn refresh_at(
     {
         return Ok(None);
     }
-    if expiry(c).is_ok_and(|end| SignIn::at(end, Utc::now().timestamp_millis()) == SignIn::Expired)
+    if parsed_expiry(c)?
+        .is_some_and(|end| SignIn::at(end, Utc::now().timestamp_millis()) == SignIn::Expired)
     {
         return Err(expired());
     }
@@ -266,6 +267,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     if next["scopes"].as_array().is_some_and(Vec::is_empty) {
         next.as_object_mut().unwrap().remove("scopes");
     }
+    check_interpolation(&next["displayName"])?;
     eprintln!("  Done ({})", js_field(&next, "displayName"));
     // The new /me response owns both identity fields. An omitted field
     // must not be inherited from the previously authorized account.
@@ -295,6 +297,8 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     }
 
     let c = signin(&id, a.has("read-only"), a.has("no-browser"), true)?;
+    check_interpolation(&c["displayName"])?;
+    check_interpolation(&c["userId"])?;
     let info = format!(
         "Account: {} ({})\nSign-in expires: {}\nTest with: agentio spotify account",
         js_field(&c, "displayName"),
@@ -342,21 +346,26 @@ impl SignIn {
 fn invalid_date() -> Error {
     Error("UNKNOWN_ERROR", "Invalid Date".into())
 }
+// Date.parse first converts its input to text. A failed conversion throws
+// immediately, while an unparseable date fails only when formatted as ISO.
+fn parsed_expiry(c: &Value) -> Result<Option<Expiry>> {
+    check_interpolation(&c["authorizedAt"])?;
+    Ok(dates::date_millis(&js_field(c, "authorizedAt"))
+        .map(|ms| Expiry(ms + 182 * DAY_MS)))
+}
 pub(crate) fn expiry(c: &Value) -> Result<Expiry> {
-    dates::date_millis(&js_field(c, "authorizedAt"))
-        .map(|ms| Expiry(ms + 182 * DAY_MS))
-        .ok_or_else(invalid_date)
+    parsed_expiry(c)?.ok_or_else(invalid_date)
 }
 pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     validate_with(&Api::new(c), c).map(|name| Some(Value::String(name)))
 }
 
 pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
-    let end = expiry(c);
+    let end = parsed_expiry(c)?;
     // An invalid timestamp is only formatted after /me succeeds. Provider
     // failures take precedence, while known expired logins skip /me.
     let now = Utc::now().timestamp_millis();
-    if let Ok(expires) = &end
+    if let Some(expires) = &end
         && SignIn::at(*expires, now) == SignIn::Expired
     {
         return Err(Error(
@@ -373,11 +382,15 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
         api,
         &[("id", Shape::Display), ("display_name", Shape::Display)],
     )?;
-    let expires = end?;
+    let expires = end.ok_or_else(invalid_date)?;
     let label = expires.iso()?;
-    let mut name = display_name(&v)
-        .map(js_label)
-        .unwrap_or_else(|| "undefined".into());
+    let mut name = match display_name(&v) {
+        Some(value) => {
+            check_interpolation(value)?;
+            js_label(value)
+        }
+        None => "undefined".into(),
+    };
     if SignIn::at(expires, now) == SignIn::Warning {
         name.push_str(&format!(" ⚠ sign-in expires {label}"))
     }

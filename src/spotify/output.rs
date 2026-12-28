@@ -205,6 +205,7 @@ pub(super) fn account(v: &Value, mut emit: impl FnMut(String)) -> Result<()> {
         ("url", "URL:          "),
     ] {
         if key != "url" || js_truthy(&v[key]) {
+            check_interpolation(&v[key])?;
             emit(format!("{prefix}{}", js_field(v, key)))
         }
     }
@@ -213,6 +214,7 @@ pub(super) fn account(v: &Value, mut emit: impl FnMut(String)) -> Result<()> {
     let scopes = scopes.as_array().ok_or_else(|| Error("UNKNOWN_ERROR",
         r#"credentials.scopes.join is not a function. (In 'credentials.scopes.join(" ")', 'credentials.scopes.join' is undefined)"#.into()
     ))?;
+    check_interpolation(&v["scopes"])?;
     emit(format!("Scopes:       {}", js_join(scopes, " ")));
     emit(format!("Authorized:   {}", js_field(v, "authorizedAt")));
     emit(format!(

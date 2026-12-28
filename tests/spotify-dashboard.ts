@@ -10,13 +10,13 @@ assert.deepEqual(Object.keys(networkInterfaces()),["lo"]);
 const home=mkdtempSync("/tmp/spotify-dashboard-"),vault=home+"/vault.enc",phrase="disposable dashboard fixture";
 const now=Date.now(),day=86400000;
 const names=["fresh","soon","inSevenMinutes","missing","stale","retry","twice","denied",
-  "rejected","warning","expired","expiredStale","badDate","noRefresh","unavailable","noLifetime"];
+  "rejected","warning","expired","expiredStale","badDate","badName","badId","unusedId","badStamp","badStampStale","noRefresh","unavailable","noLifetime"];
 const grants=Object.fromEntries(names.map(name=>[name,{
   clientId:name,readOnly:true,extra:"preserved",scopes:["previous"],userId:"previous",
-  authorizedAt:name==="badDate"?"invalid":new Date(now-day*(name==="warning"?175:name.startsWith("expired")?190:1)).toISOString(),
+  authorizedAt:name.startsWith("badStamp")?{toString:null}:name==="badDate"?"invalid":new Date(now-day*(name==="warning"?175:name.startsWith("expired")?190:1)).toISOString(),
   accessToken:"private-"+name+"-0",refreshToken:name==="noRefresh"?undefined:"rotate-"+name+"-0",
   expiryDate:name==="missing"?undefined:name==="soon"?now+120000:name==="inSevenMinutes"?now+420000:
-    ["stale","twice","denied","expiredStale","noLifetime"].includes(name)?1:now+3600000
+    ["stale","twice","denied","expiredStale","badStampStale","noLifetime"].includes(name)?1:now+3600000
 }]));
 const profiles=names.map(name=>({name,readOnly:true,description:"Account "+name}));
 const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:profiles}},credentials:{spotify:grants}}),phrase);
@@ -46,6 +46,8 @@ const provider=Bun.serve({...listener,async fetch(req){
   if(name==="unavailable")return Response.json({error:{message:"Try again"}},{status:503});
   if(name==="rejected"||name==="noRefresh"||(name==="retry"&&version==="0")||(name==="twice"&&version==="1"))
     return Response.json({error:{message:"Grant refused"}},{status:401});
+  if(name==="badName")return Response.json({id:name,display_name:{toString:null}});
+  if(name==="badId"||name==="unusedId")return Response.json({id:["owner",{toString:false}],display_name:name==="unusedId"?"Listener":""});
   return Response.json({id:name,display_name:"Listener "+name});
 }});
 async function exercise(native:boolean){
@@ -67,7 +69,7 @@ async function exercise(native:boolean){
       assert.deepEqual(data.config.profiles.spotify,profiles);
       const saved=data.credentials.spotify;
       for(const name of names){
-        assert.equal(saved[name].authorizedAt,grants[name].authorizedAt);
+        assert.deepEqual(saved[name].authorizedAt,grants[name].authorizedAt);
         if(name==="noLifetime")assert.equal(saved[name].expiryDate,null);
         else if(saved[name].accessToken!==grants[name].accessToken){
           assert(saved[name].expiryDate>=now+3600000&&saved[name].expiryDate<=Date.now()+3600000);
@@ -81,6 +83,11 @@ async function exercise(native:boolean){
     assert.equal(readFileSync(vault,"utf8"),seed);
     const checked=await report("status"),first=await snapshot(),requests=calls.splice(0);
     assert.equal(checked.services.spotify.length,names.length);
+    assert(!requests.some(call=>call.includes("badStamp")));
+    for(const name of ["badName","badId"]){
+      assert.equal(checked.services.spotify.find(row=>row.profile===name).error,"No default value");
+    }
+    assert.equal(checked.services.spotify.find(row=>row.profile==="unusedId").info,"Listener");
     assert.match(checked.services.spotify.find(row=>row.profile==="warning").info,/sign-in expires/);
     for(const name of ["fresh","inSevenMinutes","warning","denied","rejected","expired","expiredStale","noRefresh"]){
       assert.deepEqual(first[name],JSON.parse(JSON.stringify(grants[name])),name);

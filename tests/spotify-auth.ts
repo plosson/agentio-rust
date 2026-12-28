@@ -104,6 +104,8 @@ const provider=Bun.serve({...listener,async fetch(req){
   }
   if(scenario==="split-link")return Response.json({id:"owner",display_name:"Demo",uri:"spotify:user:\ud800",external_urls:{spotify:"https://site.test/\udfff"}});
   if(scenario==="only-name")return Response.json({display_name:"New account"});
+  if(scenario==="bad-label")return Response.json({id:"owner",display_name:{toString:null}});
+  if(scenario==="bad-owner")return Response.json({id:["owner",{toString:false}],display_name:"Demo"});
   if(scenario==="numeric-name")return Response.json({id:"owner",display_name:42});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
 }});
@@ -333,6 +335,9 @@ try{
     assert.notEqual(failure.status,0);
     assert.match(failure.err,/Invalid JSON response/);
   }
+  accountSeed=await seed({...legacy,accessToken:access,expiryDate:Date.now()+86400000,scopes:["read",[{toString:null}]]});
+  await compare(["spotify","account"],"stored-scopes",false,"");
+  await compare(account,"stored-scopes",true,"");
   for(const scopes of [undefined,null,"read write",{},["read",null,false,123,["a","b"],{}],["a\0d800","b\0!",{"\0dfff":"\0d800"}]]){
     accountSeed=await seed({...legacy,accessToken:access,expiryDate:Date.now()+86400000,scopes});
     const mode=Array.isArray(scopes)&&scopes[0]==="a\0d800"?"split-link":"stored-scopes";
@@ -345,6 +350,9 @@ try{
   for(const mode of ["cut:200","cut:400","cut:200:chunked"]){
     for(const args of [add,renew,account])await compare(args,mode,false,args===account?"":code+"\n");
   }
+  await compare(add,"bad-label",false);
+  await compare(add,"bad-owner",false);
+  await compare(renew,"bad-label",false);
   for(const mode of ["missing-identity","null-id","number-id","only-name"]){
     await compare(add,mode,false);
     await compare([...add,"--profile","demo"],mode,true);
