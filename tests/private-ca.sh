@@ -45,6 +45,7 @@ elif [ "${1:-}" = slack ]; then
     exit
 elif [ "${1:-}" = dropbox ]; then
     bun tests/dropbox-transfers.ts --https
+    bun tests/dropbox-bulk-renewal.ts --https
     exit
 fi
 if [ "$#" -gt 0 ]; then

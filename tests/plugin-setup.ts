@@ -340,9 +340,9 @@ exit 12
  const many={...pick,choices:[...choices,...Array.from({length:10},(_,i)=>({label:"Color "+i,value:"c"+i})),{label:"Émeraude",value:"green"}]};
  await interactive("typed",many,"2. Red","Ém\r","green");
  await interactive("number",many,"2. Red","11\r","c8");
- await interactive("hidden",{label:"Private",kind:"secret"},"Private: ","fixture-hidden-value\r","fixture-hidden-value");
- await interactive("unicode",{label:"Private",kind:"secret"},"Private: ","fixture-hidden-🌿\x7fvalue\r","fixture-hidden-value");
- await interactive("middle",{label:"Private",kind:"secret"},"Private: ","fixture-hidden-valuXe\x1b[D\x1b[D\x1b[3~\r","fixture-hidden-value");
+ await interactive("hidden",{label:"Private",kind:"secret"},"Private ","fixture-hidden-value\r","fixture-hidden-value");
+ await interactive("unicode",{label:"Private",kind:"secret"},"Private ","fixture-hidden-🌿\x7fvalue\r","fixture-hidden-value");
+ await interactive("middle",{label:"Private",kind:"secret"},"Private ","fixture-hidden-valuXe\x1b[D\x1b[D\x1b[3~\r","fixture-hidden-value");
  console.log("Concurrent profile creation, terminal choice defaults, arrow selection and hidden input passed");
 
  console.log("Matched "+count+" setup and renewal cases, saved credentials and metadata");

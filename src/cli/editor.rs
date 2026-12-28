@@ -542,7 +542,7 @@ fn malformed_character_leaves_the_following_key_available() {
 /// to stdout and must never include the actual answer.
 pub(crate) fn setup_password(label: &str) -> Result<String> {
     if io::stdin().is_terminal() {
-        password(&format!("? {label}: "))
+        password(&format!("? {label} "))
     } else {
         validated(label, Feedback::PipedMask, None, |_| Ok(()))
     }
