@@ -346,15 +346,70 @@ fn playlist_id(api: &Api, doc: &mut JsonDocument, input: &str) -> Result<Value> 
         }
     }
 }
+// Spotify normally returns one boolean per URI. Bun spreads the response
+// into a single list across batches, then checks each element for truthiness.
+// Read raw array elements so nested objects and overflowing numbers do not
+// need to round-trip through a JSON output formatter.
+fn membership(raw: &str, remaining: usize) -> serde_json::Result<Value> {
+    use serde::de::{Deserializer, SeqAccess, Visitor};
+    use serde_json::value::RawValue;
+
+    struct Flags(usize);
+    impl<'de> Visitor<'de> for Flags {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of Spotify membership flags")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Value, S::Error> {
+            let mut flags = Vec::new();
+            while let Some(item) = seq.next_element::<&RawValue>()? {
+                if flags.len() < self.0 {
+                    let truthy = match item.get() {
+                        "null" | "false" | "\"\"" => false,
+                        "true" => true,
+                        number if matches!(number.as_bytes()[0], b'-' | b'0'..=b'9') => {
+                            number.parse::<f64>().is_ok_and(|n| n != 0.)
+                        }
+                        _ => true,
+                    };
+                    flags.push(Value::Bool(truthy));
+                }
+            }
+            Ok(Value::Array(flags))
+        }
+    }
+
+    if raw
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .starts_with('[')
+    {
+        let mut decoder = serde_json::Deserializer::from_str(raw);
+        let flags = decoder.deserialize_seq(Flags(remaining))?;
+        decoder.end()?;
+        return Ok(flags);
+    }
+    // A string is also iterable, one entry per Unicode code point.
+    let other: &RawValue = serde_json::from_str(raw)?;
+    match other.get() {
+        "null" => Ok(Value::Null),
+        text if text.starts_with('"') => JsonDocument::for_display(text),
+        _ => Ok(Value::Bool(false)), // non-iterable
+    }
+}
+
 fn library_change(api: &Api, op: &str, uris: &[String]) -> Result<()> {
     let mut flags = Vec::new();
     for chunk in uris.chunks(40) {
         let params = [("uris", chunk.join(","))];
         if op == "contains" {
-            let v = api.get(&query("/me/library/contains", &params))?;
-            match v {
+            let path = query("/me/library/contains", &params);
+            let remaining = uris.len() - flags.len();
+            let reply = api.send("GET", &path, None, |_, raw| membership(raw, remaining))?;
+            match Api::nonempty("GET", &path, reply)? {
                 Value::Array(a) => flags.extend(a.iter().map(js_truthy)),
-                Value::String(s) => flags.extend(s.chars().map(|_| true)),
+                Value::String(s) => flags.extend(s.chars().take(remaining).map(|_| true)),
                 _ => {
                     return Err(Error(
                         "UNKNOWN_ERROR",

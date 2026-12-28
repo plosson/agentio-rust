@@ -129,6 +129,7 @@ impl Api<'_> {
         Ok(doc)
     }
 
+    #[cfg(test)]
     fn get(&self, path: &str) -> Result<Value> {
         Self::nonempty("GET", path, self.call("GET", path, Value::Null)?)
     }

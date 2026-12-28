@@ -106,6 +106,10 @@ export async function compareSpotifyProfiles(origin:string,calls:any[],https:boo
         setMode("diagnostic:"+JSON.stringify({status,body:{error}}));
         for(const flags of [[],["--json"]])await check(["account",...flags],"reader","diagnostic");
       }
+      for(const flags of ['[1e400,1e-400]','["\\ud800",false]', '[{"extra":'+"[".repeat(540)+"0"+"]".repeat(540)+'},null]']){
+        setMode("json:"+flags);
+        await check(["library","contains",song,episode],"reader","read");
+      }
       setMode("");
       for(const row of reads){
         await check(row,"reader","read");

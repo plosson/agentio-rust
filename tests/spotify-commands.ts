@@ -384,6 +384,18 @@ const broken=await interruptedProvider(async req=>{
   const u=new URL(req.url);
   const path=u.pathname;
   calls.push({path,method:req.method,query:u.search,body:await req.text(),auth:req.headers.get("authorization")});
+  if(mode.startsWith("batch-wire:")){
+    if(path==="/v1/playlists/mix")return {status:200,data:playlist,complete:true};
+    const part=calls.filter(r=>r.path===path).length;
+    const data=path.endsWith("/contains")?Array(40).fill(true):{snapshot_id:"s"+part};
+    if(part===2){
+      if(mode==="batch-wire:closed")return null;
+      if(mode==="batch-wire:retry")return {status:429,data:{error:"busy"},retryAfter:[0],complete:true};
+      if(mode==="batch-wire:quota")return {status:429,data:{error:"QUOTA_EXCEEDED"},complete:true};
+      return {status:mode==="batch-wire:cut429"?429:200,data,chunked:mode==="batch-wire:chunked"};
+    }
+    return {status:200,data,complete:true};
+  }
   if(mode==="retry-headers"){
     retryTimes.push(performance.now());
     return calls.length===1
@@ -399,7 +411,7 @@ const broken=await interruptedProvider(async req=>{
   const status=Number(mode.split(":")[1]||200);
   return {status,data:status===200?{id:"owner",snapshot_id:"changed"}:{error:{message:"incomplete"}},chunked:mode.endsWith(":chunked")};
 });
-const origin=()=>mode==="retry-headers"||mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+const origin=()=>mode.startsWith("batch-wire:")||mode==="retry-headers"||mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
 if(process.argv.includes("--profiles")){
   const {compareSpotifyProfiles}=await import("./spotify-profiles");
   try{
@@ -507,6 +519,21 @@ async function check(argv:string[],scenario="",input="",ro=false){
     if(scenario==="cover-cross")assert.equal(requests.at(-1).path,"/art-raw");
     if(scenario==="move-loop")assert.equal(requests.length,127);
     if(scenario==="move-retry")assert.equal(requests.length,4);
+    if(scenario.startsWith("batch-wire:")){
+      const batches=requests.filter(r=>r.path!=="/v1/playlists/mix");
+      if(scenario==="batch-wire:retry"){
+        assert.equal(batches.length,4);
+        assert.deepEqual(batches[1],batches[2]);
+        if(argv[0]==="playlist"&&argv[1]==="remove"){
+          assert.equal(JSON.parse(batches[1].body).snapshot_id,"s1");
+          assert.equal(JSON.parse(batches[3].body).snapshot_id,"s3");
+        }
+      }else{
+        assert.equal(batches.length,2);
+        assert.equal(actual,"");
+        assert.match(diagnostics,scenario==="batch-wire:quota"?/QUOTA_EXCEEDED/:/ECONNRESET/);
+      }
+    }
     if(scenario.startsWith("batch:")){
       assert.equal(requests.length,["batch:success","batch:deep","batch:large"].includes(scenario)?4:3);
       if(argv[1]==="remove"){
@@ -577,7 +604,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
 const malformedJson=[
   "\ufeff", " ", "\n",
   String.raw`{"id":"\u12G4"}`,String.raw`{"id":"\u123`,String.raw`{"id":"\u12💬"}`,
-  '{"id":1.}', '{"id":1e+}', '{"id":01}', '[1e', '{}<!--', '\u00a0<html>', '502 Bad Gateway'
+  '{"id":1.}', '{"id":1e+}', '{"id":01}', '[1e', '[true,false,]', '[true]!', '{}<!--', '\u00a0<html>', '502 Bad Gateway'
 ].map(raw=>"json:"+raw).concat("reset-json","named-json");
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
@@ -605,6 +632,22 @@ async function checkValidation(){
   }
 }
 try{
+  // Stop at the failed batch. Only a complete, retryable 429 can
+  // repeat a write, and the next batch must use the acknowledged snapshot.
+  const songs=Array.from({length:201},(_,i)=>"spotify:track:batch"+i);
+  for(const failure of ["closed","short","chunked","cut429","quota","retry"]){
+    for(const op of ["add","remove","replace"]){
+      const flags=op==="replace"?["--yes"]:op==="add"?["--position","8"]:["--snapshot","s0"];
+      await check(["playlist",op,"spotify:playlist:mix",...songs,...flags],"batch-wire:"+failure);
+    }
+    for(const op of ["contains","save","remove"])
+      await check(["library",op,...songs.slice(0,81)],"batch-wire:"+failure);
+  }
+  for(const raw of [
+    '[1e400,-1e400,1e-400,0]', '["\\ud800",false,true,""]', '"\\udfff🌱"',
+    '[true,{"extra":'+"[".repeat(540)+"0"+"]".repeat(540)+'},false,null]',
+    '[[],{},null,"no"]','[false,"\\u0000d800",true,0]'
+  ])await check(["library","contains",...songs.slice(0,4)],"json:"+raw);
   // Text mode converts each field as it prints it. JSON preserves objects,
   // and URI-only account output never needs to convert these fields.
   for(const bad of [{toString:null},["nested",{toString:false}]]){
@@ -796,6 +839,7 @@ try{
   await checkValidation();
   for(const mode of malformedJson){
     await check(["account","--json"],mode);
+    await check(["library","contains","spotify:track:song"],mode);
     await check(["player","pause"],mode);
   }
   for(const flags of [[],["--json"],["--uris-only"]]){
