@@ -633,6 +633,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 
 - Rust rejects HTTPS redirects to plain HTTP. In the Revolut receipt fixture, Bun followed this downgrade. Use HTTPS for the entire download chain.
 - At the `vault reset` prompt, Rust requires exactly `y` or `yes` (case-insensitive) to confirm deletion. Bun also accepts longer answers beginning with `y`. Press Ctrl+C to cancel.
+- When a stored MCP service is present at daemon startup, the pinned Bun hub includes its command and display name in public MCP instructions, even while locked. Rust keeps both names private. The owner can see the service in the unlocked dashboard.
 - The dashboard and connection guide point to the Rust installer. Picsi requires manual token entry. When piping a secret into a multi-step setup, supply later answers with flags where available. Extra lines pasted with a secret are discarded.
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
 - If an imported Claude token is an object with a string in its `startsWith` field, Rust reports the field type in the CLI and dashboard. Bun prints the string, which may contain a credential.
