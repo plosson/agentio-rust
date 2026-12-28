@@ -6,9 +6,9 @@ The [Docker coverage report](docs/service-coverage.md) records at least one succ
 
 ## Install on Linux
 
-**If you use v3.61.1, press Ctrl+C to cancel `agentio vault reset`.** Pressing Tab selects Yes. In that version, undo (`Ctrl+_`) leaves Yes selected, so pressing Enter can still delete your vault. The 3.61.2 source restores the default No on undo.
+**If you use v3.61.1, press Ctrl+C to cancel `agentio vault reset`.** Pressing Tab selects Yes. In that version, undo (`Ctrl+_`) leaves Yes selected, so pressing Enter can still delete your vault. Version 3.61.2 restores the default No on undo.
 
-The published **v3.61.1** downloads work on Debian 13. Both architectures fail to start on Debian 12 because the binaries require newer glibc symbols. On Debian 12, use the [source installation](#source-installation) or build the Docker `daemon` target from this checkout.
+[Download v3.61.2](https://github.com/plosson/agentio-rust/releases/tag/v3.61.2) for Linux x64 or ARM64. Both builds run on Debian 12 and 13. If v3.61.1 cannot start on Debian 12, use the [manual downloads](#manual-linux-downloads) and extract the new pair into a separate directory.
 
 On Linux x64 and ARM64 with glibc and OpenSSL 3, the [installer](scripts/install.sh) downloads the CLI and the WhatsApp session worker from the latest public GitHub release. It checks both SHA-256 digests and verifies that the two versions match before installing either program. The checksums come from the same release as the binaries.
 
@@ -23,7 +23,7 @@ The installer requires curl, awk and GNU coreutils. It leaves existing files and
 
 ### Manual Linux downloads
 
-Download the archive and matching checksum file from [GitHub Releases](https://github.com/plosson/agentio-rust/releases/latest). Choose `x64` for x86-64 or `arm64` for AArch64. The binaries are tested on Debian 13 with glibc and OpenSSL 3.
+Download the archive and matching checksum file from [GitHub Releases](https://github.com/plosson/agentio-rust/releases/latest). Choose `x64` for x86-64 or `arm64` for AArch64.
 
 In the download directory, set `arch` to match your CPU and run
 
