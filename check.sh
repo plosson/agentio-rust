@@ -75,6 +75,7 @@ docker run --network none --rm --add-host api.dropboxapi.com:127.0.0.1 --add-hos
 )
 run_dev bun tests/ask-setup.ts
 run_dev bun tests/native-prompts.ts
+run_dev bun tests/terminal-profiles.ts
 run_dev bun tests/ask-tools.ts
 run_dev bun tests/claude.ts
 run_dev bun tests/migration.ts

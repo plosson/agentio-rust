@@ -137,6 +137,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 | Falco, Higgsfield, Jev, Picsi, Revolut and Slack | [Falco](../tests/falco-auth.ts), [Higgsfield](../tests/higgsfield.ts), [Jev](../tests/jev.ts), [Picsi](../tests/picsi.ts), [Revolut](../tests/revolut-cli.ts), [Slack](../tests/slack.ts) |
 | Secrets, SQL and WhatsApp | [Secrets profiles](../tests/profiles.ts), [SQL setup](../tests/sql-setup.ts), [Simulated WhatsApp pairing](../tests/sessions.sh) |
 
+[Terminal profile setup](../tests/terminal-profiles.ts) runs both `<service> profile add` and `profile add <service>` without setup flags for Discourse, Memory, MeTube and Notes. Each CLI creates a disposable encrypted vault. Both clients read each vault and check the profiles against loopback servers. The test compares stored settings, credentials, provider requests and status reports. It also checks that Ctrl+C at a masked prompt leaves existing vault bytes unchanged and makes no provider request.
+
 ### Client and hub comparisons
 
 The service suites below cover the 33 built-in services that use profiles. The catalog contains 402 commands for these services. The other three commands read RSS feeds directly. These suites use different fixtures and run independently. Some commands intentionally fail on a hub, including GitHub installation, which needs a local vault.
