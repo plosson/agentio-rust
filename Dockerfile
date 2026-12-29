@@ -141,6 +141,12 @@ RUN --mount=type=bind,from=packages,target=/packages \
     cp "/packages/agentio-session-linux-$arch" target/release/agentio-session
 CMD ["sh", "-ec", "bun tests/help.ts && bun tests/catalog-cli.ts && bun tests/registry.ts && bun tests/dispatch.ts && bun tests/dispatch.ts --hub && bun tests/dispatch.ts --named && bun tests/dispatch.ts --local-named"]
 
+FROM packaged-catalog AS packaged-profiles
+COPY tests/migration.ts tests/profile-list.ts tests/builtin-profile-edits.ts tests/builtin-hub-profiles.ts tests/
+COPY tests/admin-details.ts tests/dashboard-builtins.ts tests/with-dashboard.ts tests/
+COPY tests/builtin-renewal.ts tests/builtin-status.ts tests/offline-status.ts tests/
+CMD ["sh", "-ec", "for suite in migration profile-list builtin-profile-edits builtin-hub-profiles dashboard-builtins builtin-status offline-status builtin-renewal; do bun tests/$suite.ts; done"]
+
 # Compare the exported executable with the pinned Bun CLI at the normal
 # GitHub URLs. The test runner maps both hosts to a disposable TLS server.
 FROM reference AS packaged-signin

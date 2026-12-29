@@ -113,6 +113,8 @@ sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3
 sh tests/packaged-catalog.sh linux/amd64 dist/3.61.3
 ```
 
+Append `--profiles` to either catalog command to run the profile suite separately. It checks first-run migration, local and remote edits, dashboard requests, account status and renewal with missing credentials. Both clients connect to both daemon versions using temporary vaults.
+
 To check a clean installation and rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. Include the CLI, worker, archive and checksum manifest for each requested architecture. Docker needs support for that architecture. The clean installation check runs on Debian 12 and compares both archived executables byte for byte with the standalone downloads before exercising the daemon and worker.
 
 ```sh
