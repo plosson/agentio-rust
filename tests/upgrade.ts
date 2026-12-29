@@ -109,7 +109,8 @@ const assets=names.map(bin=>{
 const requests:string[]=[];
 const timestamps:string[]=[];
 const memoryToken="disposable-upgrade-token";
-let corruptWorker=false;
+const manifest="SHA256SUMS-"+platform;
+let corruptWorker=false,rateLimited=false;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
   if(path.startsWith("/memory/")){
@@ -124,7 +125,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   requests.push(path);
   if(path===prefix+"/latest")return Response.redirect("https:/"+prefix+"/tag/"+tag,302);
-  if(path==="/api.github.com/repos/"+repo+"/tags/"+tag)return Response.json({tag_name:tag,assets});
+  if(path==="/api.github.com/repos/"+repo+"/tags/"+tag){
+    if(rateLimited)return new Response(null,{status:403,headers:{"x-ratelimit-remaining":"0"}});
+    return Response.json({tag_name:tag,assets});
+  }
+  if(path===download+manifest)return new Response(Bun.file("/dist/"+manifest));
   const file=assets.find(a=>path===download+a.name);
   if(corruptWorker&&file===assets[1])return new Response("damaged worker");
   return file?new Response(Bun.file("/dist/"+file.name)):new Response(null,{status:404});
@@ -174,23 +179,35 @@ try{
   assert.deepEqual(requests,[prefix+"/latest"]);
   assert.deepEqual(snapshot(),original);
   const downloadRequests=[prefix+"/latest","/api.github.com/repos/"+repo+"/tags/"+tag,...assets.map(a=>download+a.name)];
-  requests.length=0;
-  corruptWorker=true;
-  await update("--yes");
-  assert.deepEqual(requests,downloadRequests);
-  assert.deepEqual(snapshot(),original);
-  assert(!readdirSync(home).some(file=>file.startsWith(".agentio-update-")));
-  requests.length=0;
-  corruptWorker=false;
-  assert((await update("--yes")).includes("Successfully updated to version "+version));
-  assert.deepEqual(requests,downloadRequests);
-  assert.deepEqual(snapshot().slice(2),original.slice(2));
-  for(const name of names){
-    const path=home+"/"+name;
-    assert(readFileSync(path).equals(readFileSync("/dist/"+name+"-"+platform)));
-    const probe=Bun.spawnSync([path,"--version"],{env,stdin:"ignore",timeout:10000});
-    assert.equal(probe.exitCode,0);
-    assert.equal(probe.stdout.toString().trim(),version);
+  // The published 3.61.1 updater predates the checksum manifest fallback.
+  // Restore both old executables before exercising the second download path.
+  for(const limited of published&&old!=="3.61.1"?[false,true]:[false]){
+    rateLimited=limited;
+    const expected=downloadRequests.slice();
+    if(limited){
+      for(const name of names)copyFileSync(published!+"/"+name,home+"/"+name);
+      assert.deepEqual(snapshot(),original);
+      expected.splice(2,0,download+manifest);
+    }
+    requests.length=0;
+    corruptWorker=true;
+    await update("--yes");
+    assert.deepEqual(requests,expected);
+    assert.deepEqual(snapshot(),original);
+    assert(!readdirSync(home).some(file=>file.startsWith(".agentio-update-")));
+    requests.length=0;
+    corruptWorker=false;
+    assert((await update("--yes")).includes("Successfully updated to version "+version));
+    assert.deepEqual(requests,expected);
+    assert.deepEqual(snapshot().slice(2),original.slice(2));
+    for(const name of names){
+      const path=home+"/"+name;
+      assert(readFileSync(path).equals(readFileSync("/dist/"+name+"-"+platform)));
+      const probe=Bun.spawnSync([path,"--version"],{env,stdin:"ignore",timeout:10000});
+      assert.equal(probe.exitCode,0);
+      assert.equal(probe.stdout.toString().trim(),version);
+    }
+    if(limited)console.log("Verified rate-limited upgrade and damaged worker rejection using "+manifest);
   }
   if(published){
     const installed=snapshot();

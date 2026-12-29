@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "agentio"
-version = "3.61.2"
+version = "3.61.3"
 dependencies = [
  "aes-gcm 0.10.3",
  "agentio-collation",

@@ -1,6 +1,6 @@
 # Agentio in Rust
 
-Rust 3.61.2 is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
+The Rust 3.61.3 release candidate is a port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
 The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. The 405-command total combines several revisions and uses simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
@@ -109,11 +109,11 @@ docker image rm agentio-upgrade-test
 To check a clean installation and rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. Include the CLI, worker, archive and checksum manifest for each requested architecture. Docker needs support for that architecture. The clean installation check runs on Debian 12 and compares both archived executables byte for byte with the standalone downloads before exercising the daemon and worker.
 
 ```sh
-sh tests/packaged-upgrade.sh linux/arm64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1cb2b48f619c30
-sh tests/packaged-upgrade.sh linux/amd64 dist/3.61.2 91c344dce92763cd7b3fd7eaba1cb2b48f619c30
+sh tests/packaged-upgrade.sh linux/arm64 dist/3.61.3 6d45ba0a33be45c304738d259e0b49cdf8ab7414
+sh tests/packaged-upgrade.sh linux/amd64 dist/3.61.3 6d45ba0a33be45c304738d259e0b49cdf8ab7414
 ```
 
-The image build downloads and verifies the previous release and compiles that commit’s updater with its loopback test endpoint. Docker reuses the release build’s dependency cache. Cargo checks the previous lockfile and recompiles dependencies when versions or features differ. Inside an offline container, the published CLI and worker create a disposable encrypted vault and offline WhatsApp databases. The test checks that a damaged worker download leaves both programs and the saved files unchanged. It then installs the candidate pair and verifies the exact executable bytes. In a terminal it selects Yes at the reset prompt, undoes the choice and presses Enter. It checks that reset was canceled, compares the vault, pointer and databases byte for byte, and reopens the existing data.
+The image build downloads and verifies the previous release and compiles that commit’s updater with its loopback test endpoint. Docker reuses the release build’s dependency cache. Cargo checks the previous lockfile and recompiles dependencies when versions or features differ. Inside an offline container, the published CLI and worker create a disposable encrypted vault and offline WhatsApp databases. The test checks that a damaged worker download leaves both programs and the saved files unchanged. It then installs the candidate pair and verifies the exact executable bytes. Starting with the v3.61.2 updater, the test repeats both downloads with a simulated GitHub API rate limit so the updater must use the exported checksum manifest. In a terminal it selects Yes at the reset prompt, undoes the choice and presses Enter. It checks that reset was canceled, compares the vault, pointer and databases byte for byte, and reopens the existing data.
 
 The published CLI also saves a Memory profile against a loopback server. After the upgrade, the new CLI uses the stored profile to send timestamps with colon-separated milliseconds and decimal fractions. The test checks the UTC values received by the server. It never contacts a phone or a live provider.
 

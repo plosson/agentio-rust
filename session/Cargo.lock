@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agentio-session"
-version = "3.61.2"
+version = "3.61.3"
 dependencies = [
  "agentio-collation",
  "async-trait",
