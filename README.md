@@ -2,7 +2,7 @@
 
 The Rust 3.61.3 release candidate is a port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
-The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. The 405-command total combines several revisions and uses simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
+The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. All 405 commands passed on the same Linux ARM64 candidate using simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
 ## Install on Linux
 
@@ -114,6 +114,8 @@ sh tests/packaged-catalog.sh linux/amd64 dist/3.61.3
 ```
 
 Append `--profiles` to either catalog command to run the profile suite separately. It checks first-run migration, local and remote edits, dashboard requests, account status and renewal with missing credentials. Both clients connect to both daemon versions using temporary vaults.
+
+Use `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --services` for the 155 commands exercised through local services, helper programs and session fixtures. The test runner checks successful invocations against the catalog and records only command names.
 
 Use `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --providers` for the [250-command HTTPS suite](docs/service-coverage.md#packaged-cli-over-https). It runs the exported CLI and the pinned Bun client against local providers inside Docker. Chromium prints synthetic Gmail messages to PDF. Each container has its own temporary certificate authority and no external network.
 

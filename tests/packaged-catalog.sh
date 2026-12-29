@@ -10,6 +10,9 @@ target=packaged-catalog
 if [ "${1:-}" = --profiles ]; then
     target=packaged-profiles
     shift
+elif [ "${1:-}" = --services ]; then
+    target=packaged-services
+    shift
 elif [ "${1:-}" = --providers ]; then
     target=packaged-providers
     shift

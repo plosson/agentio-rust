@@ -137,7 +137,8 @@ async function compare(args:string[],scenario=""){
     return {code,out,err,calls:calls.slice(),timedOut,saved};
   }
   const expected=await run(["bun","../src/index.ts"]),actual=await run(["./target/release/agentio"]);
-  if(args[1]==="delete" || (args[1]==="canvas" && args[2]==="versions" && args[3]!=="get")){
+  if(args[1]==="delete" || (args[1]==="versions" && args[2]==="list" && scenario==="history-ok") ||
+    (args[1]==="canvas" && args[2]==="versions" && args[3]!=="get")){
     assert.equal(expected.code,0,expected.err);
     const operation=args[1]==="delete"
       ? ["DELETE","/api/artifacts/art_a?confirm=true"]
@@ -170,7 +171,7 @@ try{
     for(const shape of ["missing","people","domains","person","domain"])await compare(["kite","share","show","art_a",...flags],"social-"+shape);
     for(const shape of ["threads","comment","comments","empty","deleted"])await compare(["kite","comments","list","art_a",...flags],"social-"+shape);
     for(const shape of ["viewer","recent"])await compare(["kite","views","art_a",...flags],"social-"+shape);
-    for(const args of [["versions","art_a"],["versions","get","art_a","1"],["views"],["views","art_a"],["canvas","versions","get","art_a","1"],["canvas","restore","art_a","1"]]){
+    for(const args of [["versions","art_a"],["versions","list","art_a"],["versions","get","art_a","1"],["views"],["views","art_a"],["canvas","versions","get","art_a","1"],["canvas","restore","art_a","1"]]){
       for(const scenario of ["history-ok","history-old","history-absent","history-missing"])await compare(["kite",...args,...flags],scenario);
     }
     for(const args of [["views","art_a"],["versions","art_a"],["canvas","versions","get","art_a","1"]])await compare(["kite",...args,...flags],"history-bad");

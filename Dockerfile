@@ -141,6 +141,11 @@ RUN --mount=type=bind,from=packages,target=/packages \
     cp "/packages/agentio-session-linux-$arch" target/release/agentio-session
 CMD ["sh", "-ec", "bun tests/help.ts && bun tests/catalog-cli.ts && bun tests/registry.ts && bun tests/dispatch.ts && bun tests/dispatch.ts --hub && bun tests/dispatch.ts --named && bun tests/dispatch.ts --local-named"]
 
+FROM packaged-catalog AS packaged-services
+RUN apt-get update && apt-get install -y --no-install-recommends bsdutils diffutils && rm -rf /var/lib/apt/lists/*
+COPY tests tests
+CMD ["sh", "tests/packaged-services.sh"]
+
 FROM packaged-catalog AS packaged-profiles
 COPY tests/migration.ts tests/profile-list.ts tests/builtin-profile-edits.ts tests/builtin-hub-profiles.ts tests/
 COPY tests/admin-details.ts tests/dashboard-builtins.ts tests/with-dashboard.ts tests/

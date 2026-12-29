@@ -58,4 +58,4 @@ for mode in expired limited; do
   ! grep -Eq 'example-access|example-id|must-stay-in-vault' "$HOME/out" "$HOME/error"
 done
 echo 'ChatGPT account adapter, vault interoperability, reauthentication, redaction and rate limit checks passed'
-bun tests/chatgpt-profiles.ts
+bun "$@" tests/chatgpt-profiles.ts
