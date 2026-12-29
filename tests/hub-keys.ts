@@ -24,6 +24,49 @@ function init(){
   }
   return env;
 }
+// Alternate clients on one disposable vault. A CLI rotation changes the
+// issued token and origin but must preserve the owner's latest settings.
+async function keyLifecycle(creator:string[],editor:string[]){
+  const env=init();
+  const saved=async()=>{
+    const path=readFileSync(env.AGENTIO_HOME+"/vault.path","utf8").trim();
+    return JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase)).config.apiKeys;
+  };
+  const run=(cmd:string[],...args:string[])=>{
+    const result=cli(cmd,env,["key",...args]);
+    assert.equal(result.status,0,result.err);
+    assert(!result.err.includes("agio1."));
+    return result;
+  };
+  const first=run(creator,"create","desk","--url","https://owner.example","--all");
+  const [initial]=await saved();
+  const id=initial.id;
+  const edit=run(editor,"update",id,"--name","build box","--profiles","secrets/one",
+    "--read-only","--can-manage-profiles","--requests-per-minute","27");
+  const [before]=await saved();
+  assert.equal(before.name,"build box");
+  assert.deepEqual(before.allowedProfiles,["secrets/one"]);
+  assert(before.readOnly&&before.canManageProfiles);
+  assert.equal(before.requestsPerMinute,27);
+  const rotate=run(creator,"rotate",id,"--url","https://BOX.example:443/a?b=c");
+  const [after]=await saved();
+  const {hint,secretHash,...metadata}=after;
+  assert(secretHash!==before.secretHash);
+  assert.deepEqual({...metadata,hint:before.hint,secretHash:before.secretHash},before);
+  const token=rotate.out.trim();
+  assert(token!==first.out.trim()&&token.endsWith(hint));
+  const parts=token.split(".");
+  assert(parts.length===3&&parts[0]==="agio1");
+  assert.deepEqual(JSON.parse(Buffer.from(parts[1],"base64url").toString()),
+    {v:1,url:"https://box.example",kid:id});
+  const list=run(editor,"list");
+  assert(!list.out.includes(token)&&!list.out.includes(secretHash));
+  assert.deepEqual(list,run(creator,"list"));
+  const revoke=run(editor,"revoke",id);
+  assert.equal((await saved()).length,0);
+  assert.deepEqual(run(creator,"list"),run(editor,"list"));
+  return [first.err,edit.out,rotate.err,revoke.out].map(text=>text.replace(id,"<id>"));
+}
 let count=0;
 async function exercise(cmd:string[]){
   const env=init();
@@ -171,6 +214,8 @@ try{
     count++;
   }
   console.log(count+" CLI key comparisons passed");
+  assert.deepEqual(await keyLifecycle(rust,bun),await keyLifecycle(bun,rust));
+  console.log("Both CLI key creation, update, rotation, listing and revocation sequences matched");
 }finally{
   clearTimeout(timeout);
   for(const child of children)child.kill();

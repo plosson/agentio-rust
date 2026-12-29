@@ -146,6 +146,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends bsdutils diffut
 COPY tests tests
 CMD ["sh", "tests/packaged-services.sh"]
 
+FROM packaged-services AS packaged-management
+COPY scripts/install.sh scripts/
+COPY src/daemon/ui/app/ src/daemon/ui/app/
+CMD ["sh", "-ec", "for suite in vault vault-transfer vault-paths daemon device login-errors hub-keys profiles status doctor usage mcp mcp-management mcp-cli; do bun tests/$suite.ts; done"]
+
 FROM packaged-catalog AS packaged-profiles
 COPY tests/migration.ts tests/profile-list.ts tests/builtin-profile-edits.ts tests/builtin-hub-profiles.ts tests/
 COPY tests/admin-details.ts tests/dashboard-builtins.ts tests/with-dashboard.ts tests/

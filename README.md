@@ -113,6 +113,8 @@ sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3
 sh tests/packaged-catalog.sh linux/amd64 dist/3.61.3
 ```
 
+Append `--management` for offline checks of vault transfers, daemon lifecycle, device login, keys, profiles, diagnostics, usage and MCP. The dashboard comparison uses the screen sources from the checkout, so use the same dashboard revision as the package.
+
 Append `--profiles` to either catalog command to run the profile suite separately. It checks first-run migration, local and remote edits, dashboard requests, account status and renewal with missing credentials. Both clients connect to both daemon versions using temporary vaults.
 
 Use `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --services` for the 155 commands exercised through local services, helper programs and session fixtures. The test runner checks successful invocations against the catalog and records only command names.
