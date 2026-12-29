@@ -106,6 +106,13 @@ git archive 91c344dce92763cd7b3fd7eaba1cb2b48f619c30 Cargo.toml Cargo.lock catal
 docker image rm agentio-upgrade-test
 ```
 
+To compare exported binaries directly with the pinned Bun CLI, point the [catalog check](tests/packaged-catalog.sh) at the directory containing the release files. It verifies checksums, help text, generated documentation, skill files and command routing. It uses disposable vaults and a loopback hub to compare default and named profiles. No provider accounts are required.
+
+```sh
+sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3
+sh tests/packaged-catalog.sh linux/amd64 dist/3.61.3
+```
+
 To check a clean installation and rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. Include the CLI, worker, archive and checksum manifest for each requested architecture. Docker needs support for that architecture. The clean installation check runs on Debian 12 and compares both archived executables byte for byte with the standalone downloads before exercising the daemon and worker.
 
 ```sh

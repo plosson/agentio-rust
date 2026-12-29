@@ -127,6 +127,20 @@ FROM scratch AS packages
 FROM release-runtime AS packaged-install
 COPY --from=packages / /dist/
 
+# Check the actual release downloads against the pinned CLI without compiling Rust.
+FROM comparison AS packaged-catalog
+WORKDIR /work/rust
+COPY catalog.json ./
+COPY tests/help.ts tests/catalog-cli.ts tests/registry.ts tests/dispatch.ts tests/dispatch-inputs.ts tests/
+ARG TARGETARCH
+RUN --mount=type=bind,from=packages,target=/packages \
+    case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac && \
+    (cd /packages && sha256sum --strict -c "SHA256SUMS-linux-$arch") && \
+    mkdir -p target/release && \
+    cp "/packages/agentio-linux-$arch" target/release/agentio && \
+    cp "/packages/agentio-session-linux-$arch" target/release/agentio-session
+CMD ["sh", "-ec", "bun tests/help.ts && bun tests/catalog-cli.ts && bun tests/registry.ts && bun tests/dispatch.ts && bun tests/dispatch.ts --hub && bun tests/dispatch.ts --named && bun tests/dispatch.ts --local-named"]
+
 # Compare the exported executable with the pinned Bun CLI at the normal
 # GitHub URLs. The test runner maps both hosts to a disposable TLS server.
 FROM reference AS packaged-signin
