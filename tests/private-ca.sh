@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 test -f /.dockerenv
+run_suite() {
+    if [ "${PACKAGED_PROVIDERS:-}" = 1 ]; then
+        bun --preload ./tests/packaged-coverage.ts "$@"
+    else
+        bun "$@"
+    fi
+}
 for flags in /sys/class/net/*/flags; do
     test "$flags" = /sys/class/net/lo/flags && continue
     test "$(( $(cat "$flags") & 1 ))" = 0
@@ -37,26 +44,26 @@ echo "subjectAltName=$san" > "$dir/server.ext"
 openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
     -CAcreateserial -days 1 -extfile "$dir/server.ext" -out "$dir/server.pem"
 if [ "${1:-}" = provider ]; then
-    bun "tests/$2.ts" --https
+    run_suite "tests/$2.ts" --https
     if [ "$2" = google-dashboard ]; then
-        bun tests/google-renewal.ts --https
-        bun tests/google-bulk-renewal.ts --https
-        bun tests/google-hub-renewal.ts --https
+        run_suite tests/google-renewal.ts --https
+        run_suite tests/google-bulk-renewal.ts --https
+        run_suite tests/google-hub-renewal.ts --https
     fi
-    if [ "$2" = account-oauth ]; then bun tests/account-bulk-renewal.ts --https; fi
-    if [ "$2" = atlassian-auth ]; then bun tests/atlassian-bulk-renewal.ts --https; fi
-    if [ "$2" = provider-keepalive ]; then bun tests/provider-rotation.ts --https; fi
-    if [ "$2" = falco-auth ]; then bun tests/falco-renewal.ts --https; fi
-    if [ "$2" = github-signin ]; then bun tests/github-bulk-renewal.ts --https; fi
+    if [ "$2" = account-oauth ]; then run_suite tests/account-bulk-renewal.ts --https; fi
+    if [ "$2" = atlassian-auth ]; then run_suite tests/atlassian-bulk-renewal.ts --https; fi
+    if [ "$2" = provider-keepalive ]; then run_suite tests/provider-rotation.ts --https; fi
+    if [ "$2" = falco-auth ]; then run_suite tests/falco-renewal.ts --https; fi
+    if [ "$2" = github-signin ]; then run_suite tests/github-bulk-renewal.ts --https; fi
     exit
 elif [ "${1:-}" = slack ]; then
-    bun tests/slack-signin.ts --https
-    bun tests/slack.ts --hubs --https
+    run_suite tests/slack-signin.ts --https
+    run_suite tests/slack.ts --hubs --https
     exit
 elif [ "${1:-}" = dropbox ]; then
-    bun tests/dropbox-signin.ts --https
-    bun tests/dropbox-transfers.ts --https
-    bun tests/dropbox-bulk-renewal.ts --https
+    run_suite tests/dropbox-signin.ts --https
+    run_suite tests/dropbox-transfers.ts --https
+    run_suite tests/dropbox-bulk-renewal.ts --https
     exit
 fi
 if [ "$#" -gt 0 ]; then
@@ -64,15 +71,15 @@ if [ "$#" -gt 0 ]; then
     test ! -e /usr/bin/google-chrome
     printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox --user-data-dir="$HOME/chrome" "$@"' > /usr/bin/google-chrome
     chmod 755 /usr/bin/google-chrome
-    for suite in "$@"; do bun "tests/$suite.ts" --https; done
+    for suite in "$@"; do run_suite "tests/$suite.ts" --https; done
     exit
 fi
 export AGENTIO_PASSPHRASE="temporary private issuer fixture"
 ./target/release/agentio vault init --no-migrate
-bun tests/private-ca.ts
-bun tests/spotify-commands.ts --profiles --https
-bun tests/spotify-dashboard.ts --https
-bun tests/spotify-hub.ts --https
-bun tests/spotify-auth.ts --https
-bun tests/spotify-bulk-renewal.ts --https
-bun tests/spotify-playback.ts --https
+run_suite tests/private-ca.ts
+run_suite tests/spotify-commands.ts --profiles --https
+run_suite tests/spotify-dashboard.ts --https
+run_suite tests/spotify-hub.ts --https
+run_suite tests/spotify-auth.ts --https
+run_suite tests/spotify-bulk-renewal.ts --https
+run_suite tests/spotify-playback.ts --https

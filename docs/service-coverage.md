@@ -2,7 +2,11 @@
 
 ## Current Docker audit
 
-The exported Linux ARM64 executable from [3ae35cc](https://github.com/plosson/agentio-rust/commit/3ae35cc5fef441d68885bea8ea9b5bcdeb6ac8a8) completed a successful test path for **405 of 405 built-in service commands**. The [local service suite](../tests/packaged-services.sh) covered the 155 commands in the historical CLI column below. The [HTTPS suites](#packaged-cli-over-https) covered the other 250 on the same binary. Tests used disposable accounts and simulated providers. The x64 catalog and profile results below cover a smaller scope.
+Both exported Linux executables from [3ae35cc](https://github.com/plosson/agentio-rust/commit/3ae35cc5fef441d68885bea8ea9b5bcdeb6ac8a8) each completed a successful test path for **405 of 405 built-in service commands**. The [local service suite](../tests/packaged-services.sh) covered the 155 commands in the historical CLI column below. The [HTTPS suites](#packaged-cli-over-https) covered the other 250 on each binary. Tests used disposable accounts and simulated providers.
+
+The x64 run used the checksum-verified CLI and worker under Linux emulation in Docker on ARM64. The Bun runner and Chromium ran natively for the main comparisons. The [coverage check](../tests/packaged-coverage.ts) found 155 distinct successful local commands and 250 distinct successful HTTPS commands. The two sets cover the complete service catalog.
+
+The mixed-architecture run exposed a difference in failed process launches. For a missing executable, native ARM64 Bun returned 5 with a diagnostic. Under x64 emulation both the Rust CLI and x64 Bun returned 127 with empty stderr. With both programs running in the same x64 container, all 55 child execution comparisons and 130 local and remote Secrets cases passed. Native x64 hardware was unavailable.
 
 The [local coverage check](../tests/packaged-coverage.ts) records canonical command names when a direct CLI invocation exits successfully, excluding help and dry runs. The audit ran in stages. The expanded Kite test verified the explicit `kite versions list` spelling in text and JSON modes in addition to the shorthand. A separate ChatGPT run confirmed eight successful CLI invocations through the test daemons. WhatsApp used a simulated session endpoint and covered 293 cases and six aliases.
 

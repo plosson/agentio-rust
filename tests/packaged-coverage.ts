@@ -9,15 +9,19 @@ assert(existsSync("/.dockerenv"));
 const log=process.env.PACKAGED_COVERAGE!;
 assert(log.startsWith("/tmp/"));
 const binary=resolve("target/release/agentio");
-const services=new Set("chatgpt claude discourse elastic kite memory metube notes pagerio recommand rss secrets sql whatsapp".split(" "));
+const providers=process.env.PACKAGED_PROVIDERS==="1";
+const localServices=new Set("chatgpt discourse elastic kite memory metube notes pagerio recommand rss secrets sql whatsapp".split(" "));
 const commands=catalog.docs.commands.filter(c=>c.group==="service")
   .map(c=>c.command.split(" ").slice(1))
-  .filter(([service,action])=>services.has(service)&&(service!=="claude"||action==="ask"))
+  .filter(([service,action])=>{
+    const local=service==="claude"?action==="ask":localServices.has(service);
+    return providers ? !local : local;
+  })
   .sort((a,b)=>b.length-a.length);
 
 if(import.meta.main){
   const success=new Set(readFileSync(log,"utf8").trim().split("\n"));
-  assert.equal(commands.length,155);
+  assert.equal(commands.length,providers?250:155);
   const missing=commands.map(parts=>parts.join(" ")).filter(name=>!success.has(name));
   assert.deepEqual(missing,[],"No successful packaged invocation for "+missing.join(", "));
   console.log("Verified successful release CLI invocations for all",commands.length,"commands");

@@ -22,9 +22,16 @@ trap cleanup_test_images EXIT
 trap 'exit 1' HUP INT TERM
 build_test_image "$target" --platform "$platform" --build-context packages="$packages" "$@"
 if [ "$target" = packaged-providers ]; then
+    volume=$(docker volume create)
+    trap 'docker volume rm "$volume" >/dev/null; cleanup_test_images' EXIT
     DOCKER_DEFAULT_PLATFORM="$platform" sh tests/provider-run.sh "$image_prefix:$target" \
+        --coverage-volume "$volume" \
         google spotify slack dropbox revolut-cli falco-cli falco-peppol atlassian-auth \
         artifact-cli higgsfield jev github-vault picsi
+    docker run --network none --platform "$platform" --rm \
+        --mount "type=volume,source=$volume,target=/tmp/coverage,readonly" \
+        -e PACKAGED_COVERAGE=/tmp/coverage/providers -e PACKAGED_PROVIDERS=1 \
+        "$image_prefix:$target" bun tests/packaged-coverage.ts
 else
     docker run --network none --platform "$platform" --rm "$image_prefix:$target"
 fi

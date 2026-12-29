@@ -3,9 +3,18 @@
 set -eu
 image=${1:?supply test image}
 shift
+coverage_volume=
+if [ "${1:-}" = --coverage-volume ]; then
+    coverage_volume=${2:?supply coverage volume}
+    shift 2
+fi
 run_provider() {
     suite=$1
     set -- --network none --rm -w /work/rust
+    if [ -n "${coverage_volume:-}" ]; then
+        set -- "$@" --mount "type=volume,source=$coverage_volume,target=/tmp/coverage" \
+            -e PACKAGED_COVERAGE=/tmp/coverage/providers -e PACKAGED_PROVIDERS=1
+    fi
     case "$suite" in
       google)
         for host in www chat people gmail tasks docs sheets slides script; do

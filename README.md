@@ -2,7 +2,7 @@
 
 The Rust 3.61.3 release candidate is a port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
-The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. All 405 commands passed on the same Linux ARM64 candidate using simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
+The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. All 405 commands completed a successful path on each Linux candidate, native ARM64 and emulated x64, using simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
 ## Install on Linux
 
@@ -117,7 +117,7 @@ Append `--profiles` to either catalog command to run the profile suite separatel
 
 Use `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --services` for the 155 commands exercised through local services, helper programs and session fixtures. The test runner checks successful invocations against the catalog and records only command names.
 
-Use `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --providers` for the [250-command HTTPS suite](docs/service-coverage.md#packaged-cli-over-https). It runs the exported CLI and the pinned Bun client against local providers inside Docker. Chromium prints synthetic Gmail messages to PDF. Each container has its own temporary certificate authority and no external network.
+Use `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --providers` for the [250-command HTTPS suite](docs/service-coverage.md#packaged-cli-over-https). It runs the exported CLI and the pinned Bun client against local providers inside Docker. Chromium prints synthetic Gmail messages to PDF. Each container has its own temporary certificate authority and no external network. The suite records successful command names in a temporary Docker volume, checks them against the catalog and removes the volume on exit. Substitute `linux/amd64` for `linux/arm64` to check the x64 package.
 
 To check a clean installation and rehearse an upgrade with the published executables, put the exported candidate assets in a dedicated directory and run the following from the repository root. Include the CLI, worker, archive and checksum manifest for each requested architecture. Docker needs support for that architecture. The clean installation check runs on Debian 12 and compares both archived executables byte for byte with the standalone downloads before exercising the daemon and worker.
 
