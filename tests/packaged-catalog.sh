@@ -10,6 +10,9 @@ target=packaged-catalog
 if [ "${1:-}" = --profiles ]; then
     target=packaged-profiles
     shift
+elif [ "${1:-}" = --daemon ]; then
+    target=packaged-daemon
+    shift
 elif [ "${1:-}" = --desktop ]; then
     target=packaged-desktop
     shift
@@ -27,7 +30,11 @@ fi
 trap cleanup_test_images EXIT
 trap 'exit 1' HUP INT TERM
 build_test_image "$target" --platform "$platform" --build-context packages="$packages" "$@"
-if [ "$target" = packaged-desktop ]; then
+if [ "$target" = packaged-daemon ]; then
+    version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+    test -n "$version"
+    DOCKER_DEFAULT_PLATFORM="$platform" sh tests/daemon-image.sh "$image_prefix:$target" release "$version"
+elif [ "$target" = packaged-desktop ]; then
     docker run --network none --platform "$platform" --rm "$image_prefix:$target" sh /work/desktop-oauth.sh plain
     set -- --network none --platform "$platform" --rm
     hosts=$(sh tests/provider-hosts.sh desktop-signin)

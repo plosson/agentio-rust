@@ -72,7 +72,9 @@ docker run --rm --network none --entrypoint sh agentio-rust -ec '
 
 ### Persistent Docker hub
 
-Build the `daemon` target to run this checkout without downloading binaries at startup. The `daemon-release` target follows the Bun deployment model and downloads both Rust executables from GitHub on each start. It checks their SHA-256 manifest and matching versions. Set `AGENTIO_VERSION=3.61.1` or `AGENTIO_VERSION=v3.61.1` on that target to pin a release. It needs network access to GitHub. Both images run the daemon as UID and GID 1001 under Tini.
+Build the `daemon` target to run this checkout without downloading binaries at startup. The `daemon-release` target follows the Bun deployment model and downloads both Rust executables from GitHub on each start. It checks their SHA-256 manifest and matching versions. Set `AGENTIO_VERSION=3.61.2` or `AGENTIO_VERSION=v3.61.2` on that target to pin a release. It needs network access to GitHub. Both images run the daemon as UID and GID 1001 under Tini.
+
+If the hub renews Google, GitHub or Atlassian grants, pass the matching [desktop client settings](#service-setup) to the container on every start. For example, add `-e AGENTIO_GOOGLE_CLIENT_ID -e AGENTIO_GOOGLE_CLIENT_SECRET` to forward the Google pair from the shell. The startup installer runs in a separate environment without these variables. The daemon keeps them for renewal.
 
 On a new volume, supply the two values from a vault export as `AGENTIO_KEY` and `AGENTIO_CONFIG`, plus a new vault passphrase as `AGENTIO_PASSPHRASE`. The example assumes these variables are already set in your shell.
 
@@ -112,6 +114,8 @@ To compare exported binaries directly with the pinned Bun CLI, point the [catalo
 sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3
 sh tests/packaged-catalog.sh linux/amd64 dist/3.61.3
 ```
+
+Append `--daemon` to rehearse startup from the exported package with a disposable Docker volume. Use a checkout whose version matches the package. The offline test supplies the local release files to the installer and checks pinned and latest downloads, import, editing, locked restart and shutdown.
 
 Append `--management` for offline checks of vault transfers, daemon lifecycle, device login, keys, profiles, diagnostics, usage and MCP. The dashboard comparison uses the screen sources from the checkout, so use the same dashboard revision as the package.
 

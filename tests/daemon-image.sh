@@ -50,6 +50,23 @@ if [ "${2:-}" = release ]; then
         test "$?" = 22
     fi
 fi
+if [ -n "${3:-}" ]; then
+    # The installer runs with an empty environment. The unprivileged hub
+    # command must still receive the runtime registration after installation.
+    docker run --rm --network none -e AGENTIO_VERSION="v$3" \
+        -e AGENTIO_GOOGLE_CLIENT_ID=fixture-google -e AGENTIO_GOOGLE_CLIENT_SECRET=fixture-one \
+        -e AGENTIO_GITHUB_CLIENT_ID=fixture-github -e AGENTIO_GITHUB_CLIENT_SECRET=fixture-two \
+        -e AGENTIO_ATLASSIAN_CLIENT_ID=fixture-atlassian -e AGENTIO_ATLASSIAN_CLIENT_SECRET=fixture-three \
+        "$image" sh -ec '
+            test "$(id -u)" = 1001
+            test "$(agentio --version)" = "$1"
+            test "$(agentio-session --version)" = "$1"
+            test "$AGENTIO_GOOGLE_CLIENT_ID:$AGENTIO_GOOGLE_CLIENT_SECRET" = fixture-google:fixture-one
+            test "$AGENTIO_GITHUB_CLIENT_ID:$AGENTIO_GITHUB_CLIENT_SECRET" = fixture-github:fixture-two
+            test "$AGENTIO_ATLASSIAN_CLIENT_ID:$AGENTIO_ATLASSIAN_CLIENT_SECRET" = fixture-atlassian:fixture-three
+        ' sh "$3"
+    echo "Pinned release installation isolated desktop registrations from the downloader"
+fi
 exported=$(seed)
 start --env-file /dev/stdin -e AGENTIO_PASSPHRASE="$phrase" <<EOF
 $exported

@@ -277,6 +277,11 @@ FROM daemon-release AS daemon-release-test
 COPY --from=release / /dist/
 COPY --chmod=755 tests/daemon-download.sh /usr/local/bin/curl
 
+FROM daemon-release AS packaged-daemon
+COPY --from=packages / /dist/
+COPY --chmod=755 tests/daemon-download.sh /usr/local/bin/curl
+COPY Cargo.toml /work/Cargo.toml
+
 FROM daemon-base AS daemon
 COPY --from=runtime /usr/local/bin/agentio /usr/local/bin/agentio-session /usr/local/bin/
 
