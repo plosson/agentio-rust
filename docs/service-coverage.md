@@ -112,6 +112,8 @@ The `--local-named` pass uses two copies of the same encrypted vault and separat
 
 ## Packaged CLI over HTTPS
 
+The [3.61.3 ARM64 candidate](https://github.com/plosson/agentio-rust/commit/3ae35cc5fef441d68885bea8ea9b5bcdeb6ac8a8) passed the [provider suites](../tests/provider-run.sh) for all 250 commands in the historical fixture column. The Docker build verified the exported package checksums. The suites ran in four groups, each with loopback HTTPS and synthetic accounts. The checks covered 98 Google commands including Gmail PDF text, 42 Spotify commands, 24 Slack commands, 11 Dropbox commands and the 75 commands in the provider table below. This run used the release CLI with both Bun and Rust hubs. The results below identify earlier builds for comparison.
+
 Across the recorded Docker runs, the standalone Rust CLI completed at least one successful path for **405 of 405 built-in service commands**. The historical audit above covered 155 through the executable. The [private CA suite](../tests/private-ca.sh) covered the other 250 through the packaged Linux ARM64 executable. Those 250 comprise Spotify (42), nine Google services (98), Slack (24), Dropbox (11) and the 75 commands in the table below. This total combines revisions. It does not represent a single run on either published release binary or prove live account compatibility.
 
 The HTTPS fixture uses a temporary certificate authority and loopback addresses inside Docker with external networking disabled. Both CLIs use their normal service URLs without a test endpoint override. Spotify matched 248 comparisons locally and through both vault hubs, with 42 additional read-only key denials. RSS and hub connections rejected untrusted issuers and mismatched hostnames.

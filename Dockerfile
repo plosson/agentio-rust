@@ -191,6 +191,15 @@ CMD ["bun", "upgrade.ts"]
 FROM debian:trixie-slim AS ui-browser
 RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-driver python3-selenium poppler-utils openssl && rm -rf /var/lib/apt/lists/*
 
+# Exercise exported binaries with local HTTPS providers and Chromium for Gmail PDFs.
+FROM ui-browser AS packaged-providers
+COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=packaged-catalog /work /work
+COPY --from=upstream /tests/plugins/slack/fixtures/canvas.html /work/tests/plugins/slack/fixtures/canvas.html
+WORKDIR /work/rust
+COPY tests tests
+ENV HOME=/tmp/reference AGENTIO_HOME=/tmp/reference/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
+
 FROM build AS browser-tests
 RUN cargo test --release --locked --offline --no-run --message-format=json > /tmp/artifacts && \
     cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/artifacts)" /work/browser-tests

@@ -73,21 +73,10 @@ run_dev bun tests/metube-profiles.ts
 run_dev bun tests/pagerio.ts
 run_dev bun tests/notifications.ts
 run_dev bun tests/rss.ts
-docker run --network none --rm --add-host api.spotify.com:127.0.0.1 --add-host accounts.spotify.com:127.0.0.1 --add-host wrong.test:127.0.0.1 \
-  "$image_prefix:dev" sh tests/private-ca.sh
-docker run --network none --rm --add-host slack.com:127.0.0.1 --add-host files.slack.com:127.0.0.1 \
-  --add-host hooks.slack.com:127.0.0.1 --add-host cdn.example.test:127.0.0.1 \
-  "$image_prefix:dev" sh tests/private-ca.sh slack
-docker run --network none --rm --add-host api.dropboxapi.com:127.0.0.1 --add-host content.dropboxapi.com:127.0.0.1 \
-  "$image_prefix:dev" sh tests/private-ca.sh dropbox
-(
-  for suite in account-oauth provider-keepalive local-dashboard account-status google-dashboard jev picsi higgsfield atlassian-auth github-signin github-vault falco-auth falco-cli falco-peppol artifact-cli revolut-cli; do
-    set -- --network none --rm
-    hosts=$(sh tests/provider-hosts.sh "$suite")
-    for host in $hosts; do set -- "$@" --add-host "$host:127.0.0.1"; done
-    docker run "$@" "$image_prefix:dev" sh tests/private-ca.sh provider "$suite"
-  done
-)
+sh tests/provider-run.sh "$image_prefix:dev" spotify slack dropbox \
+  account-oauth provider-keepalive local-dashboard account-status google-dashboard \
+  jev picsi higgsfield atlassian-auth github-signin github-vault falco-auth \
+  falco-cli falco-peppol artifact-cli revolut-cli
 run_dev bun tests/ask-setup.ts
 run_dev bun tests/native-prompts.ts
 run_dev bun tests/terminal-profiles.ts
@@ -215,14 +204,7 @@ docker run --network none --rm "$image_prefix:ui-test" /work/browser-tests --ign
 build_test_image ui-handoff
 docker run --network none --rm -e RUST_TEST_BIN=/work/browser-tests "$image_prefix:ui-handoff" bun /work/rust/tests/gmail-pdf.ts
 docker run --network none --rm -w /work/rust -e RUST_TEST_BIN=/work/browser-tests "$image_prefix:ui-handoff" bun tests/gmail-profiles.ts
-(
-  set -- --network none --rm -w /work/rust
-  for host in www chat people gmail tasks docs sheets slides script; do
-    set -- "$@" --add-host "$host.googleapis.com:127.0.0.1"
-  done
-  docker run "$@" "$image_prefix:ui-handoff" sh tests/private-ca.sh \
-    google-organizer google-editors drive-profiles chat-profiles gmail-profiles
-)
+sh tests/provider-run.sh "$image_prefix:ui-handoff" google
 docker run --network none --rm "$image_prefix:ui-handoff"
 drop_test_image ui-handoff
 drop_test_image ui-test
