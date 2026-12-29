@@ -1,14 +1,14 @@
 # Agentio in Rust
 
-The Rust 3.61.3 release candidate is a port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
+Rust 3.61.3 is a port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
-The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. All 405 commands completed a successful path on each Linux candidate, native ARM64 and emulated x64, using simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
+The [Docker coverage report](docs/service-coverage.md) records at least one successful standalone CLI run for every built-in service command across 33 services with profiles and stateless RSS. All 405 commands completed a successful path on each Linux release build, native ARM64 and emulated x64, using simulated accounts. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
 ## Install on Linux
 
 **If you use v3.61.1, press Ctrl+C to cancel `agentio vault reset`.** Pressing Tab selects Yes. In that version, undo (`Ctrl+_`) leaves Yes selected, so pressing Enter can still delete your vault. Version 3.61.2 restores the default No on undo.
 
-[Download v3.61.2](https://github.com/plosson/agentio-rust/releases/tag/v3.61.2) for Linux x64 or ARM64. Both builds run on Debian 12 and 13. If v3.61.1 cannot start on Debian 12, use the [manual downloads](#manual-linux-downloads) and extract the new pair into a separate directory.
+[Download v3.61.3](https://github.com/plosson/agentio-rust/releases/tag/v3.61.3) for Linux x64 or ARM64. Both builds run on Debian 12 and 13. If v3.61.1 cannot start on Debian 12, use the [manual downloads](#manual-linux-downloads) and extract the new pair into a separate directory.
 
 On Linux x64 and ARM64 with glibc and OpenSSL 3, the [installer](scripts/install.sh) downloads the CLI and the WhatsApp session worker from the latest public GitHub release. It checks both SHA-256 digests and verifies that the two versions match before installing either program. The checksums come from the same release as the binaries.
 
@@ -72,7 +72,7 @@ docker run --rm --network none --entrypoint sh agentio-rust -ec '
 
 ### Persistent Docker hub
 
-Build the `daemon` target to run this checkout without downloading binaries at startup. The `daemon-release` target follows the Bun deployment model and downloads both Rust executables from GitHub on each start. It checks their SHA-256 manifest and matching versions. Set `AGENTIO_VERSION=3.61.2` or `AGENTIO_VERSION=v3.61.2` on that target to pin a release. It needs network access to GitHub. Both images run the daemon as UID and GID 1001 under Tini.
+Build the `daemon` target to run this checkout without downloading binaries at startup. The `daemon-release` target follows the Bun deployment model and downloads both Rust executables from GitHub on each start. It checks their SHA-256 manifest and matching versions. Set `AGENTIO_VERSION=3.61.3` or `AGENTIO_VERSION=v3.61.3` on that target to pin a release. It needs network access to GitHub. Both images run the daemon as UID and GID 1001 under Tini.
 
 If the hub renews Google, GitHub or Atlassian grants, pass the matching [desktop client settings](#service-setup) to the container on every start. For example, add `-e AGENTIO_GOOGLE_CLIENT_ID -e AGENTIO_GOOGLE_CLIENT_SECRET` to forward the Google pair from the shell. The startup installer runs in a separate environment without these variables. The daemon keeps them for renewal.
 
@@ -143,8 +143,8 @@ The same script compares the packaged CLI with the pinned Bun CLI during GitHub 
 After publication, [the live upgrade test](tests/update-live.sh) checks the real GitHub release URLs from a disposable Docker container. Supply the previous version and the expected latest version without the `v` prefix. Choose versions from the same major release so the automatic update can proceed.
 
 ```sh
-./tests/update-live.sh linux/arm64 3.61.1 3.61.2
-./tests/update-live.sh linux/amd64 3.61.1 3.61.2
+./tests/update-live.sh linux/arm64 3.61.2 3.61.3
+./tests/update-live.sh linux/amd64 3.61.2 3.61.3
 ```
 
 The test upgrades two copies of the previous release, one automatically during a documentation command and one with `update --yes`. It compares both binaries with a fresh installation of the latest release, checks that the encrypted vault is unchanged and readable, and starts the WhatsApp worker offline. It needs public GitHub access. It uses no host mounts or GitHub credentials.
@@ -509,7 +509,7 @@ WhatsApp has offline tests for encrypted storage, pairing through a simulated ph
 
 A phone can link a hidden chat ID to a number without sending a contact update. Before looking up a chat or listing contacts and conversations, the worker checks the local device store for these links. Both directions must agree, and an existing archive link takes precedence. The worker merges messages, names and unread counts in the encrypted archive. This also works offline after a restart.
 
-On main, removing a contact on the phone leaves the last saved name searchable in the WhatsApp archive until a new name arrives. This matches Bun. If two chats share that name, sending by name still stops and asks you to identify the recipient. Use a confirmed phone number or chat ID when a saved name may be out of date. The v3.61.2 worker drops the saved name on removal, which can leave the other contact as the only match.
+In v3.61.3, removing a contact on the phone leaves the last saved name searchable in the WhatsApp archive until a new name arrives. This matches Bun. If two chats share that name, sending by name still stops and asks you to identify the recipient. Use a confirmed phone number or chat ID when a saved name may be out of date. The v3.61.2 worker drops the saved name on removal, which can leave the other contact as the only match.
 
 For sends, the worker checks write permission, message validity and connection status before merging contacts. If the device store fails during recipient lookup, the send stops before submission. Cached conversations remain readable when the lookup fails.
 
@@ -555,7 +555,7 @@ JavaScript and TypeScript plugins require Bun on PATH and explicit paths in `AGE
 
 If GitHub's public redirect identifies the tag but the API reports exhausted quota, manual and automatic updates use that tag’s `SHA256SUMS-<platform>` file. The updater fetches it without credentials from the release URL and accepts redirects only to GitHub’s release asset CDN. As with the installer, the checksum file and binaries come from the same release. A missing or duplicate entry for either executable stops the update. A successful API response with a missing digest still fails.
 
-On main, manual and automatic updates refuse to replace a directory, named pipe, socket or device at either executable path. A missing session worker can still be installed. An existing worker symlink is replaced at the link itself.
+In v3.61.3, manual and automatic updates refuse to replace a directory, named pipe, socket or device at either executable path. A missing session worker can still be installed. An existing worker symlink is replaced at the link itself.
 
 After verifying both digests, the updater runs each downloaded executable with `--version` in a private staging directory. The probes use an isolated home, cleared environment and closed standard input. Each must start, exit successfully within five seconds and report the exact release tag without its leading `v`. A failed check leaves both installed files untouched. A successful reinstall restores owner execute permission if it was missing. If the connection drops during metadata retrieval or either download, the updater discards the partial files and keeps both installed executables. Source builds and the standalone container skip unattended updates. Distribution builds compiled with `AGENTIO_RELEASE_BUILD=1` check daily for same-major upgrades unless disabled with `AGENTIO_NO_AUTO_UPDATE=1`. Automatic checks share `update.lock` and `update-check.json` with other installations in the same configuration directory. A lock older than ten minutes can be reclaimed. An additional installation directory lock protects the paired binaries when different configuration directories share one installation. If either executable changes while a manual update checks the release or waits for confirmation, the updater stops before downloading either binary. Both manual and automatic updates check the two paths again after downloading and testing the binaries. If another installer changed either path in the meantime, the updater discards the staged pair. Run the update again to check the new installation. If the OS refuses to launch an automatic update, the running CLI restores the previous binaries and continues the requested command. Recovery requires enough disk space to rewrite the old files. It cannot cover a power loss, a forced termination during replacement, or a failure after the new process starts. No release is required to build from source.
 
@@ -657,7 +657,7 @@ Spotify, Dropbox, ChatGPT, Claude and MCP use the same Rust PKCE helper. Spotify
 
 `agentio doctor` reports local vault and daemon health or the connected hub’s permissions. It checks the Claude and Codex CLI versions concurrently when their profiles are available. These probes use the prompt adapters’ executable lookup and omit the Agentio token, passphrase, vault key and exported configuration and key from the child environment.
 
-On main, a missing CLI produces an installation warning. If the executable exists but cannot start, for example because its script interpreter is missing, `doctor` reports the launch error and exits 1 without printing a partial report. This applies to both local and hub profiles. A CLI that starts and exits with a nonzero status still counts as installed, matching Bun. The v3.61.2 release reports launch failures as missing tools.
+In v3.61.3, a missing CLI produces an installation warning. If the executable exists but cannot start, for example because its script interpreter is missing, `doctor` reports the launch error and exits 1 without printing a partial report. This applies to both local and hub profiles. A CLI that starts and exits with a nonzero status still counts as installed, matching Bun. The v3.61.2 release reports launch failures as missing tools.
 
 Local Spotify profiles get a warning in the last 14 days of the authorization period. The report lists each expired or missing date. As in Bun 3.61.1, a missing date after an expired profile resets the summary to a warning, so check individual findings as well as the exit code.
 
@@ -760,9 +760,9 @@ Run `./tests/discourse-live.sh` for an optional comparison against public data f
 For an optional live RSS comparison, run `./tests/rss-live.sh` to test the current checkout. To test a published Linux build, choose the Docker platform and release version.
 
 ```sh
-./tests/rss-live.sh --release linux/arm64 3.61.2
-./tests/rss-live.sh --release linux/amd64 3.61.2
-./tests/rss-live.sh --snapshots --release linux/arm64 3.61.2
+./tests/rss-live.sh --release linux/arm64 3.61.3
+./tests/rss-live.sh --release linux/amd64 3.61.3
+./tests/rss-live.sh --snapshots --release linux/arm64 3.61.3
 ```
 
 The release check installs the requested version inside Docker and compares it with the pinned Bun source. Both clients use separate disposable vaults and outbound HTTPS without GitHub credentials. They discover the Atom feed from the public releases page, list one and two articles, and retrieve both articles by link. The script checks article order and compares stdout and stderr. A release published during the test can change the feed between requests.
