@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {https,listener} from "./provider-https";
 
 assert(https);
+const runtime=process.env.TEST_RUNTIME_REGISTRATIONS==="1";
 const cli="/dist/agentio-linux-"+process.arch;
 const env:Record<string,string|undefined>={...process.env,AGENTIO_PASSPHRASE:"temporary desktop OAuth vault"};
 const services=["gmail","gcal","gtasks","gchat","gdrive","gdocs","gsheets","gslides","gscript","github","jira","confluence"];
@@ -91,19 +92,22 @@ try{
   await run(["vault","init","--no-migrate"]);
   // Reject the last renewal and check that all twelve previously saved
   // grants still work in a separate process, including their profile names.
-  for(const phase of ["bundled registrations","runtime overrides","rejected renewals"]){
+  for(const phase of [runtime?"runtime registrations":"bundled registrations","runtime overrides","rejected renewals"]){
     reject=phase==="rejected renewals";
     if(!reject)round++;
     for(current of services){
       const app=provider(current);
       registration=(round===1?"fixture-":"override-")+app;
-      if(round===2){
+      if(runtime||round===2){
         env["AGENTIO_"+app+"_CLIENT_ID"]=registration+"-id";
         env["AGENTIO_"+app+"_CLIENT_SECRET"]=registration+"-secret";
       }
       redirect="";
       const args=round===1?["add",current,"--profile","demo"]:["reauth",current,"demo"];
+      const vault=env.AGENTIO_HOME+"/vault.enc";
+      const before=reject?await Bun.file(vault).bytes():null;
       await run(["profile",...args,"--no-browser"]);
+      if(before)assert(Buffer.from(before).equals(await Bun.file(vault).bytes()),"Rejected renewal changed the vault for "+current);
       assert(redirect,current);
     }
     assert.deepEqual(grants.splice(0),services);

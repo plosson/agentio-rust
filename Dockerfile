@@ -91,12 +91,15 @@ FROM release-runtime AS release-test
 COPY --from=release / /dist/
 
 # Run the packaged CLI against loopback OAuth providers, without a test binary.
-FROM release-test AS desktop-signin
+FROM release-runtime AS desktop-fixture
 RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
 COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /work
 COPY tests/private-ca.sh tests/provider-hosts.sh tests/provider-https.ts tests/desktop-signin.ts tests/
 CMD ["sh", "tests/private-ca.sh", "provider", "desktop-signin"]
+
+FROM desktop-fixture AS desktop-signin
+COPY --from=release / /dist/
 
 FROM build-deps AS dev
 # Keep large reference layers reusable when only Rust sources change.
@@ -126,6 +129,14 @@ FROM scratch AS packages
 # Test the files selected for publication, including the archive and manifest.
 FROM release-runtime AS packaged-install
 COPY --from=packages / /dist/
+
+# Verify an exported distribution without any bundled OAuth registration.
+FROM desktop-fixture AS packaged-desktop
+COPY --from=packages / /dist/
+ENV TEST_RUNTIME_REGISTRATIONS=1
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac && \
+    cd /dist && sha256sum --strict -c "SHA256SUMS-linux-$arch"
 
 # Check the actual release downloads against the pinned CLI without compiling Rust.
 FROM comparison AS packaged-catalog

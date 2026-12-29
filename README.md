@@ -149,7 +149,11 @@ For a native release build, run `sh scripts/release.sh` from the repository root
 
 ### Desktop OAuth registrations
 
-The Bun distribution includes desktop app registrations. Rust builds use the runtime variables under [Service setup](#service-setup) by default. A distributor can supply its own registrations for Google, GitHub and Atlassian when building a release or a Docker image from source. All nine Google services share one registration. Jira and Confluence share the Atlassian registration.
+The Bun distribution includes desktop app registrations. Both Linux 3.61.3 candidates require the [runtime variables](#service-setup) for Google, GitHub and Atlassian. Set both variables for the provider in the environment of the process that signs in and any daemon that renews its grants. All nine Google services share one registration. Jira and Confluence share the Atlassian registration.
+
+To test a package that has no bundled registrations, run `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --desktop` or substitute `linux/amd64`. The Docker test uses synthetic registrations and local callbacks. It checks missing settings, initial sign-in, renewal under a replacement registration and preservation of the encrypted vault when the provider rejects renewal.
+
+A distributor can supply its own registrations for Google, GitHub and Atlassian when building a release or a Docker image from source.
 
 **Anything bundled is readable by everyone who receives the executable or build cache.** Use only client registrations approved for redistribution in a public desktop app. Keep confidential credentials, user tokens and vault files out of the build directory.
 
