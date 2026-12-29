@@ -153,9 +153,19 @@ For a native release build, run `sh scripts/release.sh` from the repository root
 
 ### Desktop OAuth registrations
 
-The Bun distribution includes desktop app registrations. Both Linux 3.61.3 candidates require the [runtime variables](#service-setup) for Google, GitHub and Atlassian. Set both variables for the provider in the environment of the process that signs in and any daemon that renews its grants. All nine Google services share one registration. Jira and Confluence share the Atlassian registration.
+**Official Linux builds use runtime settings** for Google, GitHub and Atlassian. Configure only the providers you use. Supply the same pair to the CLI that signs in and any hub that renews the grant. See [service setup](#service-setup) for callback requirements.
+
+| Services | Runtime client ID | Runtime client secret |
+| --- | --- | --- |
+| All nine Google services | `AGENTIO_GOOGLE_CLIENT_ID` | `AGENTIO_GOOGLE_CLIENT_SECRET` |
+| GitHub | `AGENTIO_GITHUB_CLIENT_ID` | `AGENTIO_GITHUB_CLIENT_SECRET` |
+| Jira and Confluence | `AGENTIO_ATLASSIAN_CLIENT_ID` | `AGENTIO_ATLASSIAN_CLIENT_SECRET` |
+
+For official Linux releases, leave `AGENTIO_DESKTOP_CLIENTS` unset and omit the `desktop-clients` build context. Run the package check below on both architectures before publishing.
 
 To test a package that has no bundled registrations, run `sh tests/packaged-catalog.sh linux/arm64 dist/3.61.3 --desktop` or substitute `linux/amd64`. The Docker test uses synthetic registrations and local callbacks. It checks missing settings, initial sign-in, renewal under a replacement registration and preservation of the encrypted vault when the provider rejects renewal.
+
+#### Custom distributions
 
 A distributor can supply its own registrations for Google, GitHub and Atlassian when building a release or a Docker image from source.
 
